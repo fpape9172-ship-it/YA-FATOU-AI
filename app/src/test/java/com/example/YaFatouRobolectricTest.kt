@@ -60,6 +60,25 @@ class YaFatouRobolectricTest {
     }
 
     @Test
+    fun configureAppCheckPersistsIntentDebugTokenSynchronously() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val intent = android.content.Intent().putExtra(
+            "FIREBASE_APPCHECK_DEBUG_TOKEN",
+            "test-debug-token-1234"
+        )
+        com.example.core.configureAppCheck(context, intent)
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        assertEquals(
+            "test-debug-token-1234",
+            prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null)
+        )
+    }
+
+    @Test
     fun verifyDomainEnumsCoverAllRequiredCapabilities() {
         assertEquals(8, AiSpace.entries.size)
         assertEquals(4, SchoolLevel.entries.size)

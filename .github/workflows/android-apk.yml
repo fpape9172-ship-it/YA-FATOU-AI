@@ -64,8 +64,15 @@ jobs:
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
-          elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json and secrets.GOOGLE_SERVICES_JSON are absent; writing CI placeholder for compilation/tests. Add GOOGLE_SERVICES_JSON secret for live Firebase in CI APKs."
+            python3 -c 'import json; data=json.load(open("app/google-services.json","r",encoding="utf-8")); pkgs=[c.get("client_info",{}).get("android_client_info",{}).get("package_name") for c in data.get("client",[])]; keys=[k.get("current_key","") for c in data.get("client",[]) for k in c.get("api_key",[])]; assert "com.aistudio.yafatouai.x9k4mv" in pkgs, f"Missing com.aistudio.yafatouai.x9k4mv in {pkgs}"; assert any(k and "Placeholder" not in k for k in keys), "Placeholder API key found in GOOGLE_SERVICES_JSON secret"'
+            echo "FIREBASE_CONFIG_MODE=real" >> "$GITHUB_ENV"
+            echo "Loaded real Firebase configuration from GOOGLE_SERVICES_JSON secret."
+          elif [ -f app/google-services.json ] && ! grep -q "ya-fatou-ai-ci-placeholder\|AIzaSyCiPlaceholder" app/google-services.json; then
+            echo "FIREBASE_CONFIG_MODE=real" >> "$GITHUB_ENV"
+            echo "Using repository app/google-services.json."
+          else
+            echo "FIREBASE_CONFIG_MODE=placeholder" >> "$GITHUB_ENV"
+            echo "::warning::app/google-services.json and secrets.GOOGLE_SERVICES_JSON are absent; using CI placeholder ONLY for unit tests and compilation checks."
             python3 -c 'import json; cid = "000000000000-ciplaceholder000000000000000000.apps.googleusercontent.com"; data = {"project_info": {"project_number": "000000000000", "project_id": "ya-fatou-ai-ci-placeholder", "storage_bucket": "ya-fatou-ai-ci-placeholder.firebasestorage.app"}, "client": [{"client_info": {"mobilesdk_app_id": "1:000000000000:android:0000000000000000000000", "android_client_info": {"package_name": "com.aistudio.yafatouai.x9k4mv"}}, "oauth_client": [{"client_id": cid, "client_type": 3}], "api_key": [{"current_key": "AIzaSyCiPlaceholderKeyOnlyForCompilation00"}], "services": {"appinvite_service": {"other_platform_oauth_client": [{"client_id": cid, "client_type": 3}]}}}], "configuration_version": "1"}; open("app/google-services.json", "w", encoding="utf-8").write(json.dumps(data, indent=2))'
           fi
 
@@ -77,6 +84,13 @@ jobs:
 
       - name: Verify Release compilation and lint checks
         run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon --stacktrace --info
+
+      - name: Require real Firebase config before packaging downloadable APK
+        run: |
+          if [ "${FIREBASE_CONFIG_MODE:-}" != "real" ]; then
+            echo "::error::Missing real Firebase config (secrets.GOOGLE_SERVICES_JSON). Refusing to package an APK with a placeholder API key, which fails at runtime with 'API key not valid. Please pass a valid API key.' Add the GOOGLE_SERVICES_JSON secret in GitHub repository settings (copied from app/google-services.json in AI Studio) and re-run this workflow."
+            exit 1
+          fi
 
       - name: Assemble installable Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --info

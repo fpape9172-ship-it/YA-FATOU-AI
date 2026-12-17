@@ -174,9 +174,22 @@ class AiWorkspaceViewModel(
             } catch (e: Exception) {
                 Log.e(TAG, "Chat failed", e)
                 _chatStreamState.value = AiStreamState.Error(
-                    e.localizedMessage ?: "Erreur lors de la réponse IA."
+                    formatAiError(e, "Erreur lors de la réponse IA.")
                 )
             }
+        }
+    }
+
+    private fun formatAiError(e: Exception, fallback: String): String {
+        val raw = e.localizedMessage?.trim().orEmpty()
+        val lower = raw.lowercase()
+        return when {
+            "api key not valid" in lower || "api_key_invalid" in lower ->
+                "$raw — Clé Firebase invalide dans cet APK. Vérifiez le secret GOOGLE_SERVICES_JSON dans GitHub Actions."
+            "app check" in lower || "app attestation" in lower ->
+                "$raw — Échec de validation Firebase App Check."
+            raw.isNotBlank() -> raw
+            else -> fallback
         }
     }
 

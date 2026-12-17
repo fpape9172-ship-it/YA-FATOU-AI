@@ -1,0 +1,276 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile, academic level, language, theme, and AI assistant preferences.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this profile."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name shown in YA FATOU AI."
+        },
+        "email": {
+          "type": "string",
+          "description": "Optional user email from Google Sign-In."
+        },
+        "language": {
+          "type": "string",
+          "description": "Preferred UI and AI response language code (fr, en, es, ar, etc.)."
+        },
+        "schoolLevel": {
+          "type": "string",
+          "enum": ["COLLEGE", "LYCEE", "UNIVERSITE", "PRO"],
+          "description": "Selected academic level for the Studies space."
+        },
+        "themeMode": {
+          "type": "string",
+          "enum": ["OBSIDIAN_NEON", "EMERALD_DEEP", "LIGHT_MINT"],
+          "description": "Selected visual theme."
+        },
+        "webSearchDefault": {
+          "type": "boolean",
+          "description": "Whether real-time web grounding is enabled by default in chat."
+        },
+        "autoReadAloud": {
+          "type": "boolean",
+          "description": "Whether AI replies are automatically read aloud via TTS."
+        },
+        "reasoningMode": {
+          "type": "string",
+          "enum": ["BALANCED", "DEEP", "FAST"],
+          "description": "Default reasoning intensity for Gemini inference."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "language",
+        "schoolLevel",
+        "themeMode",
+        "webSearchDefault",
+        "autoReadAloud",
+        "reasoningMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Saved AI conversation session across YA FATOU AI spaces.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title."
+        },
+        "space": {
+          "type": "string",
+          "enum": ["CHAT", "WEB", "STUDIES", "CODE", "DOCS", "IMAGE", "VOICE", "TRANSLATE"],
+          "description": "Originating workspace."
+        },
+        "lastPreview": {
+          "type": "string",
+          "description": "Short preview of the latest message."
+        },
+        "webSearchEnabled": {
+          "type": "boolean",
+          "description": "Whether web search grounding was active."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Number of messages in this conversation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp()) when updated."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "space",
+        "lastPreview",
+        "webSearchEnabled",
+        "messageCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Individual message inside a user conversation.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Denormalized owner UID for fast security rule evaluation."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "model"],
+          "description": "Message author role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Markdown or plain text message body."
+        },
+        "space": {
+          "type": "string",
+          "enum": ["CHAT", "WEB", "STUDIES", "CODE", "DOCS", "IMAGE", "VOICE", "TRANSLATE"],
+          "description": "Space context."
+        },
+        "attachmentLabel": {
+          "type": "string",
+          "description": "Optional attached file or media label."
+        },
+        "attachmentMime": {
+          "type": "string",
+          "description": "Optional MIME type of attached file or media."
+        },
+        "webGrounded": {
+          "type": "boolean",
+          "description": "True when response used real-time web grounding."
+        },
+        "sourcesSummary": {
+          "type": "string",
+          "description": "Optional formatted web sources or citations."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "role",
+        "content",
+        "space",
+        "webGrounded",
+        "createdAt"
+      ]
+    },
+    "FavoriteItem": {
+      "title": "FavoriteItem",
+      "description": "Starred AI answer, study summary, code snippet, or translation saved by the user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Bookmark title."
+        },
+        "content": {
+          "type": "string",
+          "description": "Saved content body."
+        },
+        "space": {
+          "type": "string",
+          "enum": ["CHAT", "WEB", "STUDIES", "CODE", "DOCS", "IMAGE", "VOICE", "TRANSLATE"],
+          "description": "Category/space of the favorite."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Optional tags (max 10)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "content",
+        "space",
+        "createdAt"
+      ]
+    },
+    "SearchHistoryEntry": {
+      "title": "SearchHistoryEntry",
+      "description": "Saved search query and brief AI summary for quick recall.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase UID."
+        },
+        "query": {
+          "type": "string",
+          "description": "User search query."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Brief synthesized result."
+        },
+        "space": {
+          "type": "string",
+          "enum": ["CHAT", "WEB", "STUDIES", "CODE", "DOCS", "IMAGE", "VOICE", "TRANSLATE"],
+          "description": "Workspace where the search occurred."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp (FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "query",
+        "summary",
+        "space",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and YA FATOU AI settings."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "User AI conversation metadata."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Messages belonging to a user conversation."
+    },
+    "/users/{userId}/favorites/{favoriteId}": {
+      "schema": { "$ref": "#/entities/FavoriteItem" },
+      "description": "Saved important AI responses."
+    },
+    "/users/{userId}/search_history/{searchId}": {
+      "schema": { "$ref": "#/entities/SearchHistoryEntry" },
+      "description": "Saved real-time web and knowledge searches."
+    }
+  }
+}

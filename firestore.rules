@@ -1,0 +1,212 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSpace(space) {
+      return space in ['CHAT', 'WEB', 'STUDIES', 'CODE', 'DOCS', 'IMAGE', 'VOICE', 'TRANSLATE'];
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+             data.language is string && data.language.size() >= 1 && data.language.size() <= 30 &&
+             data.schoolLevel in ['COLLEGE', 'LYCEE', 'UNIVERSITE', 'PRO'] &&
+             data.themeMode in ['OBSIDIAN_NEON', 'EMERALD_DEEP', 'LIGHT_MINT'] &&
+             data.webSearchDefault is bool &&
+             data.autoReadAloud is bool &&
+             data.reasoningMode in ['BALANCED', 'DEEP', 'FAST'] &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidConversation(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             isValidSpace(data.space) &&
+             data.lastPreview is string && data.lastPreview.size() <= 500 &&
+             data.webSearchEnabled is bool &&
+             data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 10000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidChatMessage(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.role in ['user', 'model'] &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 50000 &&
+             isValidSpace(data.space) &&
+             (!('attachmentLabel' in data) || (data.attachmentLabel is string && data.attachmentLabel.size() <= 200)) &&
+             (!('attachmentMime' in data) || (data.attachmentMime is string && data.attachmentMime.size() <= 100)) &&
+             data.webGrounded is bool &&
+             (!('sourcesSummary' in data) || (data.sourcesSummary is string && data.sourcesSummary.size() <= 2000)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidFavoriteItem(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.content is string && data.content.size() >= 1 && data.content.size() <= 50000 &&
+             isValidSpace(data.space) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 10 && (data.tags.size() == 0 || data.tags[0] is string))) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidSearchHistoryEntry(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.query is string && data.query.size() >= 1 && data.query.size() <= 500 &&
+             data.summary is string && data.summary.size() <= 10000 &&
+             isValidSpace(data.space) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'language', 'schoolLevel',
+                         'themeMode', 'webSearchDefault', 'autoReadAloud',
+                         'reasoningMode', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'email', 'language', 'schoolLevel',
+                         'themeMode', 'webSearchDefault', 'autoReadAloud',
+                         'reasoningMode', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'language', 'schoolLevel',
+                         'themeMode', 'webSearchDefault', 'autoReadAloud',
+                         'reasoningMode', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /conversations/{conversationId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(conversationId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(conversationId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'space', 'lastPreview',
+                           'webSearchEnabled', 'messageCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'space', 'lastPreview',
+                           'webSearchEnabled', 'messageCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidConversation(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(conversationId) &&
+                         isValidConversation(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'space', 'lastPreview',
+                           'webSearchEnabled', 'messageCount', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(conversationId);
+
+        match /messages/{messageId} {
+          allow get: if isOwner(userId) && isValidId(userId) && isValidId(conversationId) && isValidId(messageId);
+          allow list: if isOwner(userId);
+
+          allow create: if isOwner(userId) &&
+                           isValidId(userId) &&
+                           isValidId(conversationId) &&
+                           isValidId(messageId) &&
+                           incoming().keys().hasAll([
+                             'userId', 'role', 'content', 'space', 'webGrounded', 'createdAt'
+                           ]) &&
+                           incoming().keys().hasOnly([
+                             'userId', 'role', 'content', 'space',
+                             'attachmentLabel', 'attachmentMime', 'webGrounded',
+                             'sourcesSummary', 'createdAt'
+                           ]) &&
+                           isValidChatMessage(incoming());
+
+          allow delete: if isOwner(userId) && isValidId(userId) && isValidId(conversationId) && isValidId(messageId);
+        }
+      }
+
+      match /favorites/{favoriteId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(favoriteId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(favoriteId) &&
+                         incoming().keys().hasAll(['userId', 'title', 'content', 'space', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'title', 'content', 'space', 'tags', 'createdAt']) &&
+                         isValidFavoriteItem(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(favoriteId) &&
+                         isValidFavoriteItem(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'tags']);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(favoriteId);
+      }
+
+      match /search_history/{searchId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(searchId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(searchId) &&
+                         incoming().keys().hasAll(['userId', 'query', 'summary', 'space', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'query', 'summary', 'space', 'createdAt']) &&
+                         isValidSearchHistoryEntry(incoming());
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(searchId);
+      }
+    }
+  }
+}

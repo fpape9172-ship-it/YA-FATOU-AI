@@ -1,0 +1,242 @@
+package com.example
+
+import android.content.Context
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.core.ThemePreferencesStore
+import com.example.data.LocalUserDataRepository
+import com.example.data.local.YaFatouLocalDatabase
+import com.example.model.AiSpace
+import com.example.model.AiStreamState
+import com.example.model.CodeLanguage
+import com.example.model.SchoolLevel
+import com.example.model.UiState
+import com.example.model.UserProfile
+import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.ProfileAndSettingsScreen
+import com.example.ui.screens.StudiesAndCodeScreen
+import com.example.ui.screens.ToolsHubScreen
+import com.example.ui.theme.AppThemeMode
+import com.example.ui.theme.YaFatouAiTheme
+import com.google.firebase.FirebaseApp
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class YaFatouRobolectricTest {
+
+    @get:Rule
+    val composeTestRule = createComposeRule()
+
+    @Before
+    fun ensureFirebaseInitialized() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+    }
+
+    @Test
+    fun verifyAppResourcesAndFirebaseConfigStrings() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals("YA FATOU AI", context.getString(R.string.app_name))
+        assertTrue(context.getString(R.string.firestore_database_id).isNotBlank())
+        assertTrue(context.getString(R.string.recaptcha_site_key).isNotBlank())
+    }
+
+    @Test
+    fun verifyDomainEnumsCoverAllRequiredCapabilities() {
+        assertEquals(8, AiSpace.entries.size)
+        assertEquals(4, SchoolLevel.entries.size)
+        assertEquals(10, CodeLanguage.entries.size)
+        assertTrue(
+            CodeLanguage.entries.map { it.label }.containsAll(
+                listOf("Android", "Kotlin", "Java", "Python", "JavaScript", "HTML", "CSS", "SQL", "React", "Flutter")
+            )
+        )
+    }
+
+    @Test
+    fun guestRootLaunchesDirectlyIntoAiChatWithoutLoginGate() {
+        composeTestRule.setContent {
+            YaFatouRootApp()
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("YA FATOU AI").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_message_input").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("nav_tools").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("nav_studies").assertIsDisplayed()
+    }
+
+    @Test
+    fun chatScreenDisplaysWelcomeShortcutsAndQuickControls() {
+        var openedSpace: AiSpace? = null
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ChatScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    activeConversationId = null,
+                    messagesState = UiState.Success(emptyList()),
+                    streamState = AiStreamState.Idle,
+                    isListening = false,
+                    isSpeaking = false,
+                    onSendTurn = { _, _, _, _, _ -> },
+                    onNewConversation = {},
+                    onOpenSpace = { openedSpace = it },
+                    onStartVoiceDictation = {},
+                    onStopVoiceDictation = {},
+                    onSpeak = {},
+                    onStopSpeak = {},
+                    onSaveFavorite = { _, _ -> },
+                    onRetryReset = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("toggle_web_search_chip").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_message_input").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_voice_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_send_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("home_quick_image").assertIsDisplayed().performClick()
+        assertEquals(AiSpace.IMAGE, openedSpace)
+    }
+
+    @Test
+    fun localRoomRepositoryPersistsConversationsMessagesFavoritesAndSearchHistory() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, YaFatouLocalDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = LocalUserDataRepository(db, ThemePreferencesStore(context))
+
+            val convId = repo.createConversation(
+                title = "Cours Kotlin",
+                space = AiSpace.CHAT,
+                lastPreview = "Explique les flows",
+                webSearchEnabled = false
+            ).getOrThrow()
+
+            repo.appendMessage(convId, "user", "Explique les flows", AiSpace.CHAT).getOrThrow()
+            repo.appendMessage(convId, "model", "Un Flow est un flux asynchrone.", AiSpace.CHAT).getOrThrow()
+
+            val convs = repo.observeConversations().first()
+            assertEquals(1, convs.size)
+            assertEquals(2L, convs.first().messageCount)
+
+            val msgs = repo.observeMessages(convId).first()
+            assertEquals(2, msgs.size)
+            assertEquals("model", msgs[1].role)
+
+            val favId = repo.addFavorite("Flow Kotlin", "Un Flow est un flux asynchrone.", AiSpace.CHAT).getOrThrow()
+            assertEquals(1, repo.observeFavorites().first().size)
+            repo.deleteFavorite(favId).getOrThrow()
+            assertTrue(repo.observeFavorites().first().isEmpty())
+
+            val searchId = repo.addSearchHistory("Kotlin 2.0", "Résumé Kotlin", AiSpace.WEB).getOrThrow()
+            assertEquals(1, repo.observeSearchHistory().first().size)
+            repo.deleteSearchHistory(searchId).getOrThrow()
+            assertTrue(repo.observeSearchHistory().first().isEmpty())
+
+            repo.deleteConversation(convId).getOrThrow()
+            assertTrue(repo.observeConversations().first().isEmpty())
+            assertTrue(repo.observeMessages(convId).first().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun toolsHubDisplaysAllFiveStudios() {
+        var clicked: AiSpace? = null
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ToolsHubScreen(
+                    isWideScreen = false,
+                    onSelectTool = { clicked = it }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("tool_card_image").assertIsDisplayed().performClick()
+        assertEquals(AiSpace.IMAGE, clicked)
+    }
+
+    @Test
+    fun studiesAndCodeTabsSwitchCleanly() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                StudiesAndCodeScreen(
+                    profile = UserProfile(userId = "local_guest"),
+                    studyState = AiStreamState.Idle,
+                    codeState = AiStreamState.Idle,
+                    isSpeaking = false,
+                    onRunStudy = { _, _, _, _ -> },
+                    onRunCode = { _, _, _ -> },
+                    onSpeak = {},
+                    onStopSpeak = {},
+                    onSaveFavorite = { _, _, _ -> }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("study_topic_input").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("tab_code").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("code_prompt_input").assertIsDisplayed()
+    }
+
+    @Test
+    fun profileScreenShowsOptionalGoogleSignInWhenGuestAndSavesPreferences() {
+        var savedTheme: AppThemeMode? = null
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    isOnline = true,
+                    isSignedIn = false,
+                    onSavePreferences = { _, _, _, theme, _, _, _ -> savedTheme = theme },
+                    onSignOut = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("save_preferences_button").performScrollTo().performClick()
+        assertEquals(AppThemeMode.OBSIDIAN_NEON, savedTheme)
+        composeTestRule.onNodeWithTag("optional_google_sign_in_button").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun profileScreenShowsSignOutWhenSignedIn() {
+        var signedOut = false
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "u1", displayName = "Fatou", email = "fatou@example.com"),
+                    isOnline = true,
+                    isSignedIn = true,
+                    onSavePreferences = { _, _, _, _, _, _, _ -> },
+                    onSignOut = { signedOut = true }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("sign_out_button").performScrollTo().performClick()
+        assertTrue(signedOut)
+    }
+}

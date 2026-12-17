@@ -1,0 +1,6 @@
+{
+  "name": "YA FATOU AI",
+  "description": "Assistant IA complet avec chat intelligent, génération d'images, assistant vocal, traducteur multilingue, recherche web, espace études, programmation et analyse de documents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

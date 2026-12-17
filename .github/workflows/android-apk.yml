@@ -26,11 +26,7 @@ jobs:
         with:
           accept-android-sdk-licenses: true
           log-accepted-android-sdk-licenses: true
-          packages: |
-            platform-tools
-            platforms;android-36
-            platforms;android-36.1
-            build-tools;36.0.0
+          packages: 'platform-tools platforms;android-36 platforms;android-36.1 build-tools;36.0.0'
 
       - name: Print Android SDK diagnostics
         run: |
@@ -43,31 +39,47 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Restore debug keystore for debug APK signing
+      - name: Restore or generate debug keystore for debug APK signing
         run: |
-          if [ ! -f debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              echo "debug.keystore.base64 not present in repo; generating standard Android debug keystore for CI signing."
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
 
-      - name: Optional Firebase google-services.json from Secret
+      - name: Ensure Firebase google-services.json for CI build
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          elif [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json and secrets.GOOGLE_SERVICES_JSON are absent; writing CI placeholder for compilation/tests. Add GOOGLE_SERVICES_JSON secret for live Firebase in CI APKs."
+            python3 -c 'import json; data = {"project_info": {"project_number": "000000000000", "project_id": "ya-fatou-ai-ci-placeholder", "storage_bucket": "ya-fatou-ai-ci-placeholder.firebasestorage.app"}, "client": [{"client_info": {"mobilesdk_app_id": "1:000000000000:android:0000000000000000000000", "android_client_info": {"package_name": "com.aistudio.yafatouai.x9k4mv"}}, "oauth_client": [], "api_key": [{"current_key": "AIzaSyCiPlaceholderKeyOnlyForCompilation00"}], "services": {"appinvite_service": {"other_platform_oauth_client": []}}}], "configuration_version": "1"}; open("app/google-services.json", "w", encoding="utf-8").write(json.dumps(data, indent=2))'
           fi
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
       - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace --info
 
       - name: Verify Release compilation and lint checks
-        run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon
+        run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon --stacktrace --info
 
       - name: Assemble installable Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --info
 
       - name: Upload YA FATOU AI Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -100,7 +112,7 @@ jobs:
         run: |
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"
           chmod 600 "$RUNNER_TEMP/my-upload-key.jks"
-          KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks" ./gradlew :app:assembleRelease --no-daemon
+          KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks" ./gradlew :app:assembleRelease --no-daemon --stacktrace --info
 
       - name: Clean up temporary Release keystore
         if: always()

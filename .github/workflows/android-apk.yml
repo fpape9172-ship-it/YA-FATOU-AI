@@ -61,20 +61,123 @@ jobs:
       - name: Ensure Firebase google-services.json for CI build
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            python3 -c 'import json; data=json.load(open("app/google-services.json","r",encoding="utf-8")); pkgs=[c.get("client_info",{}).get("android_client_info",{}).get("package_name") for c in data.get("client",[])]; keys=[k.get("current_key","") for c in data.get("client",[]) for k in c.get("api_key",[])]; assert "com.aistudio.yafatouai.x9k4mv" in pkgs, f"Missing com.aistudio.yafatouai.x9k4mv in {pkgs}"; assert any(k and "Placeholder" not in k for k in keys), "Placeholder API key found in GOOGLE_SERVICES_JSON secret"'
-            echo "FIREBASE_CONFIG_MODE=real" >> "$GITHUB_ENV"
-            echo "Loaded real Firebase configuration from GOOGLE_SERVICES_JSON secret."
-          elif [ -f app/google-services.json ] && ! grep -q "ya-fatou-ai-ci-placeholder\|AIzaSyCiPlaceholder" app/google-services.json; then
-            echo "FIREBASE_CONFIG_MODE=real" >> "$GITHUB_ENV"
-            echo "Using repository app/google-services.json."
-          else
-            echo "FIREBASE_CONFIG_MODE=placeholder" >> "$GITHUB_ENV"
-            echo "::warning::app/google-services.json and secrets.GOOGLE_SERVICES_JSON are absent; using CI placeholder ONLY for unit tests and compilation checks."
-            python3 -c 'import json; cid = "000000000000-ciplaceholder000000000000000000.apps.googleusercontent.com"; data = {"project_info": {"project_number": "000000000000", "project_id": "ya-fatou-ai-ci-placeholder", "storage_bucket": "ya-fatou-ai-ci-placeholder.firebasestorage.app"}, "client": [{"client_info": {"mobilesdk_app_id": "1:000000000000:android:0000000000000000000000", "android_client_info": {"package_name": "com.aistudio.yafatouai.x9k4mv"}}, "oauth_client": [{"client_id": cid, "client_type": 3}], "api_key": [{"current_key": "AIzaSyCiPlaceholderKeyOnlyForCompilation00"}], "services": {"appinvite_service": {"other_platform_oauth_client": [{"client_id": cid, "client_type": 3}]}}}], "configuration_version": "1"}; open("app/google-services.json", "w", encoding="utf-8").write(json.dumps(data, indent=2))'
-          fi
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import json
+          import os
+          import re
+          import sys
+
+          EXPECTED_PACKAGE = "com.aistudio.yafatouai.x9k4mv"
+          EXPECTED_PROJECT = "gen-lang-client-0373461867"
+          TARGET_PATH = "app/google-services.json"
+
+          def fail(msg: str) -> None:
+              print(f"::error::{msg}", file=sys.stderr)
+              sys.exit(1)
+
+          def strip_bom_and_fences(text: str) -> str:
+              cleaned = text.lstrip("\ufeff").strip()
+              if cleaned.startswith("```"):
+                  lines = cleaned.splitlines()
+                  if lines and lines[0].lstrip().startswith("```"):
+                      lines = lines[1:]
+                  if lines and lines[-1].strip() == "```":
+                      lines = lines[:-1]
+                  cleaned = "\n".join(lines).strip()
+              return cleaned
+
+          def try_decode_json_or_b64(raw_value: str, source_name: str):
+              has_bom = raw_value.startswith("\ufeff")
+              cleaned = strip_bom_and_fences(raw_value)
+              if not cleaned:
+                  fail(
+                      f"{source_name} is set (raw_chars={len(raw_value)}), but contains only whitespace/empty lines. "
+                      f"Copy the full JSON from app/google-services.json in AI Studio (or encode it as single-line Base64) "
+                      f"and update the secret in GitHub Settings -> Secrets and variables -> Actions."
+                  )
+
+              # 1. Try direct JSON parse
+              try:
+                  return json.loads(cleaned), "raw-json"
+              except json.JSONDecodeError as direct_err:
+                  # 2. Fallback: try Base64-encoded JSON (common for safe mobile copy/paste)
+                  compact_b64 = re.sub(r"\s+", "", cleaned)
+                  b64_err_msg = None
+                  try:
+                      decoded_bytes = base64.b64decode(compact_b64, validate=True)
+                      decoded_text = strip_bom_and_fences(decoded_bytes.decode("utf-8"))
+                      return json.loads(decoded_text), "base64-json"
+                  except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as b64_err:
+                      b64_err_msg = f"{type(b64_err).__name__}: {b64_err}"
+
+                  fail(
+                      f"{source_name} is invalid (raw_chars={len(raw_value)}, trimmed_chars={len(cleaned)}, "
+                      f"has_bom={has_bom}, starts_with_brace={cleaned.startswith('{')}). "
+                      f"Direct JSON parse error: {direct_err.msg} (line {direct_err.lineno}, col {direct_err.colno}). "
+                      f"Base64 fallback error: {b64_err_msg}. "
+                      f"Paste either the complete JSON file starting with '{{' or its single-line Base64 encoding into GOOGLE_SERVICES_JSON."
+                  )
+
+          raw_json_secret = os.environ.get("GOOGLE_SERVICES_JSON", "")
+          raw_b64_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+
+          if raw_b64_secret.strip():
+              data, mode = try_decode_json_or_b64(raw_b64_secret, "secrets.GOOGLE_SERVICES_JSON_BASE64")
+          elif raw_json_secret != "":
+              data, mode = try_decode_json_or_b64(raw_json_secret, "secrets.GOOGLE_SERVICES_JSON")
+          elif os.path.isfile(TARGET_PATH):
+              with open(TARGET_PATH, "r", encoding="utf-8") as fh:
+                  repo_text = fh.read()
+              data, mode = try_decode_json_or_b64(repo_text, "repository app/google-services.json")
+          else:
+              fail(
+                  "Missing Firebase configuration: neither secrets.GOOGLE_SERVICES_JSON (or GOOGLE_SERVICES_JSON_BASE64) "
+                  "nor app/google-services.json is present. Add secrets.GOOGLE_SERVICES_JSON in GitHub repository settings "
+                  "(Settings -> Secrets and variables -> Actions) with the contents of app/google-services.json from AI Studio."
+              )
+
+          if not isinstance(data, dict):
+              fail("Firebase config root must be a JSON object.")
+
+          project_id = (data.get("project_info") or {}).get("project_id", "")
+          if not project_id or "placeholder" in project_id.lower() or project_id == "remixed-project-id":
+              fail(f"Invalid Firebase project_id '{project_id}'. Expected real project '{EXPECTED_PROJECT}'.")
+          if project_id != EXPECTED_PROJECT:
+              fail(f"Firebase project_id mismatch: found '{project_id}', expected '{EXPECTED_PROJECT}'.")
+
+          clients = data.get("client") or []
+          matching_client = next(
+              (
+                  c for c in clients
+                  if ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name") == EXPECTED_PACKAGE
+              ),
+              None,
+          )
+          if matching_client is None:
+              found_pkgs = [
+                  ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name")
+                  for c in clients
+              ]
+              fail(f"Firebase config is missing Android package '{EXPECTED_PACKAGE}'. Found packages: {found_pkgs}.")
+
+          api_keys = [k.get("current_key", "") for k in (matching_client.get("api_key") or [])]
+          if not any(k and "placeholder" not in k.lower() for k in api_keys):
+              fail(f"Firebase config for '{EXPECTED_PACKAGE}' has missing or placeholder API key.")
+
+          os.makedirs(os.path.dirname(TARGET_PATH), exist_ok=True)
+          with open(TARGET_PATH, "w", encoding="utf-8") as out:
+              json.dump(data, out, indent=2)
+              out.write("\n")
+
+          print(
+              f"Validated real Firebase configuration ({mode}): "
+              f"project_id={project_id}, package={EXPECTED_PACKAGE}, clients={len(clients)}."
+          )
+          PY
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -84,13 +187,6 @@ jobs:
 
       - name: Verify Release compilation and lint checks
         run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon --stacktrace --info
-
-      - name: Require real Firebase config before packaging downloadable APK
-        run: |
-          if [ "${FIREBASE_CONFIG_MODE:-}" != "real" ]; then
-            echo "::error::Missing real Firebase config (secrets.GOOGLE_SERVICES_JSON). Refusing to package an APK with a placeholder API key, which fails at runtime with 'API key not valid. Please pass a valid API key.' Add the GOOGLE_SERVICES_JSON secret in GitHub repository settings (copied from app/google-services.json in AI Studio) and re-run this workflow."
-            exit 1
-          fi
 
       - name: Assemble installable Debug APK
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --info

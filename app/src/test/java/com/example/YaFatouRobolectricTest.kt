@@ -258,4 +258,70 @@ class YaFatouRobolectricTest {
         composeTestRule.onNodeWithTag("sign_out_button").performScrollTo().performClick()
         assertTrue(signedOut)
     }
+
+    @Test
+    fun verifyFirebaseAiConfigAcceptsRealConfig() {
+        val options = FirebaseApp.getInstance().options
+        assertEquals("gen-lang-client-0373461867", options.projectId)
+        assertTrue(options.apiKey.isNotBlank())
+        assertTrue(!options.apiKey.contains("Placeholder", ignoreCase = true))
+        com.example.data.YaFatouAiService().verifyFirebaseAiConfig()
+    }
+
+    @Test
+    fun chatScreenDisplaysExplicitErrorBannerAndSuccessFallback() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ChatScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    activeConversationId = "conv-1",
+                    messagesState = UiState.Success(emptyList()),
+                    streamState = AiStreamState.Error("Clé API Firebase/Gemini invalide."),
+                    isListening = false,
+                    isSpeaking = false,
+                    onSendTurn = { _, _, _, _, _ -> },
+                    onNewConversation = {},
+                    onOpenSpace = {},
+                    onStartVoiceDictation = {},
+                    onStopVoiceDictation = {},
+                    onSpeak = {},
+                    onStopSpeak = {},
+                    onSaveFavorite = { _, _ -> },
+                    onRetryReset = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_error_banner").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Erreur YA FATOU AI").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Clé API Firebase/Gemini invalide.").assertIsDisplayed()
+    }
+
+    @Test
+    fun chatScreenDisplaysStreamSuccessFallbackWhenMessagesNotYetEmitted() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ChatScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    activeConversationId = "conv-1",
+                    messagesState = UiState.Success(emptyList()),
+                    streamState = AiStreamState.Success("Bonjour ! Voici une vraie réponse."),
+                    isListening = false,
+                    isSpeaking = false,
+                    onSendTurn = { _, _, _, _, _ -> },
+                    onNewConversation = {},
+                    onOpenSpace = {},
+                    onStartVoiceDictation = {},
+                    onStopVoiceDictation = {},
+                    onSpeak = {},
+                    onStopSpeak = {},
+                    onSaveFavorite = { _, _ -> },
+                    onRetryReset = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("YA FATOU AI").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Bonjour ! Voici une vraie réponse.").assertIsDisplayed()
+    }
 }

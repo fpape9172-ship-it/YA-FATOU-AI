@@ -23,13 +23,24 @@ import com.example.model.MediaAttachment
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
 import com.example.model.StudyMode
+import com.google.firebase.ai.type.APINotConfiguredException
+import com.google.firebase.ai.type.ContentBlockedException
+import com.google.firebase.ai.type.InvalidAPIKeyException
+import com.google.firebase.ai.type.PermissionMissingException
+import com.google.firebase.ai.type.PromptBlockedException
 import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseStoppedException
+import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
+import com.google.firebase.ai.type.ServiceDisabledException
+import com.google.firebase.ai.type.UnsupportedUserLocationException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 private const val TAG = "AiWorkspaceVM"
 
@@ -85,6 +96,7 @@ class AiWorkspaceViewModel(
         if (cleanText.isBlank()) return
 
         if (!networkMonitor.isCurrentlyOnline()) {
+            Log.w(TAG, "sendChatTurn aborted: device offline.")
             _chatStreamState.value = AiStreamState.Error(
                 "Hors ligne. Vérifiez votre connexion Internet puis réessayez."
             )
@@ -117,7 +129,9 @@ class AiWorkspaceViewModel(
                     attachmentMime = attachment?.mimeType,
                     webGrounded = useWebSearch,
                     newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
-                )
+                ).onFailure { err ->
+                    Log.e(TAG, "Failed to persist user message for convId=$convId", err)
+                }
 
                 val webBundle = if (useWebSearch) {
                     webSearchService.searchLive(cleanText, language)
@@ -141,7 +155,8 @@ class AiWorkspaceViewModel(
                 }
 
                 if (reply.isBlank()) {
-                    _chatStreamState.value = AiStreamState.Error("Le modèle a renvoyé une réponse vide.")
+                    Log.w(TAG, "Gemini returned blank reply for convId=$convId")
+                    _chatStreamState.value = AiStreamState.Error("Le modèle Gemini a renvoyé une réponse vide.")
                     return@launch
                 }
 
@@ -152,7 +167,9 @@ class AiWorkspaceViewModel(
                     space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
                     webGrounded = useWebSearch,
                     sourcesSummary = webBundle?.sourcesSummary
-                )
+                ).onFailure { err ->
+                    Log.e(TAG, "Failed to persist model reply for convId=$convId", err)
+                }
 
                 if (useWebSearch) {
                     userDataRepository.addSearchHistory(
@@ -172,7 +189,7 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Chat failed", e)
+                Log.e(TAG, "Chat failed [${e::class.java.simpleName}]", e)
                 _chatStreamState.value = AiStreamState.Error(
                     formatAiError(e, "Erreur lors de la réponse IA.")
                 )
@@ -183,13 +200,30 @@ class AiWorkspaceViewModel(
     private fun formatAiError(e: Exception, fallback: String): String {
         val raw = e.localizedMessage?.trim().orEmpty()
         val lower = raw.lowercase()
+        val typeName = e::class.java.simpleName
         return when {
-            "api key not valid" in lower || "api_key_invalid" in lower ->
-                "$raw — Clé Firebase invalide dans cet APK. Vérifiez le secret GOOGLE_SERVICES_JSON dans GitHub Actions."
-            "app check" in lower || "app attestation" in lower ->
-                "$raw — Échec de validation Firebase App Check."
-            raw.isNotBlank() -> raw
-            else -> fallback
+            e is InvalidAPIKeyException || "api key not valid" in lower || "api_key_invalid" in lower ->
+                "Clé API Firebase/Gemini invalide dans cet APK ($raw). Vérifiez app/google-services.json."
+            e is APINotConfiguredException || e is ServiceDisabledException ->
+                "API Firebase AI Logic non activée sur ce projet ($raw)."
+            e is PermissionMissingException || "app check" in lower || "app attestation" in lower ->
+                "Échec d'attestation Firebase App Check ($raw). Vérifiez Google Play Services et la connexion."
+            e is QuotaExceededException ->
+                "Quota Gemini dépassé pour le moment. Réessayez dans quelques instants ($raw)."
+            e is RequestTimeoutException ->
+                "Délai d'attente Gemini dépassé ($raw). Réessayez."
+            e is ContentBlockedException || e is PromptBlockedException ->
+                "Contenu bloqué par les filtres de sécurité Gemini ($raw)."
+            e is ResponseStoppedException ->
+                "Réponse interrompue avant la fin ($raw)."
+            e is UnsupportedUserLocationException ->
+                "Service Gemini indisponible dans cette région ($raw)."
+            e is ServiceConnectionHandshakeFailedException || e is IOException ->
+                "Erreur de connexion réseau vers Firebase/Gemini ($raw)."
+            raw.isNotBlank() ->
+                "$raw [$typeName]"
+            else ->
+                "$fallback [$typeName]"
         }
     }
 
@@ -231,8 +265,8 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Web search failed", e)
-                _webSearchState.value = AiStreamState.Error(e.localizedMessage ?: "Erreur de recherche Web.")
+                Log.e(TAG, "Web search failed [${e::class.java.simpleName}]", e)
+                _webSearchState.value = AiStreamState.Error(formatAiError(e, "Erreur de recherche Web."))
             }
         }
     }
@@ -247,6 +281,10 @@ class AiWorkspaceViewModel(
     ) {
         val clean = topic.trim()
         if (clean.isBlank()) return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _studyState.value = AiStreamState.Error("Connexion Internet requise pour l'espace Études.")
+            return
+        }
         viewModelScope.launch {
             _studyState.value = AiStreamState.Loading
             try {
@@ -280,8 +318,8 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Study request failed", e)
-                _studyState.value = AiStreamState.Error(e.localizedMessage ?: "Erreur dans l'espace Études.")
+                Log.e(TAG, "Study request failed [${e::class.java.simpleName}]", e)
+                _studyState.value = AiStreamState.Error(formatAiError(e, "Erreur dans l'espace Études."))
             }
         }
     }
@@ -294,6 +332,10 @@ class AiWorkspaceViewModel(
     ) {
         val clean = requestText.trim()
         if (clean.isBlank()) return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _codeState.value = AiStreamState.Error("Connexion Internet requise pour l'assistant code.")
+            return
+        }
         viewModelScope.launch {
             _codeState.value = AiStreamState.Loading
             try {
@@ -326,8 +368,8 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Code assistant failed", e)
-                _codeState.value = AiStreamState.Error(e.localizedMessage ?: "Erreur de l'assistant code.")
+                Log.e(TAG, "Code assistant failed [${e::class.java.simpleName}]", e)
+                _codeState.value = AiStreamState.Error(formatAiError(e, "Erreur de l'assistant code."))
             }
         }
     }
@@ -340,6 +382,10 @@ class AiWorkspaceViewModel(
     ) {
         val clean = sourceText.trim()
         if (clean.isBlank()) return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _translateState.value = AiStreamState.Error("Connexion Internet requise pour la traduction.")
+            return
+        }
         viewModelScope.launch {
             _translateState.value = AiStreamState.Loading
             try {
@@ -364,8 +410,8 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Translation failed", e)
-                _translateState.value = AiStreamState.Error(e.localizedMessage ?: "Erreur de traduction.")
+                Log.e(TAG, "Translation failed [${e::class.java.simpleName}]", e)
+                _translateState.value = AiStreamState.Error(formatAiError(e, "Erreur de traduction."))
             }
         }
     }
@@ -378,6 +424,10 @@ class AiWorkspaceViewModel(
     ) {
         val cleanInstr = instruction.trim().ifBlank {
             "Analyse en détail ce fichier (${attachment.displayName}), résume les points clés et signale toute anomalie ou information importante."
+        }
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _docAnalyzerState.value = AiStreamState.Error("Connexion Internet requise pour analyser ce document.")
+            return
         }
         viewModelScope.launch {
             _docAnalyzerState.value = AiStreamState.Loading
@@ -405,8 +455,8 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Document analysis failed", e)
-                _docAnalyzerState.value = AiStreamState.Error(e.localizedMessage ?: "Erreur lors de l'analyse.")
+                Log.e(TAG, "Document analysis failed [${e::class.java.simpleName}]", e)
+                _docAnalyzerState.value = AiStreamState.Error(formatAiError(e, "Erreur lors de l'analyse."))
             }
         }
     }
@@ -414,6 +464,10 @@ class AiWorkspaceViewModel(
     fun askVoiceAssistant(spokenQuery: String, language: String, readAloud: Boolean = true) {
         val clean = spokenQuery.trim()
         if (clean.isBlank()) return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _voiceAssistantState.value = AiStreamState.Error("Connexion Internet requise pour l'assistant vocal.")
+            return
+        }
         viewModelScope.launch {
             _voiceAssistantState.value = AiStreamState.Loading
             try {
@@ -435,8 +489,8 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Voice assistant failed", e)
-                _voiceAssistantState.value = AiStreamState.Error(e.localizedMessage ?: "Erreur de l'assistant vocal.")
+                Log.e(TAG, "Voice assistant failed [${e::class.java.simpleName}]", e)
+                _voiceAssistantState.value = AiStreamState.Error(formatAiError(e, "Erreur de l'assistant vocal."))
             }
         }
     }
@@ -464,9 +518,9 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Image generation failed", e)
+                Log.e(TAG, "Image generation failed [${e::class.java.simpleName}]", e)
                 _imageGenState.value = ImageGenUiState.Error(
-                    e.localizedMessage ?: "Échec de la génération d'image."
+                    formatAiError(e, "Échec de la génération d'image.")
                 )
             }
         }

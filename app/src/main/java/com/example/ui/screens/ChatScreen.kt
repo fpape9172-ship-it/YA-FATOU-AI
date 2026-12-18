@@ -178,7 +178,8 @@ fun ChatScreen(
     val messages = (messagesState as? UiState.Success)?.data.orEmpty()
 
     LaunchedEffect(messages.size, streamState) {
-        val total = messages.size + if (streamState is AiStreamState.Streaming || streamState is AiStreamState.Loading) 1 else 0
+        val hasExtraItem = streamState !is AiStreamState.Idle
+        val total = messages.size + if (hasExtraItem) 1 else 0
         if (total > 0) {
             listState.animateScrollToItem(total - 1)
         }
@@ -318,12 +319,29 @@ fun ChatScreen(
                         }
                     }
 
+                    if (streamState is AiStreamState.Success &&
+                        messages.lastOrNull()?.let { it.role == "model" && it.content == streamState.text } != true
+                    ) {
+                        item(key = "stream_success_fallback") {
+                            NeonGlowCard(highlighted = true) {
+                                Text(
+                                    text = "YA FATOU AI",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = glow.neonAccent
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                FormattedAiText(text = streamState.text)
+                            }
+                        }
+                    }
+
                     if (streamState is AiStreamState.Error) {
                         item(key = "stream_error") {
                             Surface(
                                 shape = MaterialTheme.shapes.medium,
                                 color = MaterialTheme.colorScheme.errorContainer,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                                modifier = Modifier.testTag("chat_error_banner")
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -332,12 +350,19 @@ fun ChatScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = streamState.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Erreur YA FATOU AI",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = streamState.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
                                     TextButton(onClick = onRetryReset) {
                                         Text("OK")
                                     }

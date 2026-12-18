@@ -7,7 +7,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.AppCheckRuntimeState
 import com.example.core.NetworkMonitor
+import com.example.core.classifyFirebaseFailure
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchBundle
@@ -256,12 +258,14 @@ class AiWorkspaceViewModel(
                     }
                 }
 
+                AppCheckRuntimeState.recordSuccess("Chat Gemini")
                 _chatStreamState.value = AiStreamState.Success(reply, webBundle?.sourcesSummary)
                 if (autoReadAloud) {
                     voiceManager.speak(reply, language)
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Chat timed out (convId=$resolvedConversationId)", e)
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Chat Gemini"))
                 _chatStreamState.value = AiStreamState.Error(
                     "Le serveur Gemini met trop de temps à répondre. Réessayez ou activez le mode Rapide."
                 )
@@ -270,7 +274,7 @@ class AiWorkspaceViewModel(
             } catch (e: Exception) {
                 Log.e(TAG, "Chat failed [${e::class.java.simpleName}]", e)
                 _chatStreamState.value = AiStreamState.Error(
-                    formatAiError(e, "Impossible d'obtenir une réponse de l'IA.")
+                    recordAndFormatAiError(e, "Impossible d'obtenir une réponse de l'IA.", "Chat Gemini")
                 )
             }
         }
@@ -303,6 +307,7 @@ class AiWorkspaceViewModel(
                     _webSearchState.value = AiStreamState.Streaming(partial, bundle.sourcesSummary)
                 }
                 if (answer.isNotBlank()) {
+                    AppCheckRuntimeState.recordSuccess("Recherche Web")
                     _webSearchState.value = AiStreamState.Success(answer, bundle.sourcesSummary)
                     userDataRepository.addSearchHistory(clean, answer.take(2000), AiSpace.WEB)
                         .onFailure { err -> Log.w(TAG, "Failed to save web search history", err) }
@@ -311,12 +316,13 @@ class AiWorkspaceViewModel(
                     _webSearchState.value = AiStreamState.Error("Aucun résultat généré.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Recherche Web"))
                 _webSearchState.value = AiStreamState.Error("Recherche Web expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Web search failed [${e::class.java.simpleName}]", e)
-                _webSearchState.value = AiStreamState.Error(formatAiError(e, "Erreur de recherche Web."))
+                _webSearchState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de recherche Web.", "Recherche Web"))
             }
         }
     }
@@ -367,6 +373,7 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
+                    AppCheckRuntimeState.recordSuccess("Études")
                     _studyState.value = AiStreamState.Success(answer)
                     userDataRepository.addSearchHistory(
                         "[${level.label} · $subject] $clean",
@@ -378,12 +385,13 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Error("Réponse pédagogique vide.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Études"))
                 _studyState.value = AiStreamState.Error("Délai dépassé pour l'espace Études. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Study request failed [${e::class.java.simpleName}]", e)
-                _studyState.value = AiStreamState.Error(formatAiError(e, "Erreur dans l'espace Études."))
+                _studyState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur dans l'espace Études.", "Études"))
             }
         }
     }
@@ -424,6 +432,7 @@ class AiWorkspaceViewModel(
                     _codeState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
+                    AppCheckRuntimeState.recordSuccess("Code")
                     _codeState.value = AiStreamState.Success(answer)
                     userDataRepository.addSearchHistory(
                         "[${codeLanguage.label}] ${clean.take(120)}",
@@ -434,12 +443,13 @@ class AiWorkspaceViewModel(
                     _codeState.value = AiStreamState.Error("Réponse de code vide.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Code"))
                 _codeState.value = AiStreamState.Error("Délai dépassé. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Code assistant failed [${e::class.java.simpleName}]", e)
-                _codeState.value = AiStreamState.Error(formatAiError(e, "Erreur de l'assistant code."))
+                _codeState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de l'assistant code.", "Code"))
             }
         }
     }
@@ -470,18 +480,20 @@ class AiWorkspaceViewModel(
                     _translateState.value = AiStreamState.Streaming(partial)
                 }
                 if (result.isNotBlank()) {
+                    AppCheckRuntimeState.recordSuccess("Traduction")
                     _translateState.value = AiStreamState.Success(result)
                     if (autoReadAloud) voiceManager.speak(result, targetLang)
                 } else {
                     _translateState.value = AiStreamState.Error("Traduction vide.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Traduction"))
                 _translateState.value = AiStreamState.Error("Traduction expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Translation failed [${e::class.java.simpleName}]", e)
-                _translateState.value = AiStreamState.Error(formatAiError(e, "Erreur de traduction."))
+                _translateState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de traduction.", "Traduction"))
             }
         }
     }
@@ -510,6 +522,7 @@ class AiWorkspaceViewModel(
                     _docAnalyzerState.value = AiStreamState.Streaming(partial)
                 }
                 if (result.isNotBlank()) {
+                    AppCheckRuntimeState.recordSuccess("Analyse Doc/Photo")
                     _docAnalyzerState.value = AiStreamState.Success(result)
                     userDataRepository.addSearchHistory(
                         "[${attachment.kind.label}] ${attachment.displayName}",
@@ -521,12 +534,13 @@ class AiWorkspaceViewModel(
                     _docAnalyzerState.value = AiStreamState.Error("Analyse vide.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Analyse Doc/Photo"))
                 _docAnalyzerState.value = AiStreamState.Error("L'analyse a expiré. Essayez un extrait plus court.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Document analysis failed [${e::class.java.simpleName}]", e)
-                _docAnalyzerState.value = AiStreamState.Error(formatAiError(e, "Erreur lors de l'analyse."))
+                _docAnalyzerState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur lors de l'analyse.", "Analyse Doc/Photo"))
             }
         }
     }
@@ -547,6 +561,7 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
+                    AppCheckRuntimeState.recordSuccess("Assistant Vocal")
                     _voiceAssistantState.value = AiStreamState.Success(answer)
                     if (readAloud) {
                         voiceManager.speak(answer, language)
@@ -555,12 +570,13 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Error("Réponse vocale vide.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Assistant Vocal"))
                 _voiceAssistantState.value = AiStreamState.Error("Temps de réponse dépassé.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Voice assistant failed [${e::class.java.simpleName}]", e)
-                _voiceAssistantState.value = AiStreamState.Error(formatAiError(e, "Erreur de l'assistant vocal."))
+                _voiceAssistantState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de l'assistant vocal.", "Assistant Vocal"))
             }
         }
     }
@@ -577,20 +593,23 @@ class AiWorkspaceViewModel(
             try {
                 val bitmap = aiService.generateImage(clean, referenceBitmap)
                 if (bitmap != null) {
+                    AppCheckRuntimeState.recordSuccess("Image IA")
                     _imageGenState.value = ImageGenUiState.Success(bitmap, clean)
                 } else {
                     _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le modèle.")
                 }
             } catch (e: TimeoutCancellationException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Image IA"))
                 _imageGenState.value = ImageGenUiState.Error("Génération d'image expirée après 60 secondes.")
             } catch (e: QuotaExceededException) {
+                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Image IA"))
                 _imageGenState.value = ImageGenUiState.Error("Quota dépassé (plan Firebase Blaze requis pour la génération d'images).")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed [${e::class.java.simpleName}]", e)
                 _imageGenState.value = ImageGenUiState.Error(
-                    formatAiError(e, "Échec de la génération d'image.")
+                    recordAndFormatAiError(e, "Échec de la génération d'image.", "Image IA")
                 )
             }
         }
@@ -599,6 +618,12 @@ class AiWorkspaceViewModel(
     override fun onCleared() {
         super.onCleared()
         voiceManager.release()
+    }
+
+    private fun recordAndFormatAiError(e: Throwable, fallback: String, source: String): String {
+        val report = classifyFirebaseFailure(e, source = source)
+        AppCheckRuntimeState.recordFailure(report)
+        return formatAiError(e, fallback)
     }
 
     companion object {

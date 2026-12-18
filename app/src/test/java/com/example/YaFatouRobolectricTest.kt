@@ -841,4 +841,80 @@ class YaFatouRobolectricTest {
         )
         assertEquals(null, prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
     }
+
+    @Test
+    fun classifyFirebaseFailurePinpointsExactHttp403CauseAndRedactsSecrets() {
+        val fakeKey = "AIza" + "Z".repeat(35)
+        val baseDiag = com.example.core.AppCheckDiagnostics(
+            firebaseInitialized = true,
+            projectId = "gen-lang-client-0373461867",
+            packageName = "com.aistudio.yafatouai.x9k4mv",
+            expectedPackageNameMatch = true,
+            providerInstalled = "reCAPTCHA Enterprise",
+            playServicesAvailable = true,
+            playServicesStatus = "Disponible et à jour",
+            signingSha1Hex = "89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A",
+            signatureMatchesRegisteredDebug = true
+        )
+
+        val debugUnreg = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("HTTP 403 App attestation failed")),
+            diag = baseDiag.copy(providerInstalled = "Debug Token (Stocké)"),
+            source = "Chat Gemini"
+        )
+        assertEquals(com.example.core.Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED, debugUnreg.cause)
+
+        val sigMismatch = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("HTTP 403 app check rejected")),
+            diag = baseDiag.copy(signingSha1Hex = "AA:BB:CC:DD", signatureMatchesRegisteredDebug = false),
+            source = "Chat Gemini"
+        )
+        assertEquals(com.example.core.Http403Cause.SIGNATURE_MISMATCH, sigMismatch.cause)
+
+        val recaptchaRejected = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("HTTP 403 reCAPTCHA failed key=$fakeKey")),
+            diag = baseDiag,
+            source = "Test App Check"
+        )
+        assertEquals(com.example.core.Http403Cause.APP_CHECK_RECAPTCHA_REJECTED, recaptchaRejected.cause)
+        assertFalse(recaptchaRejected.technicalSummary.contains(fakeKey))
+        assertTrue(recaptchaRejected.technicalSummary.contains("[CLÉ_MASQUÉE]"))
+
+        val apiKeyBlocked = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("API_KEY_ANDROID_APP_BLOCKED key=$fakeKey")),
+            diag = baseDiag,
+            source = "Chat Gemini"
+        )
+        assertEquals(com.example.core.Http403Cause.API_KEY_ANDROID_RESTRICTED, apiKeyBlocked.cause)
+        assertFalse(apiKeyBlocked.technicalSummary.contains(fakeKey))
+
+        val gmsMissing = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("HTTP 403 recaptcha unavailable")),
+            diag = baseDiag.copy(playServicesAvailable = false, playServicesStatus = "Absent sur l'appareil"),
+            source = "Test App Check"
+        )
+        assertEquals(com.example.core.Http403Cause.PLAY_SERVICES_UNAVAILABLE, gmsMissing.cause)
+
+        // Verify live StateFlow updates and visible diagnostic card + clearing on success
+        AppCheckRuntimeState.recordFailure(recaptchaRejected)
+        assertEquals(com.example.core.Http403Cause.APP_CHECK_RECAPTCHA_REJECTED, AppCheckRuntimeState.getSnapshot().lastFailure?.cause)
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    isOnline = true,
+                    isSignedIn = false,
+                    onSavePreferences = { _, _, _, _, _, _, _ -> },
+                    onSignOut = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("http_403_diagnostic_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("APP_CHECK_RECAPTCHA_REJECTED", substring = true).assertIsDisplayed()
+
+        AppCheckRuntimeState.recordSuccess("Chat Gemini")
+        assertEquals(null, AppCheckRuntimeState.getSnapshot().lastFailure)
+    }
 }

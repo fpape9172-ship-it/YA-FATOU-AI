@@ -46,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.AppCheckProbeResult
 import com.example.core.AppCheckRuntimeState
 import com.example.core.clearStoredDebugAppCheckToken
@@ -99,7 +100,7 @@ fun ProfileAndSettingsScreen(
 
     var isSigningIn by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
-    var diagnostics by remember { mutableStateOf(AppCheckRuntimeState.getSnapshot()) }
+    val diagnostics by AppCheckRuntimeState.stateFlow.collectAsStateWithLifecycle()
     var isProbingAppCheck by remember { mutableStateOf(false) }
     var probeStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
@@ -457,13 +458,23 @@ fun ProfileAndSettingsScreen(
             }
             Spacer(modifier = Modifier.height(10.dp))
             val shortSha1 = diagnostics.signingSha1Hex.ifBlank { "Indisponible" }
+            val sigCompatLabel = when {
+                diagnostics.signingSha1Hex.isBlank() -> "Indisponible"
+                diagnostics.signatureMatchesRegisteredDebug -> "Compatible (Debug enregistré)"
+                diagnostics.isDebugBuild -> "SHA-1 différent du Debug enregistré"
+                else -> "Clé Release distincte (à enregistrer)"
+            }
+            val pkgStatus = if (diagnostics.expectedPackageNameMatch) "OK" else "Écart détecté"
             val diagSummary = buildString {
                 appendLine("Projet Firebase : ${diagnostics.projectId.ifBlank { "Non défini" }}")
-                appendLine("Package APK : ${diagnostics.packageName.ifBlank { context.packageName }}")
+                appendLine("Package APK : ${diagnostics.packageName.ifBlank { context.packageName }} ($pkgStatus)")
                 appendLine("Build : ${if (diagnostics.isDebugBuild) "Debug" else "Release"}")
                 appendLine("Clé Firebase : ${diagnostics.apiKeyStatus}")
                 appendLine("Fournisseur App Check : ${diagnostics.providerInstalled}")
+                appendLine("Stratégie : ${diagnostics.appCheckStrategyNote}")
                 appendLine("Clé reCAPTCHA : ${if (diagnostics.recaptchaKeyPresent) "Valide" else "Absente/Invalide"}")
+                appendLine("Google Play Services : ${diagnostics.playServicesStatus}")
+                appendLine("Signature Firebase : $sigCompatLabel")
                 append("SHA-1 APK : $shortSha1")
             }
             Surface(
@@ -486,6 +497,48 @@ fun ProfileAndSettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
+            }
+            diagnostics.lastFailure?.let { failure ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("http_403_diagnostic_card")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "${failure.title} (${failure.source})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = "Code : ${failure.cause.code}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = failure.explanation,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = "Action : ${failure.nextSteps}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = "Détail technique : ${failure.technicalSummary}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
             }
             probeStatus?.let { (ok, message) ->
                 Spacer(modifier = Modifier.height(8.dp))
@@ -517,7 +570,7 @@ fun ProfileAndSettingsScreen(
                                 is AppCheckProbeResult.Success ->
                                     true to "Jeton App Check validé (${res.provider})."
                                 is AppCheckProbeResult.Failure ->
-                                    false to "Échec App Check (${res.rawType}) : ${res.reason}"
+                                    false to "${res.report.title} (${res.report.cause.code}). Consultez le bloc diagnostic ci-dessus."
                             }
                             isProbingAppCheck = false
                         }
@@ -542,6 +595,12 @@ fun ProfileAndSettingsScreen(
                                 appendLine("SHA-256 APK : ${diagnostics.signingSha256Hex}")
                             }
                             diagnostics.lastInitError?.let { appendLine("Erreur init : $it") }
+                            diagnostics.lastFailure?.let { f ->
+                                appendLine("Dernière erreur (${f.source}) : ${f.title} [${f.cause.code}]")
+                                appendLine("Explication : ${f.explanation}")
+                                appendLine("Action : ${f.nextSteps}")
+                                appendLine("Détail : ${f.technicalSummary}")
+                            }
                             probeStatus?.let { appendLine("Test App Check : ${it.second}") }
                         }
                         copyTextToClipboard(context, "Diagnostic YA FATOU AI", fullReport)
@@ -558,7 +617,6 @@ fun ProfileAndSettingsScreen(
                 OutlinedButton(
                     onClick = {
                         val cleared = clearStoredDebugAppCheckToken(context)
-                        diagnostics = AppCheckRuntimeState.getSnapshot()
                         probeStatus = if (cleared) {
                             true to "Jeton debug App Check effacé. Fermez puis rouvrez YA FATOU AI pour utiliser reCAPTCHA Enterprise."
                         } else {

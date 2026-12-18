@@ -6,13 +6,32 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import com.example.BuildConfig
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.firebase.FirebaseApp
+import com.google.firebase.ai.type.APINotConfiguredException
+import com.google.firebase.ai.type.InvalidAPIKeyException
+import com.google.firebase.ai.type.PermissionMissingException
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
+import com.google.firebase.ai.type.ServiceDisabledException
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
+import java.io.EOFException
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
+import javax.net.ssl.SSLException
 
 private const val TAG = "AppCheckInit"
 
@@ -21,43 +40,111 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
+internal const val EXPECTED_PACKAGE_NAME = "com.aistudio.yafatouai.x9k4mv"
+internal const val EXPECTED_FIREBASE_PROJECT_ID = "gen-lang-client-0373461867"
+internal const val REGISTERED_DEBUG_SHA1_HEX =
+    "89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A"
+
 private val FIREBASE_API_KEY_REGEX = Regex("^AIza[0-9A-Za-z_-]{30,}$")
+private val SECRET_REDACTION_REGEX = Regex("AIza[0-9A-Za-z_-]{20,}")
+
+enum class Http403Cause(val code: String) {
+    NONE("OK"),
+    API_KEY_INVALID("API_KEY_INVALID"),
+    API_KEY_ANDROID_RESTRICTED("API_KEY_ANDROID_APP_BLOCKED"),
+    AI_LOGIC_DISABLED("FIREBASE_AI_LOGIC_DISABLED"),
+    APP_CHECK_DEBUG_TOKEN_UNREGISTERED("APP_CHECK_DEBUG_TOKEN_UNREGISTERED"),
+    APP_CHECK_RECAPTCHA_REJECTED("APP_CHECK_RECAPTCHA_REJECTED"),
+    SIGNATURE_MISMATCH("APK_SIGNATURE_NOT_REGISTERED"),
+    PERMISSION_MISSING_IAM("FIREBASE_PERMISSION_DENIED_403"),
+    PLAY_SERVICES_UNAVAILABLE("PLAY_SERVICES_UNAVAILABLE"),
+    BILLING_REQUIRED("FIREBASE_BILLING_REQUIRED"),
+    AUTH_401("UNAUTHENTICATED_401"),
+    QUOTA_EXCEEDED("QUOTA_EXCEEDED_429"),
+    MODEL_NOT_FOUND("MODEL_NOT_FOUND_404"),
+    SERVICE_UNAVAILABLE("SERVICE_UNAVAILABLE_503"),
+    CLOCK_SKEW_OR_SSL("SSL_OR_CLOCK_SKEW"),
+    NETWORK_OR_DNS("NETWORK_OR_DNS"),
+    UNKNOWN("UNKNOWN_ERROR")
+}
+
+data class DiagnosticFailureReport(
+    val source: String,
+    val cause: Http403Cause,
+    val title: String,
+    val explanation: String,
+    val nextSteps: String,
+    val technicalSummary: String,
+    val timestampMs: Long = System.currentTimeMillis()
+)
 
 /**
  * Non-secret runtime diagnostics snapshot so testers and users on any Android device
- * can see exact Firebase, App Check, package, and signing-certificate status without logcat.
+ * can see exact Firebase, App Check, Play Services, signature, and HTTP 403 status without logcat.
  */
 data class AppCheckDiagnostics(
     val firebaseInitialized: Boolean = false,
     val projectId: String = "",
     val applicationId: String = "",
     val packageName: String = "",
+    val expectedPackageNameMatch: Boolean = true,
     val apiKeyStatus: String = "Inconnue",
     val isConfigPlaceholder: Boolean = false,
     val providerInstalled: String = "Non initialisé",
+    val appCheckStrategyNote: String = "reCAPTCHA Enterprise + Debug (Play Integrity non inclus)",
     val recaptchaKeyPresent: Boolean = false,
     val hasStoredDebugToken: Boolean = false,
+    val playServicesAvailable: Boolean = true,
+    val playServicesStatus: String = "Non vérifié",
     val isDebugBuild: Boolean = BuildConfig.DEBUG,
     val signingSha1Hex: String = "",
     val signingSha256Hex: String = "",
-    val lastInitError: String? = null
+    val signatureMatchesRegisteredDebug: Boolean = false,
+    val lastInitError: String? = null,
+    val lastFailure: DiagnosticFailureReport? = null,
+    val lastSuccessSource: String? = null,
+    val lastSuccessAtMs: Long? = null
 )
 
 sealed interface AppCheckProbeResult {
     data class Success(val expireTimeMs: Long, val provider: String) : AppCheckProbeResult
-    data class Failure(val reason: String, val rawType: String) : AppCheckProbeResult
+    data class Failure(val report: DiagnosticFailureReport) : AppCheckProbeResult {
+        val reason: String get() = "${report.title} — ${report.explanation}"
+        val rawType: String get() = report.cause.code
+    }
 }
 
 object AppCheckRuntimeState {
-    @Volatile
-    private var current: AppCheckDiagnostics = AppCheckDiagnostics()
+    private val _stateFlow = MutableStateFlow(AppCheckDiagnostics())
+    val stateFlow: StateFlow<AppCheckDiagnostics> = _stateFlow.asStateFlow()
 
-    fun getSnapshot(): AppCheckDiagnostics = current
+    fun getSnapshot(): AppCheckDiagnostics = _stateFlow.value
 
     internal fun update(snapshot: AppCheckDiagnostics) {
-        current = snapshot
+        _stateFlow.value = snapshot
+    }
+
+    fun recordFailure(report: DiagnosticFailureReport) {
+        val current = _stateFlow.value
+        _stateFlow.value = current.copy(lastFailure = report)
+    }
+
+    fun recordSuccess(source: String) {
+        val current = _stateFlow.value
+        _stateFlow.value = current.copy(
+            lastFailure = null,
+            lastSuccessSource = source,
+            lastSuccessAtMs = System.currentTimeMillis()
+        )
+    }
+
+    fun clearLastFailure() {
+        _stateFlow.value = _stateFlow.value.copy(lastFailure = null)
     }
 }
+
+internal fun redactDiagnosticSecrets(text: String): String =
+    SECRET_REDACTION_REGEX.replace(text, "[CLÉ_MASQUÉE]")
 
 internal fun isValidFirebaseApiKeyFormat(apiKey: String): Boolean {
     val cleaned = apiKey.trim()
@@ -81,11 +168,279 @@ internal fun isPlaceholderProjectId(projectId: String): Boolean {
         cleaned.equals("remixed-project-id", ignoreCase = true)
 }
 
+private fun collectChain(root: Throwable): List<Throwable> {
+    val chain = mutableListOf<Throwable>()
+    var current: Throwable? = root
+    val visited = HashSet<Throwable>()
+    while (current != null && visited.add(current) && chain.size < 10) {
+        chain += current
+        current = current.cause
+    }
+    return chain
+}
+
+internal fun classifyFirebaseFailure(
+    error: Throwable,
+    diag: AppCheckDiagnostics = AppCheckRuntimeState.getSnapshot(),
+    source: String = "Gemini IA"
+): DiagnosticFailureReport {
+    val chain = collectChain(error)
+    val combinedLower = chain.joinToString(" | ") {
+        "${it::class.java.simpleName} ${it.message.orEmpty()}"
+    }.lowercase()
+
+    val technicalRaw = chain
+        .mapNotNull { t ->
+            val msg = t.message?.trim().orEmpty()
+                .takeUnless { it.equals("Something unexpected happened.", ignoreCase = true) }
+            if (msg.isNullOrBlank()) t::class.java.simpleName else "${t::class.java.simpleName}: $msg"
+        }
+        .distinct()
+        .joinToString(" -> ")
+        .ifBlank { error::class.java.simpleName }
+    val technical = redactDiagnosticSecrets(technicalRaw).take(320)
+
+    val isUsingDebugProvider = diag.providerInstalled.contains("Debug", ignoreCase = true)
+    val hasDistinctSignature = diag.signingSha1Hex.isNotBlank() && !diag.signatureMatchesRegisteredDebug
+
+    return when {
+        chain.any { it is InvalidAPIKeyException } ||
+            "api key not valid" in combinedLower ||
+            "api_key_invalid" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.API_KEY_INVALID,
+                title = "Clé API Firebase invalide",
+                explanation = "La clé API contenue dans app/google-services.json est refusée par Firebase pour le projet $EXPECTED_FIREBASE_PROJECT_ID.",
+                nextSteps = "Vérifiez le vrai fichier app/google-services.json (ou le secret FIREBASE_API_KEY dans GitHub Actions) puis recompilez l'APK.",
+                technicalSummary = technical
+            )
+
+        "api_key_android_app_blocked" in combinedLower ||
+            "requests from this android client application are blocked" in combinedLower ||
+            "api_key_http_referrer_blocked" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.API_KEY_ANDROID_RESTRICTED,
+                title = "HTTP 403 — Clé API bloquée pour cette application Android",
+                explanation = "Les restrictions de la clé API dans Google Cloud Console bloquent le package $EXPECTED_PACKAGE_NAME ou son empreinte SHA-1.",
+                nextSteps = "Dans Google Cloud Console → Identifiants → Clé Android, autorisez le package $EXPECTED_PACKAGE_NAME et le SHA-1 affiché ci-dessus.",
+                technicalSummary = technical
+            )
+
+        chain.any { it is APINotConfiguredException || it is ServiceDisabledException } ||
+            "has not been used in project" in combinedLower ||
+            "is disabled" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.AI_LOGIC_DISABLED,
+                title = "HTTP 403 — API Firebase AI Logic désactivée",
+                explanation = "Le service Firebase AI Logic n'est pas activé ou pas encore initialisé sur le projet $EXPECTED_FIREBASE_PROJECT_ID.",
+                nextSteps = "Activez Firebase AI Logic dans Firebase Console (projet $EXPECTED_FIREBASE_PROJECT_ID) et vérifiez les API Google Cloud associées.",
+                technicalSummary = technical
+            )
+
+        "billing" in combinedLower || "blaze" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.BILLING_REQUIRED,
+                title = "Facturation Firebase requise (plan Blaze)",
+                explanation = "Le modèle demandé ou le quota dépasse le palier gratuit Firebase.",
+                nextSteps = "Vérifiez le plan de facturation du projet $EXPECTED_FIREBASE_PROJECT_ID dans Firebase Console.",
+                technicalSummary = technical
+            )
+
+        !diag.playServicesAvailable && (
+            "play services" in combinedLower ||
+                "googleplayservices" in combinedLower ||
+                "recaptcha" in combinedLower ||
+                "app attestation" in combinedLower ||
+                "403" in combinedLower
+            ) ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.PLAY_SERVICES_UNAVAILABLE,
+                title = "HTTP 403 — Google Play Services indisponible",
+                explanation = "L'attestation App Check (reCAPTCHA Enterprise) nécessite Google Play Services à jour sur ce téléphone (état : ${diag.playServicesStatus}).",
+                nextSteps = "Mettez à jour ou activez Google Play Services depuis le Play Store puis relancez « Tester App Check ».",
+                technicalSummary = technical
+            )
+
+        (isUsingDebugProvider) && (
+            "app check" in combinedLower ||
+                "app_check" in combinedLower ||
+                "app attestation" in combinedLower ||
+                "invalid_app_check_token" in combinedLower ||
+                "403" in combinedLower
+            ) ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
+                title = "HTTP 403 — Jeton debug App Check refusé",
+                explanation = "Cet APK Debug utilise un fournisseur Debug dont le jeton n'est pas enregistré dans Firebase App Check pour $EXPECTED_FIREBASE_PROJECT_ID.",
+                nextSteps = "Si un jeton debug est stocké, touchez « Réinitialiser jeton debug App Check » puis redémarrez pour utiliser reCAPTCHA Enterprise, ou enregistrez ce jeton dans Firebase Console → App Check.",
+                technicalSummary = technical
+            )
+
+        hasDistinctSignature && (
+            "app check" in combinedLower ||
+                "app_check" in combinedLower ||
+                "app attestation" in combinedLower ||
+                "recaptcha" in combinedLower ||
+                "403" in combinedLower
+            ) ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.SIGNATURE_MISMATCH,
+                title = "HTTP 403 — Signature APK non reconnue par Firebase",
+                explanation = "Le SHA-1 réel de cet APK diffère de l'empreinte Debug enregistrée dans app/google-services.json.",
+                nextSteps = "Ajoutez le SHA-1 et le SHA-256 affichés ci-dessus dans Firebase Console → Paramètres du projet → Application Android ($EXPECTED_PACKAGE_NAME) et vérifiez reCAPTCHA Enterprise.",
+                technicalSummary = technical
+            )
+
+        "recaptcha" in combinedLower ||
+            "app check" in combinedLower ||
+            "app_check" in combinedLower ||
+            "app attestation" in combinedLower ||
+            "invalid_app_check_token" in combinedLower ||
+            "app_check_token_expired" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.APP_CHECK_RECAPTCHA_REJECTED,
+                title = "HTTP 403 — Attestation App Check / reCAPTCHA refusée",
+                explanation = "Firebase App Check a rejeté la vérification reCAPTCHA Enterprise de cet appareil ou de cette session.",
+                nextSteps = "Vérifiez la date/heure automatique du téléphone, mettez à jour Google Play Services, vérifiez que la clé reCAPTCHA Enterprise autorise $EXPECTED_PACKAGE_NAME, et vérifiez que le SHA-1 de cet APK est enregistré dans Firebase.",
+                technicalSummary = technical
+            )
+
+        chain.any { it is PermissionMissingException } ||
+            "403" in combinedLower ||
+            "permission_denied" in combinedLower ||
+            "permission denied" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.PERMISSION_MISSING_IAM,
+                title = "HTTP 403 — Autorisation Firebase refusée",
+                explanation = "Firebase a renvoyé un refus HTTP 403 (autorisation manquante, application non reconnue ou App Check imposé).",
+                nextSteps = "Appuyez sur « Tester App Check » pour isoler le refus d'attestation, puis vérifiez Firebase AI Logic et les SHA-1/SHA-256 dans Firebase Console ($EXPECTED_FIREBASE_PROJECT_ID).",
+                technicalSummary = technical
+            )
+
+        "401" in combinedLower || "unauthenticated" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.AUTH_401,
+                title = "HTTP 401 — Requête non authentifiée",
+                explanation = "Firebase a rejeté l'authentification de la requête (clé API, projet ou jeton App Check invalide).",
+                nextSteps = "Vérifiez app/google-services.json et relancez « Tester App Check ».",
+                technicalSummary = technical
+            )
+
+        chain.any { it is QuotaExceededException } ||
+            "429" in combinedLower ||
+            "quota" in combinedLower ||
+            "resource_exhausted" in combinedLower ||
+            "too many requests" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.QUOTA_EXCEEDED,
+                title = "HTTP 429 — Quota Gemini temporairement atteint",
+                explanation = "Trop de requêtes ont été envoyées dans un court délai sur le projet Firebase.",
+                nextSteps = "Patientez quelques secondes puis réessayez ou passez en mode Rapide.",
+                technicalSummary = technical
+            )
+
+        chain.any { it is SSLException } ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.CLOCK_SKEW_OR_SSL,
+                title = "Erreur SSL ou date/heure incorrecte",
+                explanation = "La connexion sécurisée HTTPS vers Firebase/reCAPTCHA a échoué.",
+                nextSteps = "Activez la date et l'heure automatiques dans les réglages Android et désactivez tout proxy/VPN filtrant.",
+                technicalSummary = technical
+            )
+
+        chain.any {
+            it is UnknownHostException ||
+                it is ConnectException ||
+                it is SocketTimeoutException ||
+                it is RequestTimeoutException ||
+                it is TimeoutCancellationException ||
+                it is EOFException ||
+                it is ServiceConnectionHandshakeFailedException ||
+                it is IOException
+        } || "timeout" in combinedLower || "unable to resolve host" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.NETWORK_OR_DNS,
+                title = "Erreur réseau ou DNS vers Firebase",
+                explanation = "Impossible de joindre les serveurs Firebase, App Check ou Gemini depuis cette connexion.",
+                nextSteps = "Vérifiez le Wi-Fi / données mobiles, essayez sans VPN, puis relancez le test.",
+                technicalSummary = technical
+            )
+
+        "404" in combinedLower || "model not found" in combinedLower || "model_not_found" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.MODEL_NOT_FOUND,
+                title = "HTTP 404 — Modèle Gemini indisponible",
+                explanation = "Le modèle demandé n'est pas disponible pour ce projet ou cette région.",
+                nextSteps = "Réessayez (le secours automatique bascule sur gemini-3.5-flash-lite) ou vérifiez la région du projet.",
+                technicalSummary = technical
+            )
+
+        "503" in combinedLower || "502" in combinedLower || "overloaded" in combinedLower || "unavailable" in combinedLower ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.SERVICE_UNAVAILABLE,
+                title = "HTTP 503 — Service Gemini temporairement indisponible",
+                explanation = "Les serveurs Gemini sont momentanément surchargés.",
+                nextSteps = "Patientez quelques instants puis réessayez.",
+                technicalSummary = technical
+            )
+
+        else ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.UNKNOWN,
+                title = "Échec Firebase / Gemini",
+                explanation = "Une erreur inattendue est survenue pendant la communication avec Firebase.",
+                nextSteps = "Appuyez sur « Tester App Check » et « Copier » pour partager le rapport technique sans clé secrète.",
+                technicalSummary = technical
+            )
+    }
+}
+
+private fun checkGooglePlayServices(context: Context): Pair<Boolean, String> {
+    if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+        return true to "Environnement test (Robolectric)"
+    }
+    return try {
+        val code = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context)
+        when (code) {
+            ConnectionResult.SUCCESS -> true to "Disponible et à jour"
+            ConnectionResult.SERVICE_VERSION_UPDATE_REQUIRED -> false to "Mise à jour requise"
+            ConnectionResult.SERVICE_MISSING -> false to "Absent sur l'appareil"
+            ConnectionResult.SERVICE_DISABLED -> false to "Désactivé dans les réglages"
+            ConnectionResult.SERVICE_INVALID -> false to "Installation invalide"
+            ConnectionResult.SERVICE_UPDATING -> false to "Mise à jour en cours"
+            else -> false to "Indisponible (code $code)"
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Unable to check Google Play Services availability: ${e.message}")
+        true to "Non vérifiable"
+    }
+}
+
 fun configureAppCheck(context: Context, intent: Intent?) {
     val (sha1, sha256) = readSigningFingerprints(context)
     val recaptchaSiteKey = readRecaptchaSiteKey(context)
     val recaptchaValid = isValidRecaptchaSiteKey(recaptchaSiteKey)
     val pkgName = context.packageName
+    val pkgMatch = pkgName == EXPECTED_PACKAGE_NAME
+    val sha1MatchesDebug = sha1.equals(REGISTERED_DEBUG_SHA1_HEX, ignoreCase = true)
+    val (gmsAvailable, gmsStatus) = checkGooglePlayServices(context)
+    val existingFailure = AppCheckRuntimeState.getSnapshot().lastFailure
 
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
@@ -111,10 +466,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
         Log.i(
             TAG,
-            "Firebase initialized: projectId=$projectId, package=$pkgName, " +
+            "Firebase initialized: projectId=$projectId, package=$pkgName (match=$pkgMatch), " +
                 "debugBuild=${BuildConfig.DEBUG}, apiKeyStatus=$apiKeyStatus, " +
-                "recaptchaValid=$recaptchaValid, signingSha1=${sha1.take(20)}..., " +
-                "isPlaceholder=$looksLikePlaceholder"
+                "recaptchaValid=$recaptchaValid, gms=$gmsStatus, " +
+                "sha1MatchDebug=$sha1MatchesDebug, isPlaceholder=$looksLikePlaceholder"
         )
         if (looksLikePlaceholder) {
             Log.e(
@@ -177,7 +532,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                         DebugAppCheckProviderFactory.getInstance()
                     )
                     providerName = "Debug sans jeton (non enregistré)"
-                    initError = "Clé recaptcha_site_key absente ou invalide : l'attestation App Check risque d'être refusée sur cet appareil."
+                    initError = "Clé recaptcha_site_key absente ou invalide : l'attestation App Check risque d'être refusée (HTTP 403) sur cet appareil."
                 }
             }
         } else {
@@ -185,7 +540,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 providerName = "reCAPTCHA Enterprise"
             } else {
                 providerName = "Non installé"
-                initError = "Clé recaptcha_site_key absente ou invalide dans cette version Release. Les appels Gemini seront refusés (403)."
+                initError = "Clé recaptcha_site_key absente ou invalide dans cette version Release. Les appels Gemini seront refusés (HTTP 403)."
             }
         }
 
@@ -195,15 +550,20 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 projectId = projectId,
                 applicationId = appId,
                 packageName = pkgName,
+                expectedPackageNameMatch = pkgMatch,
                 apiKeyStatus = apiKeyStatus,
                 isConfigPlaceholder = looksLikePlaceholder,
                 providerInstalled = providerName,
                 recaptchaKeyPresent = recaptchaValid,
                 hasStoredDebugToken = hasStoredDebugToken,
+                playServicesAvailable = gmsAvailable,
+                playServicesStatus = gmsStatus,
                 isDebugBuild = BuildConfig.DEBUG,
                 signingSha1Hex = sha1,
                 signingSha256Hex = sha256,
-                lastInitError = initError
+                signatureMatchesRegisteredDebug = sha1MatchesDebug,
+                lastInitError = initError,
+                lastFailure = existingFailure
             )
         )
     } catch (e: Exception) {
@@ -211,19 +571,24 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         val existingApp = runCatching {
             if (FirebaseApp.getApps(context).isNotEmpty()) FirebaseApp.getInstance() else null
         }.getOrNull()
+        val diag = AppCheckDiagnostics(
+            firebaseInitialized = existingApp != null,
+            projectId = existingApp?.options?.projectId.orEmpty(),
+            applicationId = existingApp?.options?.applicationId.orEmpty(),
+            packageName = pkgName,
+            expectedPackageNameMatch = pkgMatch,
+            providerInstalled = "Erreur d'initialisation",
+            recaptchaKeyPresent = recaptchaValid,
+            playServicesAvailable = gmsAvailable,
+            playServicesStatus = gmsStatus,
+            isDebugBuild = BuildConfig.DEBUG,
+            signingSha1Hex = sha1,
+            signingSha256Hex = sha256,
+            signatureMatchesRegisteredDebug = sha1MatchesDebug,
+            lastInitError = redactDiagnosticSecrets(e.localizedMessage ?: e::class.java.simpleName)
+        )
         AppCheckRuntimeState.update(
-            AppCheckDiagnostics(
-                firebaseInitialized = existingApp != null,
-                projectId = existingApp?.options?.projectId.orEmpty(),
-                applicationId = existingApp?.options?.applicationId.orEmpty(),
-                packageName = pkgName,
-                providerInstalled = "Erreur d'initialisation",
-                recaptchaKeyPresent = recaptchaValid,
-                isDebugBuild = BuildConfig.DEBUG,
-                signingSha1Hex = sha1,
-                signingSha256Hex = sha256,
-                lastInitError = e.localizedMessage ?: e::class.java.simpleName
-            )
+            diag.copy(lastFailure = classifyFirebaseFailure(e, diag, source = "Initialisation App Check"))
         )
     }
 }
@@ -249,6 +614,7 @@ fun clearStoredDebugAppCheckToken(context: Context): Boolean {
         AppCheckRuntimeState.update(
             current.copy(
                 hasStoredDebugToken = false,
+                lastFailure = null,
                 providerInstalled = if (current.providerInstalled == "Debug Token (Stocké)") {
                     "Réinitialisé (redémarrer)"
                 } else {
@@ -292,46 +658,62 @@ private fun installRecaptchaProvider(siteKey: String?): Boolean {
 
 /**
  * Performs a real Firebase App Check token fetch (no mocking) so users and testers
- * can immediately diagnose attestation / Play Services / signature issues on device.
+ * can immediately diagnose HTTP 403 / attestation / Play Services / signature issues on device.
  */
 suspend fun probeAppCheckToken(forceRefresh: Boolean = true): AppCheckProbeResult {
     val diag = AppCheckRuntimeState.getSnapshot()
     if (!diag.firebaseInitialized) {
-        return AppCheckProbeResult.Failure(
-            reason = diag.lastInitError ?: "Firebase n'est pas initialisé dans cet APK.",
-            rawType = "FirebaseNotInitialized"
+        val report = DiagnosticFailureReport(
+            source = "Test App Check",
+            cause = Http403Cause.UNKNOWN,
+            title = "Firebase non initialisé",
+            explanation = diag.lastInitError ?: "Firebase n'est pas initialisé dans cet APK.",
+            nextSteps = "Vérifiez app/google-services.json et recompilez l'APK.",
+            technicalSummary = "FirebaseNotInitialized"
         )
+        AppCheckRuntimeState.recordFailure(report)
+        return AppCheckProbeResult.Failure(report)
     }
     if (diag.isConfigPlaceholder) {
-        return AppCheckProbeResult.Failure(
-            reason = "Configuration Firebase absente ou invalide dans cet APK (projet=${diag.projectId}).",
-            rawType = "PlaceholderConfig"
+        val report = DiagnosticFailureReport(
+            source = "Test App Check",
+            cause = Http403Cause.API_KEY_INVALID,
+            title = "Configuration Firebase invalide",
+            explanation = "Clé API ou identifiant projet manquant/factice (projet=${diag.projectId}).",
+            nextSteps = "Recompilez l'APK avec le vrai app/google-services.json du projet $EXPECTED_FIREBASE_PROJECT_ID.",
+            technicalSummary = "PlaceholderConfig"
         )
+        AppCheckRuntimeState.recordFailure(report)
+        return AppCheckProbeResult.Failure(report)
     }
     return try {
         val result = FirebaseAppCheck.getInstance().getAppCheckToken(forceRefresh).await()
         if (result.token.isNotBlank()) {
             Log.i(TAG, "App Check probe succeeded (expireTimeMs=${result.expireTimeMillis}).")
+            AppCheckRuntimeState.recordSuccess("Test App Check")
             AppCheckProbeResult.Success(
                 expireTimeMs = result.expireTimeMillis,
                 provider = diag.providerInstalled
             )
         } else {
-            AppCheckProbeResult.Failure(
-                reason = "Jeton App Check vide retourné par Firebase.",
-                rawType = "EmptyToken"
+            val report = DiagnosticFailureReport(
+                source = "Test App Check",
+                cause = Http403Cause.APP_CHECK_RECAPTCHA_REJECTED,
+                title = "HTTP 403 potentiel — Jeton App Check vide",
+                explanation = "Firebase App Check a retourné un jeton vide.",
+                nextSteps = "Vérifiez votre connexion réseau, Google Play Services et la date/heure du téléphone.",
+                technicalSummary = "EmptyToken"
             )
+            AppCheckRuntimeState.recordFailure(report)
+            AppCheckProbeResult.Failure(report)
         }
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        val msg = generateSequence<Throwable>(e) { it.cause }
-            .mapNotNull { t -> t.localizedMessage?.trim()?.takeIf { it.isNotBlank() }?.let { "${t::class.java.simpleName}: $it" } }
-            .distinct()
-            .joinToString(" -> ")
-            .ifBlank { e::class.java.simpleName }
-        Log.e(TAG, "App Check probe failed: $msg", e)
-        AppCheckProbeResult.Failure(reason = msg, rawType = e::class.java.simpleName)
+        val report = classifyFirebaseFailure(e, diag, source = "Test App Check")
+        Log.e(TAG, "App Check probe failed [${report.cause.code}]: ${report.technicalSummary}", e)
+        AppCheckRuntimeState.recordFailure(report)
+        AppCheckProbeResult.Failure(report)
     }
 }
 

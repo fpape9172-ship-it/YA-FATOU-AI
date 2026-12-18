@@ -40,68 +40,129 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Restore and verify official debug keystore for debug APK signing
+        id: restore_debug_keystore
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
           EXPECTED_SHA1="89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A"
           EXPECTED_SHA256="7C:BC:E1:6F:1E:9F:C7:1C:0B:14:A5:87:0D:22:A5:E1:40:0F:02:E1:E1:DE:28:3F:1A:1C:39:CB:5D:B2:84:42"
-          CLEAN_SECRET_B64=$(printf '%s' "${DEBUG_KEYSTORE_BASE64:-}" | tr -d '[:space:]')
+          KS_PATH="${GITHUB_WORKSPACE:-$PWD}/debug.keystore"
+          B64_PATH="${GITHUB_WORKSPACE:-$PWD}/debug.keystore.base64"
+
+          # Sanitize secret safely (strip BOM, zero-width chars, smart/ASCII quotes, whitespace) without ever printing its value
+          CLEAN_SECRET_B64=$(printf '%s' "${DEBUG_KEYSTORE_BASE64:-}" | python3 -c '
+          import re, sys
+          s = sys.stdin.read()
+          s = re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060\ufeff]+", "", s)
+          if len(s) >= 2 and s[0] in ("\"", "\x27", "\u201c", "\u2018") and s[-1] in ("\"", "\x27", "\u201d", "\u2019"):
+              s = s[1:-1]
+          print(s, end="")
+          ')
+
+          # Helper: strict Base64 decode with non-secret structural diagnostics
+          strict_b64_decode() {
+            local b64_input="$1"
+            local out_path="$2"
+            local label="$3"
+            printf '%s' "$b64_input" | python3 -c '
+          import base64, binascii, hashlib, re, sys
+          out_path, label = sys.argv[1], sys.argv[2]
+          raw = re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060\ufeff]+", "", sys.stdin.read())
+          invalid_count = len(re.findall(r"[^A-Za-z0-9+/=]", raw))
+          eq_count = raw.count("=")
+          print(f"{label} stats: chars={len(raw)} (expected 3536), mod4={len(raw) % 4}, invalid_chars={invalid_count}, padding_eq={eq_count} (expected 2)")
+          if not raw:
+              print(f"::error::{label} est vide.", file=sys.stderr)
+              sys.exit(1)
+          if invalid_count > 0:
+              print(f"::error::{label} contient {invalid_count} caractère(s) non-Base64 (hors A-Z, a-z, 0-9, +, /, =).", file=sys.stderr)
+              sys.exit(1)
+          if len(raw) % 4 != 0:
+              print(f"::error::{label} est tronqué ou incomplet (longueur {len(raw)} non multiple de 4 ; attendu 3536).", file=sys.stderr)
+              sys.exit(1)
+          try:
+              data = base64.b64decode(raw, validate=True)
+          except (binascii.Error, ValueError) as exc:
+              print(f"::error::{label} : décodage Base64 strict refusé ({exc}).", file=sys.stderr)
+              sys.exit(1)
+          with open(out_path, "wb") as fh:
+              fh.write(data)
+          print(f"{label} decoded: bytes={len(data)} (expected 2650), sha256={hashlib.sha256(data).hexdigest()}")
+          ' "$out_path" "$label"
+          }
+
+          echo "=== DEBUG KEYSTORE DIAGNOSTICS ==="
+          echo "event=${GITHUB_EVENT_NAME:-<local>} ref=${GITHUB_REF:-<local>}"
+          echo "workspace=${GITHUB_WORKSPACE:-$PWD}"
+          echo "target_keystore_path=$KS_PATH (Gradle uses \${rootDir}/debug.keystore)"
+          echo "debug.keystore exists: $([ -f "$KS_PATH" ] && echo "yes ($(wc -c < "$KS_PATH") bytes)" || echo "no")"
+          echo "debug.keystore.base64 exists: $([ -f "$B64_PATH" ] && echo "yes ($(wc -c < "$B64_PATH") bytes)" || echo "no")"
+          echo "app/debug.keystore exists (unused by Gradle): $([ -f "${GITHUB_WORKSPACE:-$PWD}/app/debug.keystore" ] && echo "yes" || echo "no")"
+          echo "secrets.DEBUG_KEYSTORE_BASE64 present: $([ -n "$CLEAN_SECRET_B64" ] && echo "yes (${#CLEAN_SECRET_B64} chars)" || echo "no (0 chars)")"
+          echo "=================================="
+
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -z "$CLEAN_SECRET_B64" ] && [ ! -f "$B64_PATH" ]; then
+            echo "::warning::Sur les pull requests depuis un fork, GitHub masque les secrets du dépôt (DEBUG_KEYSTORE_BASE64)."
+          fi
+
           TMP_B64_KS=$(mktemp)
           TMP_SECRET_KS=$(mktemp)
           trap 'rm -f "$TMP_B64_KS" "$TMP_SECRET_KS"' EXIT
 
-          # Restore debug.keystore from existing official backup if absent (never generate a new key)
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              if ! tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore; then
+          # Restore debug.keystore at repository root (matching Gradle ${rootDir}/debug.keystore) — never generate a new key
+          if [ ! -f "$KS_PATH" ]; then
+            if [ -f "$B64_PATH" ]; then
+              if ! strict_b64_decode "$(cat "$B64_PATH")" "$KS_PATH" "debug.keystore.base64"; then
                 echo "::error::Échec du décodage de debug.keystore.base64. Build interrompu sans générer de nouvelle clé."
                 exit 1
               fi
-              chmod 600 debug.keystore
+              chmod 600 "$KS_PATH"
               echo "Restored official debug.keystore from repository debug.keystore.base64."
             elif [ -n "$CLEAN_SECRET_B64" ]; then
-              if ! printf '%s' "$CLEAN_SECRET_B64" | base64 -d > debug.keystore; then
-                echo "::error::Échec du décodage de secrets.DEBUG_KEYSTORE_BASE64. Build interrompu sans générer de nouvelle clé."
+              if ! strict_b64_decode "$CLEAN_SECRET_B64" "$KS_PATH" "secrets.DEBUG_KEYSTORE_BASE64"; then
+                echo "::error::Échec du décodage de secrets.DEBUG_KEYSTORE_BASE64. Copiez l'intégralité du fichier debug.keystore.base64 (3 536 caractères exacts, finissant par ==) dans GitHub Secrets."
                 exit 1
               fi
-              chmod 600 debug.keystore
+              chmod 600 "$KS_PATH"
               echo "Restored official debug.keystore from secrets.DEBUG_KEYSTORE_BASE64."
             else
-              echo "::error::debug.keystore, debug.keystore.base64 et secrets.DEBUG_KEYSTORE_BASE64 sont absents. Refus de générer une nouvelle clé (provoquerait HTTP 403 APK_SIGNATURE_NOT_REGISTERED)."
+              echo "::error::debug.keystore, debug.keystore.base64 et secrets.DEBUG_KEYSTORE_BASE64 sont absents. Vérifiez que debug.keystore.base64 est bien synchronisé sur la branche '${GITHUB_REF_NAME:-main}' OU que le Repository secret exact 'DEBUG_KEYSTORE_BASE64' (pas un Environment secret) est configuré dans GitHub Settings -> Secrets and variables -> Actions. Refus de générer une nouvelle clé."
               exit 1
             fi
           fi
 
-          if [ ! -s debug.keystore ]; then
+          if [ ! -s "$KS_PATH" ]; then
             echo "::error::debug.keystore est absent ou vide après restauration. Build interrompu."
             exit 1
           fi
 
           # Always verify byte-for-byte identity between debug.keystore and debug.keystore.base64 when present
-          if [ -f debug.keystore.base64 ]; then
-            if ! tr -d '[:space:]' < debug.keystore.base64 | base64 -d > "$TMP_B64_KS"; then
+          if [ -f "$B64_PATH" ]; then
+            if ! strict_b64_decode "$(cat "$B64_PATH")" "$TMP_B64_KS" "debug.keystore.base64"; then
               echo "::error::Impossible de décoder debug.keystore.base64 pour la vérification octet par octet."
               exit 1
             fi
-            if ! cmp -s debug.keystore "$TMP_B64_KS"; then
+            if ! cmp -s "$KS_PATH" "$TMP_B64_KS"; then
               echo "::error::debug.keystore et debug.keystore.base64 ne correspondent PAS octet par octet. Build interrompu."
               exit 1
             fi
-            echo "Verified debug.keystore matches decoded debug.keystore.base64 byte-for-byte ($(wc -c < debug.keystore) bytes)."
+            echo "Verified debug.keystore matches decoded debug.keystore.base64 byte-for-byte ($(wc -c < "$KS_PATH") bytes)."
           fi
 
           # If GitHub secret DEBUG_KEYSTORE_BASE64 is configured, warn if it has drifted from the official backup
           if [ -n "$CLEAN_SECRET_B64" ]; then
-            if ! printf '%s' "$CLEAN_SECRET_B64" | base64 -d > "$TMP_SECRET_KS"; then
-              echo "::warning::secrets.DEBUG_KEYSTORE_BASE64 n'est pas un Base64 valide; la sauvegarde officielle debug.keystore.base64 est conservée."
-            elif ! cmp -s debug.keystore "$TMP_SECRET_KS"; then
+            if ! strict_b64_decode "$CLEAN_SECRET_B64" "$TMP_SECRET_KS" "secrets.DEBUG_KEYSTORE_BASE64"; then
+              echo "::warning::secrets.DEBUG_KEYSTORE_BASE64 est invalide; la sauvegarde officielle debug.keystore est conservée."
+            elif ! cmp -s "$KS_PATH" "$TMP_SECRET_KS"; then
               echo "::warning::secrets.DEBUG_KEYSTORE_BASE64 diffère de la clé officielle vérifiée; la clé officielle debug.keystore est conservée."
+            else
+              echo "Verified secrets.DEBUG_KEYSTORE_BASE64 matches official debug.keystore byte-for-byte."
             fi
           fi
 
           # Verify keystore integrity, alias, and exact SHA-1 & SHA-256 fingerprints
-          if ! KEYTOOL_OUT=$(LC_ALL=C keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android 2>&1); then
+          if ! KEYTOOL_OUT=$(LC_ALL=C keytool -list -v -keystore "$KS_PATH" -alias androiddebugkey -storepass android 2>&1); then
             echo "::error::debug.keystore est invalide ou ne contient pas l'alias 'androiddebugkey' avec le mot de passe attendu."
             echo "$KEYTOOL_OUT"
             exit 1

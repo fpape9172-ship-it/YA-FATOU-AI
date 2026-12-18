@@ -1,4 +1,13 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.io.File
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.Base64
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.TaskAction
 
 plugins {
   alias(libs.plugins.android.application)
@@ -87,6 +96,92 @@ secrets {
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+
+abstract class VerifyOfficialDebugKeystoreTask : DefaultTask() {
+  @get:Internal
+  abstract val keystoreFile: RegularFileProperty
+
+  @get:Internal
+  abstract val backupBase64File: RegularFileProperty
+
+  @TaskAction
+  fun verify() {
+    val expectedSha1 = "89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A"
+    val expectedSha256 = "7C:BC:E1:6F:1E:9F:C7:1C:0B:14:A5:87:0D:22:A5:E1:40:0F:02:E1:E1:DE:28:3F:1A:1C:39:CB:5D:B2:84:42"
+    val ksFile: File = keystoreFile.get().asFile
+    val b64File: File = backupBase64File.get().asFile
+
+    if (!ksFile.exists() || ksFile.length() == 0L) {
+      throw GradleException(
+        "Le fichier officiel debug.keystore est absent ou vide (${ksFile.absolutePath}). " +
+          "Restaurez-le depuis debug.keystore.base64 sans générer de nouvelle clé."
+      )
+    }
+
+    val ksBytes = ksFile.readBytes()
+    if (b64File.exists() && b64File.length() > 0L) {
+      val cleanedB64 = b64File.readText(Charsets.UTF_8).replace(Regex("\\s+"), "")
+      val decodedBytes = try {
+        Base64.getDecoder().decode(cleanedB64)
+      } catch (e: IllegalArgumentException) {
+        throw GradleException(
+          "debug.keystore.base64 est invalide (échec du décodage Base64) : ${e.message}",
+          e
+        )
+      }
+      if (!ksBytes.contentEquals(decodedBytes)) {
+        throw GradleException(
+          "debug.keystore et debug.keystore.base64 ne correspondent PAS octet par octet. Build arrêté."
+        )
+      }
+    }
+
+    val store = try {
+      KeyStore.getInstance(ksFile, "android".toCharArray())
+    } catch (e: Exception) {
+      throw GradleException(
+        "debug.keystore est invalide ou illisible avec le mot de passe officiel : ${e.message}",
+        e
+      )
+    }
+
+    val cert = store.getCertificate("androiddebugkey")
+      ?: throw GradleException(
+        "debug.keystore ne contient pas l'alias officiel 'androiddebugkey'. Build arrêté."
+      )
+
+    fun digestHex(algorithm: String): String =
+      MessageDigest.getInstance(algorithm)
+        .digest(cert.encoded)
+        .joinToString(":") { "%02X".format(it) }
+
+    val actualSha1 = digestHex("SHA-1")
+    val actualSha256 = digestHex("SHA-256")
+    if (actualSha1 != expectedSha1) {
+      throw GradleException(
+        "Empreinte SHA-1 de debug.keystore invalide ($actualSha1). Attendue : $expectedSha1."
+      )
+    }
+    if (actualSha256 != expectedSha256) {
+      throw GradleException(
+        "Empreinte SHA-256 de debug.keystore invalide ($actualSha256). Attendue : $expectedSha256."
+      )
+    }
+    logger.lifecycle("Verified official debug.keystore (SHA-1=$actualSha1, SHA-256=$actualSha256).")
+  }
+}
+
+val verifyOfficialDebugKeystore = tasks.register<VerifyOfficialDebugKeystoreTask>("verifyOfficialDebugKeystore") {
+  group = "verification"
+  description = "Verifies official debug.keystore parity with debug.keystore.base64 and SHA-1/SHA-256 fingerprints."
+  keystoreFile.set(rootProject.layout.projectDirectory.file("debug.keystore"))
+  backupBase64File.set(rootProject.layout.projectDirectory.file("debug.keystore.base64"))
+  outputs.upToDateWhen { false }
+}
+
+tasks.matching { it.name == "preDebugBuild" }.configureEach {
+  dependsOn(verifyOfficialDebugKeystore)
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.

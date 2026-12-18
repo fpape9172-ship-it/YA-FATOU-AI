@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PermMedia
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
@@ -52,13 +55,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
 import com.example.data.WebSearchBundle
 import com.example.model.AiStreamState
+import com.example.model.AttachmentKind
 import com.example.model.MediaAttachment
 import com.example.ui.components.NeonGlowCard
 import com.example.ui.components.StreamingAiOutputCard
@@ -405,6 +413,22 @@ fun DocumentAnalyzerScreen(
         }
     }
 
+    val launchCamera = rememberCameraPhotoLauncher(
+        context = context,
+        onPhotoCaptured = { uri ->
+            scope.launch {
+                AttachmentProcessor.loadAttachment(context, uri)
+                    .onSuccess { selectedAttachment = it }
+                    .onFailure {
+                        Toast.makeText(context, it.localizedMessage ?: "Photo caméra illisible", Toast.LENGTH_LONG).show()
+                    }
+            }
+        },
+        onError = { message ->
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -422,7 +446,7 @@ fun DocumentAnalyzerScreen(
 
         NeonGlowCard(highlighted = true) {
             Text(
-                text = "Formats pris en charge : PDF, TXT, MD, CSV, JSON, XML, HTML, Kotlin, Python, Java, SQL, Images et Vidéos.",
+                text = "Formats pris en charge : PDF, TXT, MD, CSV, JSON, XML, HTML, Kotlin, Python, Java, SQL, Images, Photos caméra et Vidéos.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -443,7 +467,10 @@ fun DocumentAnalyzerScreen(
                             )
                         )
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("docs_pick_file_button")
                 ) {
                     Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -455,16 +482,34 @@ fun DocumentAnalyzerScreen(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("docs_pick_media_button")
                 ) {
                     Icon(Icons.Default.PermMedia, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Image / Vidéo")
+                    Text("Galerie")
                 }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { launchCamera() },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("docs_camera_button")
+            ) {
+                Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Prendre une photo (Caméra)")
             }
 
             if (selectedAttachment != null) {
                 val att = selectedAttachment!!
+                val previewBmp = remember(att.uriString, att.sizeBytes) {
+                    if (att.kind == AttachmentKind.IMAGE) AttachmentProcessor.decodeBitmap(att) else null
+                }
                 Spacer(modifier = Modifier.height(12.dp))
                 Surface(
                     shape = MaterialTheme.shapes.small,
@@ -472,17 +517,33 @@ fun DocumentAnalyzerScreen(
                     border = BorderStroke(1.dp, glow.neonAccent),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = "${att.kind.label} : ${att.displayName}",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = glow.neonAccent
-                        )
-                        Text(
-                            text = "${att.mimeType} · ${(att.sizeBytes / 1024).coerceAtLeast(1)} Ko",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        if (previewBmp != null) {
+                            Image(
+                                bitmap = previewBmp.asImageBitmap(),
+                                contentDescription = "Aperçu de l'image sélectionnée",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${att.kind.label} : ${att.displayName}",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = glow.neonAccent
+                            )
+                            Text(
+                                text = "${att.mimeType} · ${(att.sizeBytes / 1024).coerceAtLeast(1)} Ko",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
                     }
                 }
             }

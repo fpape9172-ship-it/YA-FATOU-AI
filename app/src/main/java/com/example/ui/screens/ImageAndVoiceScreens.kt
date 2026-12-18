@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
@@ -76,6 +77,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
 import com.example.model.AiStreamState
 import com.example.model.ImageGenUiState
@@ -112,15 +114,40 @@ fun ImageGeneratorScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                AttachmentProcessor.loadAttachment(context, uri).onSuccess { att ->
-                    val bytes = att.inlineBytes
-                    if (bytes != null) {
-                        referenceBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                AttachmentProcessor.loadAttachment(context, uri)
+                    .onSuccess { att ->
+                        val bytes = att.inlineBytes
+                        if (bytes != null) {
+                            referenceBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }
                     }
-                }
+                    .onFailure {
+                        Toast.makeText(context, it.localizedMessage ?: "Image invalide", Toast.LENGTH_LONG).show()
+                    }
             }
         }
     }
+
+    val launchCamera = rememberCameraPhotoLauncher(
+        context = context,
+        onPhotoCaptured = { uri ->
+            scope.launch {
+                AttachmentProcessor.loadAttachment(context, uri)
+                    .onSuccess { att ->
+                        val bytes = att.inlineBytes
+                        if (bytes != null) {
+                            referenceBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }
+                    }
+                    .onFailure {
+                        Toast.makeText(context, it.localizedMessage ?: "Photo caméra illisible", Toast.LENGTH_LONG).show()
+                    }
+            }
+        },
+        onError = { message ->
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    )
 
     Column(
         modifier = Modifier
@@ -167,18 +194,27 @@ fun ImageGeneratorScreen(
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
                     onClick = {
                         refImagePicker.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
-                    }
+                    },
+                    modifier = Modifier.testTag("image_gallery_button")
                 ) {
                     Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (referenceBitmap == null) "Image de référence" else "Changer l'image")
+                    Text(if (referenceBitmap == null) "Galerie" else "Changer")
+                }
+                OutlinedButton(
+                    onClick = { launchCamera() },
+                    modifier = Modifier.testTag("image_camera_button")
+                ) {
+                    Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Caméra")
                 }
                 if (referenceBitmap != null) {
                     IconButton(onClick = { referenceBitmap = null }) {

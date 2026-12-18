@@ -3,12 +3,15 @@ package com.example.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.model.AttachmentKind
 import com.example.model.MediaAttachment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
 private const val MAX_INLINE_BYTES = 18 * 1024 * 1024L // < 20MB Gemini inline cap
@@ -130,15 +133,49 @@ object AttachmentProcessor {
         BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
         val maxDim = maxOf(opts.outWidth, opts.outHeight)
         var sampleSize = 1
-        while (maxDim / sampleSize > 1600) {
+        while (maxDim > 0 && maxDim / sampleSize > 1600) {
             sampleSize *= 2
         }
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts) ?: return raw
+        val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts) ?: return raw
+        val upright = applyExifOrientation(raw, decoded)
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
-        bmp.recycle()
+        upright.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        if (upright !== decoded) {
+            decoded.recycle()
+        }
+        upright.recycle()
         return out.toByteArray()
+    }
+
+    private fun applyExifOrientation(raw: ByteArray, bitmap: Bitmap): Bitmap {
+        val orientation = runCatching {
+            ExifInterface(ByteArrayInputStream(raw)).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return runCatching {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        }.getOrDefault(bitmap)
     }
 
     private fun resolveFileName(context: Context, uri: Uri): String {

@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PermMedia
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.School
@@ -72,6 +73,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -81,9 +83,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
+import com.example.model.AttachmentKind
 import com.example.model.ChatMessage
 import com.example.model.MediaAttachment
 import com.example.model.ReasoningMode
@@ -162,6 +166,24 @@ fun ChatScreen(
             }
         }
     }
+
+    val launchCamera = rememberCameraPhotoLauncher(
+        context = context,
+        onPhotoCaptured = { uri ->
+            isLoadingAttachment = true
+            scope.launch {
+                AttachmentProcessor.loadAttachment(context, uri)
+                    .onSuccess { pendingAttachment = it }
+                    .onFailure {
+                        Toast.makeText(context, it.localizedMessage ?: "Photo caméra illisible", Toast.LENGTH_LONG).show()
+                    }
+                isLoadingAttachment = false
+            }
+        },
+        onError = { message ->
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+        }
+    )
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -394,12 +416,27 @@ fun ChatScreen(
                         Text("Préparation du fichier...", style = MaterialTheme.typography.bodySmall)
                     } else {
                         val att = pendingAttachment!!
-                        Icon(
-                            imageVector = Icons.Default.AttachFile,
-                            contentDescription = null,
-                            tint = glow.neonAccent,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        val previewBmp = remember(att.uriString, att.sizeBytes) {
+                            if (att.kind == AttachmentKind.IMAGE) AttachmentProcessor.decodeBitmap(att) else null
+                        }
+                        if (previewBmp != null) {
+                            Image(
+                                bitmap = previewBmp.asImageBitmap(),
+                                contentDescription = "Aperçu de la photo jointe",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .testTag("chat_pending_image_preview")
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.AttachFile,
+                                contentDescription = null,
+                                tint = glow.neonAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "${att.kind.label} : ${att.displayName}",
@@ -421,47 +458,11 @@ fun ChatScreen(
             tonalElevation = 3.dp,
             border = BorderStroke(1.dp, glow.cardBorder)
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                 Row(
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    IconButton(
-                        onClick = {
-                            mediaPicker.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                            )
-                        },
-                        modifier = Modifier.testTag("chat_pick_media_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PermMedia,
-                            contentDescription = "Joindre une image ou vidéo",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            documentPicker.launch(
-                                arrayOf(
-                                    "application/pdf",
-                                    "text/*",
-                                    "application/json",
-                                    "application/xml",
-                                    "application/octet-stream"
-                                )
-                            )
-                        },
-                        modifier = Modifier.testTag("chat_pick_doc_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.AttachFile,
-                            contentDescription = "Joindre un document ou fichier de code",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
@@ -530,6 +531,68 @@ fun ChatScreen(
                             },
                             modifier = Modifier.size(22.dp)
                         )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = { launchCamera() },
+                        modifier = Modifier.testTag("chat_camera_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PhotoCamera,
+                            contentDescription = "Prendre une photo",
+                            tint = glow.neonAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Caméra", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        onClick = {
+                            mediaPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                            )
+                        },
+                        modifier = Modifier.testTag("chat_pick_media_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PermMedia,
+                            contentDescription = "Joindre une photo ou vidéo depuis la galerie",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Galerie", style = MaterialTheme.typography.labelMedium)
+                    }
+                    TextButton(
+                        onClick = {
+                            documentPicker.launch(
+                                arrayOf(
+                                    "application/pdf",
+                                    "text/*",
+                                    "application/json",
+                                    "application/xml",
+                                    "application/octet-stream"
+                                )
+                            )
+                        },
+                        modifier = Modifier.testTag("chat_pick_doc_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AttachFile,
+                            contentDescription = "Joindre un document ou fichier de code",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Document", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }

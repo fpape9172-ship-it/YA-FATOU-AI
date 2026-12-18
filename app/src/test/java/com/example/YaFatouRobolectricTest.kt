@@ -1,6 +1,9 @@
 package com.example
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -10,15 +13,21 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.ThemePreferencesStore
+import com.example.core.createCameraPhotoUri
+import com.example.data.AttachmentProcessor
 import com.example.data.LocalUserDataRepository
 import com.example.data.local.YaFatouLocalDatabase
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
+import com.example.model.AttachmentKind
 import com.example.model.CodeLanguage
+import com.example.model.ImageGenUiState
 import com.example.model.SchoolLevel
 import com.example.model.UiState
 import com.example.model.UserProfile
 import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.DocumentAnalyzerScreen
+import com.example.ui.screens.ImageGeneratorScreen
 import com.example.ui.screens.ProfileAndSettingsScreen
 import com.example.ui.screens.StudiesAndCodeScreen
 import com.example.ui.screens.ToolsHubScreen
@@ -323,5 +332,101 @@ class YaFatouRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("YA FATOU AI").assertIsDisplayed()
         composeTestRule.onNodeWithText("Bonjour ! Voici une vraie réponse.").assertIsDisplayed()
+    }
+
+    @Test
+    fun cameraFileProviderCreatesValidUriAndLoadsThroughAttachmentProcessor() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val uri = createCameraPhotoUri(context)
+        assertEquals("content", uri.scheme)
+        assertEquals("${context.packageName}.fileprovider", uri.authority)
+        assertTrue(uri.toString().contains("camera_photos"))
+
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        val permissions = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertTrue(Manifest.permission.CAMERA in permissions)
+        assertTrue(Manifest.permission.READ_EXTERNAL_STORAGE !in permissions)
+        assertTrue("android.permission.READ_MEDIA_IMAGES" !in permissions)
+
+        val sampleBmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            sampleBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        }
+        sampleBmp.recycle()
+
+        val loaded = AttachmentProcessor.loadAttachment(context, uri).getOrThrow()
+        assertEquals(AttachmentKind.IMAGE, loaded.kind)
+        assertEquals("image/jpeg", loaded.mimeType)
+        assertTrue((loaded.inlineBytes?.size ?: 0) > 0)
+        assertTrue(AttachmentProcessor.decodeBitmap(loaded) != null)
+    }
+
+    @Test
+    fun chatScreenExposesCameraGalleryAndDocumentButtons() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ChatScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    activeConversationId = null,
+                    messagesState = UiState.Success(emptyList()),
+                    streamState = AiStreamState.Idle,
+                    isListening = false,
+                    isSpeaking = false,
+                    onSendTurn = { _, _, _, _, _ -> },
+                    onNewConversation = {},
+                    onOpenSpace = {},
+                    onStartVoiceDictation = {},
+                    onStopVoiceDictation = {},
+                    onSpeak = {},
+                    onStopSpeak = {},
+                    onSaveFavorite = { _, _ -> },
+                    onRetryReset = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_camera_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_pick_media_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_pick_doc_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun documentAnalyzerExposesCameraGalleryAndFileButtons() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                DocumentAnalyzerScreen(
+                    docState = AiStreamState.Idle,
+                    isSpeaking = false,
+                    onAnalyze = { _, _ -> },
+                    onSpeak = {},
+                    onStopSpeak = {},
+                    onSaveFavorite = { _, _ -> },
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("docs_pick_file_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("docs_pick_media_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("docs_camera_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun imageGeneratorExposesCameraAndGalleryButtons() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ImageGeneratorScreen(
+                    imageState = ImageGenUiState.Idle,
+                    onGenerate = { _, _ -> },
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("image_gallery_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("image_camera_button").assertIsDisplayed()
     }
 }

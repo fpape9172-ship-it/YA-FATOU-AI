@@ -59,9 +59,11 @@ jobs:
           fi
 
       - name: Ensure Firebase google-services.json for CI build
+        id: ensure_firebase
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
         run: |
           python3 - <<'PY'
           import base64
@@ -73,7 +75,14 @@ jobs:
 
           EXPECTED_PACKAGE = "com.aistudio.yafatouai.x9k4mv"
           EXPECTED_PROJECT = "gen-lang-client-0373461867"
+          EXPECTED_PROJECT_NUMBER = "37163148679"
+          EXPECTED_STORAGE_BUCKET = "gen-lang-client-0373461867.firebasestorage.app"
+          EXPECTED_MOBILE_SDK_APP_ID = "1:37163148679:android:a07182ccbdf8f08fbbdf22"
+          EXPECTED_ANDROID_CLIENT_ID = "37163148679-alckbc7uj4f749na0g3runpg47fl12sl.apps.googleusercontent.com"
+          EXPECTED_ANDROID_CERT_SHA1 = "895efe57cbf715131bd67bcdb87548de11f16d9a"
+          EXPECTED_WEB_CLIENT_ID = "37163148679-1poh9ft78s4aihn2lmc5nn22reo5b23v.apps.googleusercontent.com"
           TARGET_PATH = "app/google-services.json"
+          API_KEY_RE = re.compile(r"^AIza[0-9A-Za-z_-]{30,}$")
 
           def fail(msg: str) -> None:
               print(f"::error::{msg}", file=sys.stderr)
@@ -90,54 +99,158 @@ jobs:
                   cleaned = "\n".join(lines).strip()
               return cleaned
 
+          def is_valid_firebase_api_key(value: str) -> bool:
+              cleaned = strip_bom_and_fences(value)
+              return bool(API_KEY_RE.match(cleaned)) and "placeholder" not in cleaned.lower()
+
+          def build_config_from_api_key(api_key: str) -> dict:
+              clean_key = strip_bom_and_fences(api_key)
+              return {
+                  "project_info": {
+                      "project_number": EXPECTED_PROJECT_NUMBER,
+                      "project_id": EXPECTED_PROJECT,
+                      "storage_bucket": EXPECTED_STORAGE_BUCKET,
+                  },
+                  "client": [
+                      {
+                          "client_info": {
+                              "mobilesdk_app_id": EXPECTED_MOBILE_SDK_APP_ID,
+                              "android_client_info": {
+                                  "package_name": EXPECTED_PACKAGE,
+                              },
+                          },
+                          "oauth_client": [
+                              {
+                                  "client_id": EXPECTED_ANDROID_CLIENT_ID,
+                                  "client_type": 1,
+                                  "android_info": {
+                                      "package_name": EXPECTED_PACKAGE,
+                                      "certificate_hash": EXPECTED_ANDROID_CERT_SHA1,
+                                  },
+                              },
+                              {
+                                  "client_id": EXPECTED_WEB_CLIENT_ID,
+                                  "client_type": 3,
+                              },
+                          ],
+                          "api_key": [
+                              {
+                                  "current_key": clean_key,
+                              }
+                          ],
+                          "services": {
+                              "appinvite_service": {
+                                  "other_platform_oauth_client": [
+                                      {
+                                          "client_id": EXPECTED_WEB_CLIENT_ID,
+                                          "client_type": 3,
+                                      }
+                                  ]
+                              }
+                          },
+                      }
+                  ],
+                  "configuration_version": "1",
+              }
+
           def try_decode_json_or_b64(raw_value: str, source_name: str):
               has_bom = raw_value.startswith("\ufeff")
               cleaned = strip_bom_and_fences(raw_value)
               if not cleaned:
-                  fail(
-                      f"{source_name} is set (raw_chars={len(raw_value)}), but contains only whitespace/empty lines. "
-                      f"Copy the full JSON from app/google-services.json in AI Studio (or encode it as single-line Base64) "
-                      f"and update the secret in GitHub Settings -> Secrets and variables -> Actions."
+                  return None, None, (
+                      f"{source_name} is set (raw_chars={len(raw_value)}), but contains only whitespace/empty lines."
                   )
 
-              # 1. Try direct JSON parse
+              # 1. Try direct JSON object parse
               try:
-                  return json.loads(cleaned), "raw-json"
-              except json.JSONDecodeError as direct_err:
-                  # 2. Fallback: try Base64-encoded JSON (common for safe mobile copy/paste)
+                  obj = json.loads(cleaned)
+                  if not isinstance(obj, dict):
+                      raise ValueError(f"JSON root must be an object {{...}}, got {type(obj).__name__}")
+                  return obj, "raw-json", None
+              except (json.JSONDecodeError, ValueError) as direct_err:
+                  # 2. Fallback: try Base64-encoded JSON object
                   compact_b64 = re.sub(r"\s+", "", cleaned)
                   b64_err_msg = None
                   try:
                       decoded_bytes = base64.b64decode(compact_b64, validate=True)
                       decoded_text = strip_bom_and_fences(decoded_bytes.decode("utf-8"))
-                      return json.loads(decoded_text), "base64-json"
-                  except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError) as b64_err:
+                      obj = json.loads(decoded_text)
+                      if not isinstance(obj, dict):
+                          raise ValueError(f"JSON root must be an object {{...}}, got {type(obj).__name__}")
+                      return obj, "base64-json", None
+                  except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as b64_err:
                       b64_err_msg = f"{type(b64_err).__name__}: {b64_err}"
 
-                  fail(
+                  hint = (
+                      "It looks like an API key was pasted into GOOGLE_SERVICES_JSON; move it to secrets.FIREBASE_API_KEY or paste the full JSON."
+                      if cleaned.startswith("AIza")
+                      else "Option A (easiest): set secrets.FIREBASE_API_KEY to your 39-char 'AIza...' Firebase API key and delete/fix GOOGLE_SERVICES_JSON. Option B: paste the complete JSON starting with '{' (or its single-line Base64) into GOOGLE_SERVICES_JSON."
+                  )
+                  direct_err_msg = (
+                      f"{direct_err.msg} (line {direct_err.lineno}, col {direct_err.colno})"
+                      if isinstance(direct_err, json.JSONDecodeError)
+                      else str(direct_err)
+                  )
+                  return None, None, (
                       f"{source_name} is invalid (raw_chars={len(raw_value)}, trimmed_chars={len(cleaned)}, "
                       f"has_bom={has_bom}, starts_with_brace={cleaned.startswith('{')}). "
-                      f"Direct JSON parse error: {direct_err.msg} (line {direct_err.lineno}, col {direct_err.colno}). "
-                      f"Base64 fallback error: {b64_err_msg}. "
-                      f"Paste either the complete JSON file starting with '{{' or its single-line Base64 encoding into GOOGLE_SERVICES_JSON."
+                      f"Direct JSON parse error: {direct_err_msg}. "
+                      f"Base64 fallback error: {b64_err_msg}. {hint}"
                   )
 
           raw_json_secret = os.environ.get("GOOGLE_SERVICES_JSON", "")
           raw_b64_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+          raw_api_key_secret = os.environ.get("FIREBASE_API_KEY", "")
+
+          data = None
+          mode = None
+          errors = []
+          ci_generated = True
 
           if raw_b64_secret.strip():
-              data, mode = try_decode_json_or_b64(raw_b64_secret, "secrets.GOOGLE_SERVICES_JSON_BASE64")
-          elif raw_json_secret != "":
-              data, mode = try_decode_json_or_b64(raw_json_secret, "secrets.GOOGLE_SERVICES_JSON")
-          elif os.path.isfile(TARGET_PATH):
+              parsed, parsed_mode, err = try_decode_json_or_b64(raw_b64_secret, "secrets.GOOGLE_SERVICES_JSON_BASE64")
+              if parsed is not None:
+                  data, mode = parsed, parsed_mode
+              else:
+                  errors.append(err)
+
+          if data is None and raw_json_secret != "":
+              parsed, parsed_mode, err = try_decode_json_or_b64(raw_json_secret, "secrets.GOOGLE_SERVICES_JSON")
+              if parsed is not None:
+                  data, mode = parsed, parsed_mode
+              else:
+                  errors.append(err)
+
+          if data is None and raw_api_key_secret.strip():
+              if is_valid_firebase_api_key(raw_api_key_secret):
+                  if errors:
+                      print(f"::warning::Ignoring invalid GOOGLE_SERVICES_JSON secret because valid secrets.FIREBASE_API_KEY is configured.")
+                  data = build_config_from_api_key(raw_api_key_secret)
+                  mode = "firebase-api-key-secret"
+              else:
+                  cleaned_key = strip_bom_and_fences(raw_api_key_secret)
+                  errors.append(
+                      f"secrets.FIREBASE_API_KEY is invalid (chars={len(cleaned_key)}, starts_with_AIza={cleaned_key.startswith('AIza')}). "
+                      f"Expected the real 39-character Firebase API key starting with 'AIza'."
+                  )
+
+          if data is None and os.path.isfile(TARGET_PATH) and not errors:
               with open(TARGET_PATH, "r", encoding="utf-8") as fh:
                   repo_text = fh.read()
-              data, mode = try_decode_json_or_b64(repo_text, "repository app/google-services.json")
-          else:
+              parsed, parsed_mode, err = try_decode_json_or_b64(repo_text, "repository app/google-services.json")
+              if parsed is not None:
+                  data, mode = parsed, f"repo-{parsed_mode}"
+                  ci_generated = False
+              else:
+                  errors.append(err)
+
+          if data is None:
+              if errors:
+                  fail(" | ".join(errors))
               fail(
-                  "Missing Firebase configuration: neither secrets.GOOGLE_SERVICES_JSON (or GOOGLE_SERVICES_JSON_BASE64) "
-                  "nor app/google-services.json is present. Add secrets.GOOGLE_SERVICES_JSON in GitHub repository settings "
-                  "(Settings -> Secrets and variables -> Actions) with the contents of app/google-services.json from AI Studio."
+                  "Missing Firebase configuration: add secrets.FIREBASE_API_KEY (39-char 'AIza...' key) OR "
+                  "secrets.GOOGLE_SERVICES_JSON (full app/google-services.json content) in GitHub repository settings "
+                  "(Settings -> Secrets and variables -> Actions)."
               )
 
           if not isinstance(data, dict):
@@ -172,6 +285,11 @@ jobs:
           with open(TARGET_PATH, "w", encoding="utf-8") as out:
               json.dump(data, out, indent=2)
               out.write("\n")
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as gh_out:
+                  gh_out.write(f"ci_generated={'true' if ci_generated else 'false'}\n")
 
           print(
               f"Validated real Firebase configuration ({mode}): "
@@ -236,3 +354,7 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30
           if-no-files-found: error
+
+      - name: Clean up CI-generated google-services.json
+        if: always() && steps.ensure_firebase.outputs.ci_generated == 'true'
+        run: rm -f app/google-services.json

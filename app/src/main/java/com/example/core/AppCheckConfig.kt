@@ -293,8 +293,8 @@ internal fun classifyFirebaseFailure(
                 source = source,
                 cause = Http403Cause.SIGNATURE_MISMATCH,
                 title = "HTTP 403 — Signature APK non reconnue par Firebase",
-                explanation = "Le SHA-1 réel de cet APK diffère de l'empreinte Debug enregistrée dans app/google-services.json.",
-                nextSteps = "Ajoutez le SHA-1 et le SHA-256 affichés ci-dessus dans Firebase Console → Paramètres du projet → Application Android ($EXPECTED_PACKAGE_NAME) et vérifiez reCAPTCHA Enterprise.",
+                explanation = "Le SHA-1 réel de cet APK (${diag.signingSha1Hex}) diffère du SHA-1 Debug enregistré ($REGISTERED_DEBUG_SHA1_HEX) dans app/google-services.json.",
+                nextSteps = "Utilisez le keystore Debug officiel (SHA-1 $REGISTERED_DEBUG_SHA1_HEX) ou ajoutez ce SHA-1 et son SHA-256 dans Firebase Console → Paramètres du projet → $EXPECTED_PACKAGE_NAME et reCAPTCHA Enterprise.",
                 technicalSummary = technical
             )
 
@@ -524,15 +524,12 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     providerName = "reCAPTCHA Enterprise"
                     Log.i(TAG, "No debug token supplied; installed RecaptchaAppCheckProviderFactory.")
                 } else {
-                    Log.w(
+                    Log.e(
                         TAG,
-                        "No debug token or valid reCAPTCHA site key found; falling back to DebugAppCheckProviderFactory (will likely fail HTTP 403 on other devices)."
+                        "No debug token or valid reCAPTCHA site key found; refusing to install an unregistered DebugAppCheckProviderFactory."
                     )
-                    appCheck.installAppCheckProviderFactory(
-                        DebugAppCheckProviderFactory.getInstance()
-                    )
-                    providerName = "Debug sans jeton (non enregistré)"
-                    initError = "Clé recaptcha_site_key absente ou invalide : l'attestation App Check risque d'être refusée (HTTP 403) sur cet appareil."
+                    providerName = "Non installé"
+                    initError = "Clé recaptcha_site_key absente ou invalide et aucun jeton debug fourni : l'attestation App Check ne peut pas s'exécuter."
                 }
             }
         } else {
@@ -733,7 +730,7 @@ private fun readSigningFingerprints(context: Context): Pair<String, String> {
             val info = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
             info.signatures
         }
-        val certBytes = signatures?.firstOrNull()?.toByteArray() ?: return "" to ""
+        val certBytes = signatures?.lastOrNull()?.toByteArray() ?: return "" to ""
         digestHex(certBytes, "SHA-1") to digestHex(certBytes, "SHA-256")
     } catch (e: Exception) {
         Log.w(TAG, "Unable to read APK signing certificate fingerprints: ${e.message}")

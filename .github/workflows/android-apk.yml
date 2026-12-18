@@ -39,29 +39,21 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Restore or generate debug keystore for debug APK signing
+      - name: Restore and verify official debug keystore for debug APK signing
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           EXPECTED_SHA1="89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A"
           if [ ! -f debug.keystore ]; then
             if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-              echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+              printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
               echo "Restored debug.keystore from secrets.DEBUG_KEYSTORE_BASE64."
             elif [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
+              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
               echo "Restored debug.keystore from repository debug.keystore.base64."
             else
-              echo "::warning::debug.keystore.base64 and secrets.DEBUG_KEYSTORE_BASE64 are missing! Generating a new debug keystore; App Check/reCAPTCHA and Google Sign-In may reject this APK (HTTP 403) until its SHA-1/SHA-256 is registered in Firebase."
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
+              echo "::error::debug.keystore, debug.keystore.base64 et secrets.DEBUG_KEYSTORE_BASE64 sont absents. Refus de générer un keystore aléatoire (provoquerait HTTP 403 APK_SIGNATURE_NOT_REGISTERED sur Firebase App Check)."
+              exit 1
             fi
           fi
           ACTUAL_SHA1=$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android 2>/dev/null | awk -F'SHA1: ' '/SHA1:/{print $2}' | tr -d '[:space:]')
@@ -69,8 +61,9 @@ jobs:
           echo "Debug APK signing SHA-1: ${ACTUAL_SHA1:-<unknown>}"
           echo "Debug APK signing SHA-256: ${ACTUAL_SHA256:-<unknown>}"
           echo "DEBUG_SIGNING_SHA1=${ACTUAL_SHA1:-}" >> "$GITHUB_ENV"
-          if [ "$ACTUAL_SHA1" != "$EXPECTED_SHA1" ]; then
-            echo "::warning::Debug keystore SHA-1 (${ACTUAL_SHA1:-<unknown>}) does NOT match app/google-services.json ($EXPECTED_SHA1). Register this SHA-1/SHA-256 in Firebase Console (Project Settings + App Check / reCAPTCHA Enterprise) or other users may hit HTTP 403."
+          if [ "${ACTUAL_SHA1:-}" != "$EXPECTED_SHA1" ]; then
+            echo "::error::Debug keystore SHA-1 (${ACTUAL_SHA1:-<unknown>}) ne correspond PAS à l'empreinte enregistrée dans Firebase ($EXPECTED_SHA1). Build interrompu pour éviter HTTP 403 APK_SIGNATURE_NOT_REGISTERED."
+            exit 1
           fi
 
       - name: Ensure Firebase google-services.json for CI build
@@ -352,7 +345,18 @@ jobs:
         run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon --stacktrace --info
 
       - name: Assemble installable Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --info
+        run: |
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace --info
+          APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
+          EXPECTED_SHA1_HEX="895efe57cbf715131bd67bcdb87548de11f16d9a"
+          if [ -x "$APKSIGNER" ]; then
+            CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/debug/app-debug.apk)
+            echo "$CERT_OUTPUT" | head -n 16
+            if ! echo "$CERT_OUTPUT" | grep -qi "$EXPECTED_SHA1_HEX"; then
+              echo "::error::L'APK Debug généré n'est pas signé avec le SHA-1 Firebase attendu ($EXPECTED_SHA1_HEX)."
+              exit 1
+            fi
+          fi
 
       - name: Upload YA FATOU AI Debug APK artifact
         uses: actions/upload-artifact@v4

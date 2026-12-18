@@ -870,6 +870,8 @@ class YaFatouRobolectricTest {
             source = "Chat Gemini"
         )
         assertEquals(com.example.core.Http403Cause.SIGNATURE_MISMATCH, sigMismatch.cause)
+        assertTrue(sigMismatch.explanation.contains("AA:BB:CC:DD"))
+        assertTrue(sigMismatch.explanation.contains("89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A"))
 
         val recaptchaRejected = com.example.core.classifyFirebaseFailure(
             error = makeUnknownException(IllegalStateException("HTTP 403 reCAPTCHA failed key=$fakeKey")),

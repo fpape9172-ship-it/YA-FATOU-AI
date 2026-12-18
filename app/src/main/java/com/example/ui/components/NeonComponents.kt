@@ -68,32 +68,16 @@ import com.example.ui.theme.LocalYaFatouGlow
 private val MARKDOWN_RULE_LINE = Regex("^\\s*[-*_]{3,}\\s*$")
 private val MARKDOWN_HEADING_LINE = Regex("^\\s{0,3}#{1,6}\\s+(.+)$")
 private val MARKDOWN_BULLET_LINE = Regex("^\\s*[\\*\\+\\-]\\s+(.+)$")
-private val LATEX_DISPLAY_MATH = Regex("\\$\\$([^$]+?)\\$\\$")
-private val LATEX_INLINE_MATH = Regex("(?<!\\d)\\$([^\\n$]*[\\\\=+\\-^_a-zA-Z][^\\n$]*)\\$(?!\\d)")
-private val LATEX_FRAC = Regex("\\\\frac\\{([^{}]+)\\}\\{([^{}]+)\\}")
-private val LATEX_SQRT = Regex("\\\\sqrt\\{([^{}]+)\\}")
+private val MATH_STEP_PREFIX_LINE = Regex("^((?:Étape\\s+\\d+|Vérification|Résultat(?:\\s+final)?|Conclusion|Définition(?:s)?(?:\\s+des\\s+symboles)?)\\s*:)(.*)$")
+private val STANDALONE_EQUATION_LINE = Regex("^\\s*[A-Za-z0-9(√\\[].*[=≈≤≥≠].*$")
 private val INLINE_TOKEN_REGEX = Regex("(\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|`[^`\\n]+?`|(?<!\\S)\\*[^*\\s\\n](?:[^*\\n]*?[^*\\s\\n])?\\*(?!\\S))")
 
 internal fun normalizeAiProseLines(raw: String): List<Pair<Boolean, String>> {
-    val cleanedLatex = raw
-        .replace(LATEX_DISPLAY_MATH, "$1")
-        .replace(LATEX_INLINE_MATH, "$1")
-        .replace(LATEX_FRAC, "($1) / ($2)")
-        .replace(LATEX_SQRT, "racine($1)")
-        .replace("\\times", "×")
-        .replace("\\div", "÷")
-        .replace("\\cdot", "·")
-        .replace("\\approx", "≈")
-        .replace("\\neq", "≠")
-        .replace("\\leq", "≤")
-        .replace("\\geq", "≥")
-        .replace("\\pm", "±")
-        .replace("\\rightarrow", "->")
-        .replace("\\Rightarrow", "=>")
+    val mathFormatted = MathTypographyFormatter.formatMathText(raw)
         .replace(Regex("\n{3,}"), "\n\n")
 
     val out = mutableListOf<Pair<Boolean, String>>()
-    for (line in cleanedLatex.lines()) {
+    for (line in mathFormatted.lines()) {
         if (MARKDOWN_RULE_LINE.matches(line)) continue
         val heading = MARKDOWN_HEADING_LINE.matchEntire(line)
         if (heading != null) {
@@ -130,51 +114,85 @@ internal fun buildCleanAiAnnotatedString(
                     append(strippedHeading)
                 }
             } else {
-                var cursor = 0
-                for (match in INLINE_TOKEN_REGEX.findAll(lineText)) {
-                    if (match.range.first > cursor) {
-                        append(lineText.substring(cursor, match.range.first))
+                val stepMatch = MATH_STEP_PREFIX_LINE.matchEntire(lineText)
+                val isEquationLine = stepMatch == null &&
+                    !lineText.contains("**") &&
+                    !lineText.contains('`') &&
+                    lineText.length <= 72 &&
+                    STANDALONE_EQUATION_LINE.matches(lineText)
+
+                if (stepMatch != null) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = headingColor)) {
+                        append(stepMatch.groupValues[1])
                     }
-                    val token = match.value
-                    when {
-                        token.startsWith("**") && token.endsWith("**") -> {
-                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                                append(token.substring(2, token.length - 2))
-                            }
-                        }
-                        token.startsWith("__") && token.endsWith("__") -> {
-                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                                append(token.substring(2, token.length - 2))
-                            }
-                        }
-                        token.startsWith("`") && token.endsWith("`") -> {
-                            withStyle(
-                                SpanStyle(
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    background = inlineCodeBg,
-                                    color = inlineCodeColor
-                                )
-                            ) {
-                                append(token.substring(1, token.length - 1))
-                            }
-                        }
-                        token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
-                            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                                append(token.substring(1, token.length - 1))
-                            }
-                        }
-                        else -> append(token)
+                    appendStyledInlineTokens(
+                        lineText = stepMatch.groupValues[2],
+                        inlineCodeBg = inlineCodeBg,
+                        inlineCodeColor = inlineCodeColor
+                    )
+                } else if (isEquationLine) {
+                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                        append(lineText)
                     }
-                    cursor = match.range.last + 1
-                }
-                if (cursor < lineText.length) {
-                    append(lineText.substring(cursor))
+                } else {
+                    appendStyledInlineTokens(
+                        lineText = lineText,
+                        inlineCodeBg = inlineCodeBg,
+                        inlineCodeColor = inlineCodeColor
+                    )
                 }
             }
             if (idx < lines.lastIndex) {
                 append('\n')
             }
         }
+    }
+}
+
+private fun AnnotatedString.Builder.appendStyledInlineTokens(
+    lineText: String,
+    inlineCodeBg: Color,
+    inlineCodeColor: Color
+) {
+    var cursor = 0
+    for (match in INLINE_TOKEN_REGEX.findAll(lineText)) {
+        if (match.range.first > cursor) {
+            append(lineText.substring(cursor, match.range.first))
+        }
+        val token = match.value
+        when {
+            token.startsWith("**") && token.endsWith("**") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(token.substring(2, token.length - 2))
+                }
+            }
+            token.startsWith("__") && token.endsWith("__") -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(token.substring(2, token.length - 2))
+                }
+            }
+            token.startsWith("`") && token.endsWith("`") -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = JetBrainsMonoFontFamily,
+                        background = inlineCodeBg,
+                        color = inlineCodeColor
+                    )
+                ) {
+                    append(token.substring(1, token.length - 1))
+                }
+            }
+            token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    append(token.substring(1, token.length - 1))
+                }
+            }
+            else -> append(token)
+        }
+        cursor = match.range.last + 1
+    }
+    if (cursor < lineText.length) {
+        append(lineText.substring(cursor))
     }
 }
 
@@ -301,32 +319,46 @@ fun FormattedAiText(
                 if (trimmed.isNotEmpty()) {
                     if (index % 2 == 1) {
                         val firstLine = trimmed.substringBefore('\n')
-                        val codeBody = if (trimmed.contains('\n') && firstLine.length <= 20 && !firstLine.contains(' ')) {
-                            trimmed.substringAfter('\n')
-                        } else {
-                            trimmed
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = glow.codeBackground,
-                            border = BorderStroke(1.dp, glow.neonAccent.copy(alpha = 0.3f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                if (codeBody != trimmed) {
-                                    Text(
-                                        text = firstLine.uppercase(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = glow.neonAccent
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                }
+                        val hasLangTag = trimmed.contains('\n') && firstLine.length <= 20 && !firstLine.contains(' ')
+                        val fenceTag = if (hasLangTag) firstLine else ""
+                        val fenceBody = if (hasLangTag) trimmed.substringAfter('\n') else trimmed
+                        if (MathTypographyFormatter.isMathOnlyFence(fenceTag, fenceBody)) {
+                            val formattedMath = buildCleanAiAnnotatedString(
+                                raw = fenceBody,
+                                headingColor = glow.neonAccent,
+                                inlineCodeBg = glow.codeBackground,
+                                inlineCodeColor = Color(0xFFD1FAE5)
+                            )
+                            if (formattedMath.isNotBlank()) {
                                 Text(
-                                    text = codeBody,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFFD1FAE5)
+                                    text = formattedMath,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
+                            }
+                        } else {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = glow.codeBackground,
+                                border = BorderStroke(1.dp, glow.neonAccent.copy(alpha = 0.3f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    if (hasLangTag) {
+                                        Text(
+                                            text = firstLine.uppercase(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = glow.neonAccent
+                                        )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                    }
+                                    Text(
+                                        text = fenceBody,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFFD1FAE5)
+                                    )
+                                }
                             }
                         }
                     } else {
@@ -532,6 +564,7 @@ fun StreamingAiOutputCard(
 
 fun copyTextToClipboard(context: Context, label: String, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    val cleanText = MathTypographyFormatter.formatOutsideCodeFences(text)
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, cleanText))
     Toast.makeText(context, "Texte copié", Toast.LENGTH_SHORT).show()
 }

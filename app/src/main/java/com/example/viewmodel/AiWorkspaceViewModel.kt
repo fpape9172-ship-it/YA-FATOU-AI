@@ -335,8 +335,9 @@ class AiWorkspaceViewModel(
                     appendLine("- Utilise un français simple, naturel et facile à relire, sans symboles décoratifs inutiles (pas de **, pas de ###, pas de $ ou de code LaTeX brut).")
                     appendLine("- N'invente jamais de données ni de résultats : si l'énoncé est incomplet ou ambigu, signale-le clairement avant de résoudre le cas standard.")
                     if (isQuantitative) {
-                        appendLine("- Pour les mathématiques et sciences : commence par définir clairement chaque symbole ou lettre utilisé (ex. x : inconnue, m : masse en kg).")
-                        appendLine("- Détaille chaque calcul étape par étape, une opération par ligne, avec une notation simple (x^2, a / b, racine(x), ≈), puis vérifie le résultat final.")
+                        appendLine("- Définis d'abord clairement chaque symbole ou lettre utilisé (ex. x : inconnue, m : masse en kg).")
+                        appendLine("- Présente les équations avec des étapes distinctes, une équation par ligne, en écriture mathématique naturelle : ² et ³ (jamais ^2 ni ^3), × (jamais *), multiplication implicite comme 5(x + 2), √ pour les racines carrées, fractions claires comme 3/4 ou (x + 1)/2.")
+                        appendLine("- N'affiche aucun bloc de code informatique dans une réponse mathématique et vérifie chaque calcul avant le résultat final.")
                     }
                     if (mode == StudyMode.EXERCISES) {
                         appendLine("- Propose 2 à 3 exercices progressifs suivis chacun d'un corrigé complet étape par étape.")

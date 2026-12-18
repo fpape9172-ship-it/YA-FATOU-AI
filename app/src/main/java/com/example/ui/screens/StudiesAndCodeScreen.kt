@@ -136,8 +136,8 @@ private fun StudiesTabContent(
     )
 
     val quickTopics = listOf(
-        "Résoudre 3x^2 - 7x + 2 = 0 étape par étape",
-        "Calculer la dérivée de f(x) = (2x + 1) / (x - 3)",
+        "Résoudre 3x² - 7x + 2 = 0 étape par étape",
+        "Calculer la dérivée de f(x) = (2x + 1)/(x - 3)",
         "Expliquer les lois de Newton simplement",
         "Méthode claire pour une dissertation"
     )

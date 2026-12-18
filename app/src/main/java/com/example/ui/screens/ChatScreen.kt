@@ -635,7 +635,7 @@ private fun EmptyChatWelcome(
         QuickStudioShortcut(AiSpace.DOCS, "Docs & Médias", Icons.Default.Description)
     )
     val suggestions = listOf(
-        "Explique étape par étape comment résoudre 2x^2 - 5x + 2 = 0",
+        "Explique étape par étape comment résoudre 2x² - 5x + 2 = 0",
         "Montre un exemple simple de StateFlow dans un ViewModel Kotlin",
         "Prépare-moi un plan de révision clair et efficace pour le Baccalauréat",
         "Résume les points importants d'un document ou d'une photo que je vais joindre"

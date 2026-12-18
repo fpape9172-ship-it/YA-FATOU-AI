@@ -35,6 +35,8 @@ import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.YaFatouAiTheme
 import androidx.compose.ui.graphics.Color
 import com.example.data.YaFatouAiService
+import com.example.ui.components.FormattedAiText
+import com.example.ui.components.MathTypographyFormatter
 import com.example.ui.components.buildCleanAiAnnotatedString
 import com.example.viewmodel.AiWorkspaceViewModel
 import com.google.firebase.FirebaseApp
@@ -501,9 +503,9 @@ class YaFatouRobolectricTest {
     }
 
     @Test
-    fun formattedAiTextRemovesRawMarkdownAndLatexClutterWhileKeepingMathMultiplication() {
+    fun formattedAiTextRemovesRawMarkdownAndLatexClutterAndFormatsMathNaturally() {
         val input = """
-            ### Résolution pas à étape
+            ### Résolution étape par étape
             ---
             **Définition** : x est l'inconnue.
             * Produit : 2 * 3 = 6
@@ -522,9 +524,66 @@ class YaFatouRobolectricTest {
         assertFalse(rendered.contains("**"))
         assertFalse(rendered.contains("$"))
         assertFalse(rendered.contains("\\frac"))
-        assertTrue(rendered.contains("Résolution pas à étape"))
+        assertTrue(rendered.contains("Résolution étape par étape"))
         assertTrue(rendered.contains("Définition"))
-        assertTrue(rendered.contains("2 * 3 = 6"))
-        assertTrue(rendered.contains("(6) / (2) = 3"))
+        assertTrue(rendered.contains("2 × 3 = 6"))
+        assertTrue(rendered.contains("6/2 = 3"))
+    }
+
+    @Test
+    fun mathTypographyFormatterCoversAllRequiredRulesAndProtectsCodeBlocks() {
+        val mathSample = """
+            A = 5x + 10
+            A = 5 * (x + 2)
+            B = 2 * x^2 + 3 * x^3 + 2^20
+            C = \sqrt{9} + sqrt(x + 1) + racine(16)
+            D = \frac{a + b}{c + d} + \frac{\sqrt{x^2 + 1}}{2}
+            E = 4 * 5
+        """.trimIndent()
+
+        val formatted = MathTypographyFormatter.formatMathText(mathSample)
+        assertTrue(formatted.contains("A = 5x + 10"))
+        assertTrue(formatted.contains("A = 5(x + 2)"))
+        assertFalse(formatted.contains("5 * (x + 2)"))
+        assertTrue(formatted.contains("B = 2x² + 3x³ + 2^20"))
+        assertTrue(formatted.contains("C = √9 + √(x + 1) + √16"))
+        assertTrue(formatted.contains("D = (a + b)/(c + d) + √(x² + 1)/2"))
+        assertTrue(formatted.contains("E = 4 × 5"))
+
+        val withMixedCode = """
+            **Calcul** : A = 5 * (x + 2) et x^2
+            ```kotlin
+            val prod = 5 * (x + 2)
+            ```
+        """.trimIndent()
+        val copied = MathTypographyFormatter.formatOutsideCodeFences(withMixedCode)
+        assertTrue(copied.contains("**Calcul** : A = 5(x + 2) et x²"))
+        assertTrue(copied.contains("val prod = 5 * (x + 2)"))
+
+        assertTrue(MathTypographyFormatter.isMathOnlyFence("math", "A = 5 * (x + 2)"))
+        assertTrue(MathTypographyFormatter.isMathOnlyFence("", "x^2 + 2x + 1 = 0"))
+        assertFalse(MathTypographyFormatter.isMathOnlyFence("kotlin", "val x = 5 * 2"))
+    }
+
+    @Test
+    fun formattedAiTextRendersMathFenceWithoutCodeBlockAndShowsCleanEquations() {
+        val mathReply = """
+            ```math
+            A = 5x + 10
+            A = 5 * (x + 2)
+            ```
+            Résultat : x^2 + x^3
+        """.trimIndent()
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                FormattedAiText(text = mathReply)
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("MATH", ignoreCase = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("A = 5x + 10", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("A = 5(x + 2)", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("x² + x³", substring = true).assertIsDisplayed()
     }
 }

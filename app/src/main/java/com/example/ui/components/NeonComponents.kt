@@ -53,12 +53,130 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.AiStreamState
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalYaFatouGlow
+
+private val MARKDOWN_RULE_LINE = Regex("^\\s*[-*_]{3,}\\s*$")
+private val MARKDOWN_HEADING_LINE = Regex("^\\s{0,3}#{1,6}\\s+(.+)$")
+private val MARKDOWN_BULLET_LINE = Regex("^\\s*[\\*\\+\\-]\\s+(.+)$")
+private val LATEX_DISPLAY_MATH = Regex("\\$\\$([^$]+?)\\$\\$")
+private val LATEX_INLINE_MATH = Regex("(?<!\\d)\\$([^\\n$]*[\\\\=+\\-^_a-zA-Z][^\\n$]*)\\$(?!\\d)")
+private val LATEX_FRAC = Regex("\\\\frac\\{([^{}]+)\\}\\{([^{}]+)\\}")
+private val LATEX_SQRT = Regex("\\\\sqrt\\{([^{}]+)\\}")
+private val INLINE_TOKEN_REGEX = Regex("(\\*\\*[^*\\n]+?\\*\\*|__[^_\\n]+?__|`[^`\\n]+?`|(?<!\\S)\\*[^*\\s\\n](?:[^*\\n]*?[^*\\s\\n])?\\*(?!\\S))")
+
+internal fun normalizeAiProseLines(raw: String): List<Pair<Boolean, String>> {
+    val cleanedLatex = raw
+        .replace(LATEX_DISPLAY_MATH, "$1")
+        .replace(LATEX_INLINE_MATH, "$1")
+        .replace(LATEX_FRAC, "($1) / ($2)")
+        .replace(LATEX_SQRT, "racine($1)")
+        .replace("\\times", "×")
+        .replace("\\div", "÷")
+        .replace("\\cdot", "·")
+        .replace("\\approx", "≈")
+        .replace("\\neq", "≠")
+        .replace("\\leq", "≤")
+        .replace("\\geq", "≥")
+        .replace("\\pm", "±")
+        .replace("\\rightarrow", "->")
+        .replace("\\Rightarrow", "=>")
+        .replace(Regex("\n{3,}"), "\n\n")
+
+    val out = mutableListOf<Pair<Boolean, String>>()
+    for (line in cleanedLatex.lines()) {
+        if (MARKDOWN_RULE_LINE.matches(line)) continue
+        val heading = MARKDOWN_HEADING_LINE.matchEntire(line)
+        if (heading != null) {
+            out += true to heading.groupValues[1].trim()
+            continue
+        }
+        val bullet = MARKDOWN_BULLET_LINE.matchEntire(line)
+        if (bullet != null) {
+            out += false to "• ${bullet.groupValues[1].trim()}"
+            continue
+        }
+        out += false to line
+    }
+    return out
+}
+
+internal fun buildCleanAiAnnotatedString(
+    raw: String,
+    headingColor: Color,
+    inlineCodeBg: Color,
+    inlineCodeColor: Color
+): AnnotatedString {
+    val lines = normalizeAiProseLines(raw)
+    return buildAnnotatedString {
+        lines.forEachIndexed { idx, (isHeading, lineText) ->
+            if (isHeading) {
+                val strippedHeading = lineText.replace("**", "").replace("__", "")
+                withStyle(
+                    SpanStyle(
+                        fontWeight = FontWeight.Bold,
+                        color = headingColor
+                    )
+                ) {
+                    append(strippedHeading)
+                }
+            } else {
+                var cursor = 0
+                for (match in INLINE_TOKEN_REGEX.findAll(lineText)) {
+                    if (match.range.first > cursor) {
+                        append(lineText.substring(cursor, match.range.first))
+                    }
+                    val token = match.value
+                    when {
+                        token.startsWith("**") && token.endsWith("**") -> {
+                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                                append(token.substring(2, token.length - 2))
+                            }
+                        }
+                        token.startsWith("__") && token.endsWith("__") -> {
+                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                                append(token.substring(2, token.length - 2))
+                            }
+                        }
+                        token.startsWith("`") && token.endsWith("`") -> {
+                            withStyle(
+                                SpanStyle(
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    background = inlineCodeBg,
+                                    color = inlineCodeColor
+                                )
+                            ) {
+                                append(token.substring(1, token.length - 1))
+                            }
+                        }
+                        token.startsWith("*") && token.endsWith("*") && token.length > 2 -> {
+                            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                                append(token.substring(1, token.length - 1))
+                            }
+                        }
+                        else -> append(token)
+                    }
+                    cursor = match.range.last + 1
+                }
+                if (cursor < lineText.length) {
+                    append(lineText.substring(cursor))
+                }
+            }
+            if (idx < lines.lastIndex) {
+                append('\n')
+            }
+        }
+    }
+}
 
 @Composable
 fun NeonGlowCard(
@@ -212,11 +330,19 @@ fun FormattedAiText(
                             }
                         }
                     } else {
-                        Text(
-                            text = trimmed,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                        val formatted = buildCleanAiAnnotatedString(
+                            raw = trimmed,
+                            headingColor = glow.neonAccent,
+                            inlineCodeBg = glow.codeBackground,
+                            inlineCodeColor = Color(0xFFD1FAE5)
                         )
+                        if (formatted.isNotBlank()) {
+                            Text(
+                                text = formatted,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
                     }
                 }
             }

@@ -15,7 +15,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -54,7 +56,8 @@ fun StudiesAndCodeScreen(
     onRunCode: (prompt: String, lang: CodeLanguage, taskMode: CodeTaskMode) -> Unit,
     onSpeak: (String) -> Unit,
     onStopSpeak: () -> Unit,
-    onSaveFavorite: (String, String, AiSpace) -> Unit
+    onSaveFavorite: (String, String, AiSpace) -> Unit,
+    onRunCodeWithDepth: ((prompt: String, lang: CodeLanguage, taskMode: CodeTaskMode, deepReasoning: Boolean) -> Unit)? = null
 ) {
     val glow = LocalYaFatouGlow.current
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -96,7 +99,13 @@ fun StudiesAndCodeScreen(
             CodeAssistantTabContent(
                 codeState = codeState,
                 isSpeaking = isSpeaking,
-                onRunCode = onRunCode,
+                onRunCode = { prompt, lang, taskMode, deep ->
+                    if (onRunCodeWithDepth != null) {
+                        onRunCodeWithDepth(prompt, lang, taskMode, deep)
+                    } else {
+                        onRunCode(prompt, lang, taskMode)
+                    }
+                },
                 onSpeak = onSpeak,
                 onStopSpeak = onStopSpeak,
                 onSaveFavorite = { title, content -> onSaveFavorite(title, content, AiSpace.CODE) }
@@ -124,6 +133,13 @@ private fun StudiesTabContent(
     val subjects = listOf(
         "Mathématiques", "Physique-Chimie", "SVT", "Histoire-Géo",
         "Philosophie", "Français", "Anglais", "Économie", "Informatique"
+    )
+
+    val quickTopics = listOf(
+        "Résoudre 3x^2 - 7x + 2 = 0 étape par étape",
+        "Calculer la dérivée de f(x) = (2x + 1) / (x - 3)",
+        "Expliquer les lois de Newton simplement",
+        "Méthode claire pour une dissertation"
     )
 
     Column(
@@ -178,18 +194,38 @@ private fun StudiesTabContent(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(12.dp))
+            if (subject in setOf("Mathématiques", "Physique-Chimie")) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Les symboles sont définis au début et chaque calcul est détaillé étape par étape.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
             OutlinedTextField(
                 value = topic,
                 onValueChange = { topic = it },
                 label = { Text("Chapitre, notion ou exercice") },
-                placeholder = { Text("Ex : Les fonctions exponentielles, la mitose, la dissertation...") },
+                placeholder = { Text("Ex : Résoudre 2x + 5 = 13, les fonctions exponentielles, la mitose...") },
                 minLines = 2,
                 maxLines = 4,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("study_topic_input")
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                quickTopics.forEach { sample ->
+                    AssistChip(
+                        onClick = { topic = sample },
+                        label = { Text(sample.take(28) + if (sample.length > 28) "..." else "") }
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(12.dp))
             Button(
                 onClick = { onRunStudy(topic, subject, level, studyMode) },
@@ -221,7 +257,7 @@ private fun StudiesTabContent(
 private fun CodeAssistantTabContent(
     codeState: AiStreamState,
     isSpeaking: Boolean,
-    onRunCode: (String, CodeLanguage, CodeTaskMode) -> Unit,
+    onRunCode: (String, CodeLanguage, CodeTaskMode, Boolean) -> Unit,
     onSpeak: (String) -> Unit,
     onStopSpeak: () -> Unit,
     onSaveFavorite: (String, String) -> Unit
@@ -230,6 +266,14 @@ private fun CodeAssistantTabContent(
     var codeLang by remember { mutableStateOf(CodeLanguage.KOTLIN) }
     var taskMode by remember { mutableStateOf(CodeTaskMode.GENERATE) }
     var prompt by remember { mutableStateOf("") }
+    var deepReasoning by remember { mutableStateOf(false) }
+
+    val quickCodePrompts = listOf(
+        "Crée un ViewModel Android avec StateFlow et gestion d'erreurs",
+        "Corrige une fuite mémoire ou un crash NullPointer dans ce code",
+        "Écris une requête SQL rapide avec index et jointure propre",
+        "Ajoute des tests unitaires JUnit pour vérifier les cas limites"
+    )
 
     Column(
         modifier = Modifier
@@ -267,8 +311,16 @@ private fun CodeAssistantTabContent(
                         label = { Text(mode.label) }
                     )
                 }
+                FilterChip(
+                    selected = deepReasoning,
+                    onClick = { deepReasoning = !deepReasoning },
+                    label = { Text("Analyse approfondie") },
+                    leadingIcon = {
+                        Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(16.dp))
+                    }
+                )
             }
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
             OutlinedTextField(
                 value = prompt,
                 onValueChange = { prompt = it },
@@ -280,9 +332,21 @@ private fun CodeAssistantTabContent(
                     .fillMaxWidth()
                     .testTag("code_prompt_input")
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                quickCodePrompts.forEach { sample ->
+                    AssistChip(
+                        onClick = { prompt = sample },
+                        label = { Text(sample.take(26) + if (sample.length > 26) "..." else "") }
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(12.dp))
             Button(
-                onClick = { onRunCode(prompt, codeLang, taskMode) },
+                onClick = { onRunCode(prompt, codeLang, taskMode, deepReasoning) },
                 enabled = prompt.isNotBlank() && codeState !is AiStreamState.Loading,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -302,7 +366,7 @@ private fun CodeAssistantTabContent(
             onSpeak = onSpeak,
             onStopSpeak = onStopSpeak,
             onSaveFavorite = { text -> onSaveFavorite("${codeLang.label} : ${prompt.take(36)}", text) },
-            onRetry = { onRunCode(prompt, codeLang, taskMode) }
+            onRetry = { onRunCode(prompt, codeLang, taskMode, deepReasoning) }
         )
     }
 }

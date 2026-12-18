@@ -18,8 +18,15 @@
     @com.google.firebase.firestore.DocumentId <fields>;
 }
 
-# OkHttp & Kotlin Coroutines
+# OkHttp, Ktor, Firebase AI Logic & Kotlin Coroutines
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-dontwarn io.ktor.**
+-keep class com.google.firebase.ai.** { *; }
+-keep class com.google.android.recaptcha.** { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-keepclassmembers class * {
+    @kotlinx.serialization.Serializable <fields>;
+}

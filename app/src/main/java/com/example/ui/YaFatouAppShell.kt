@@ -385,7 +385,8 @@ fun YaFatouAppShell(
                                     onSaveFavorite = { title, content ->
                                         userDataViewModel.saveFavorite(title, content, AiSpace.CHAT)
                                     },
-                                    onRetryReset = { aiViewModel.resetChatStreamState() }
+                                    onRetryReset = { aiViewModel.resetChatStreamState() },
+                                    onRetryLastTurn = { aiViewModel.retryLastChatTurn() }
                                 )
                             }
 
@@ -424,6 +425,15 @@ fun YaFatouAppShell(
                                     onStopSpeak = { aiViewModel.voiceManager.stopSpeaking() },
                                     onSaveFavorite = { title, content, space ->
                                         userDataViewModel.saveFavorite(title, content, space)
+                                    },
+                                    onRunCodeWithDepth = { prompt, lang, taskMode, deep ->
+                                        aiViewModel.runCodeAssistant(
+                                            requestText = prompt,
+                                            codeLanguage = lang,
+                                            taskMode = taskMode,
+                                            userLanguage = profile.language,
+                                            deepReasoning = deep
+                                        )
                                     }
                                 )
                             }

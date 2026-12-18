@@ -33,10 +33,17 @@ import com.example.ui.screens.StudiesAndCodeScreen
 import com.example.ui.screens.ToolsHubScreen
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.YaFatouAiTheme
+import androidx.compose.ui.graphics.Color
+import com.example.data.YaFatouAiService
+import com.example.ui.components.buildCleanAiAnnotatedString
+import com.example.viewmodel.AiWorkspaceViewModel
 import com.google.firebase.FirebaseApp
+import com.google.firebase.ai.type.InvalidAPIKeyException
+import com.google.firebase.ai.type.UnknownException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -44,6 +51,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -223,10 +233,10 @@ class YaFatouRobolectricTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("study_topic_input").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("study_topic_input").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("tab_code").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("code_prompt_input").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("code_prompt_input").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -279,6 +289,7 @@ class YaFatouRobolectricTest {
 
     @Test
     fun chatScreenDisplaysExplicitErrorBannerAndSuccessFallback() {
+        var retried = false
         composeTestRule.setContent {
             YaFatouAiTheme {
                 ChatScreen(
@@ -296,7 +307,8 @@ class YaFatouRobolectricTest {
                     onSpeak = {},
                     onStopSpeak = {},
                     onSaveFavorite = { _, _ -> },
-                    onRetryReset = {}
+                    onRetryReset = {},
+                    onRetryLastTurn = { retried = true }
                 )
             }
         }
@@ -304,6 +316,8 @@ class YaFatouRobolectricTest {
         composeTestRule.onNodeWithTag("chat_error_banner").assertIsDisplayed()
         composeTestRule.onNodeWithText("Erreur YA FATOU AI").assertIsDisplayed()
         composeTestRule.onNodeWithText("Clé API Firebase/Gemini invalide.").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("chat_retry_button").assertIsDisplayed().performClick()
+        assertTrue(retried)
     }
 
     @Test
@@ -428,5 +442,89 @@ class YaFatouRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("image_gallery_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("image_camera_button").assertIsDisplayed()
+    }
+
+    private fun makeUnknownException(cause: Throwable): UnknownException =
+        UnknownException::class.java
+            .getDeclaredConstructor(String::class.java, Throwable::class.java)
+            .newInstance("Something unexpected happened.", cause)
+
+    private fun makeInvalidApiKeyException(message: String): InvalidAPIKeyException =
+        InvalidAPIKeyException::class.java
+            .getDeclaredConstructor(String::class.java, Throwable::class.java)
+            .newInstance(message, null)
+
+    @Test
+    fun unknownExceptionUnwrapsCauseForFailoverAndClearFrenchErrors() {
+        val aiService = YaFatouAiService()
+
+        val wrappedTimeout = makeUnknownException(
+            SocketTimeoutException("Read timed out")
+        )
+        assertTrue(aiService.isTransientAiFailure(wrappedTimeout))
+        val timeoutMsg = AiWorkspaceViewModel.formatAiError(wrappedTimeout, "Fallback")
+        assertTrue(timeoutMsg.contains("expiré", ignoreCase = true))
+        assertFalse(timeoutMsg.contains("Something unexpected happened"))
+
+        val wrappedDns = makeUnknownException(
+            UnknownHostException("firebasevertexai.googleapis.com")
+        )
+        assertTrue(aiService.isTransientAiFailure(wrappedDns))
+        assertTrue(
+            AiWorkspaceViewModel.formatAiError(wrappedDns, "Fallback")
+                .contains("DNS", ignoreCase = true)
+        )
+
+        val wrappedSsl = makeUnknownException(
+            SSLException("Trust anchor not found")
+        )
+        assertTrue(
+            AiWorkspaceViewModel.formatAiError(wrappedSsl, "Fallback")
+                .contains("SSL", ignoreCase = true)
+        )
+
+        val wrappedAppCheck = makeUnknownException(
+            IllegalStateException("App Check token failed")
+        )
+        assertFalse(aiService.isTransientAiFailure(wrappedAppCheck))
+        assertTrue(
+            AiWorkspaceViewModel.formatAiError(wrappedAppCheck, "Fallback")
+                .contains("App Check", ignoreCase = true)
+        )
+
+        val invalidKey = makeInvalidApiKeyException("API key not valid.")
+        assertFalse(aiService.isTransientAiFailure(invalidKey))
+        assertTrue(
+            AiWorkspaceViewModel.formatAiError(invalidKey, "Fallback")
+                .contains("Clé API", ignoreCase = true)
+        )
+    }
+
+    @Test
+    fun formattedAiTextRemovesRawMarkdownAndLatexClutterWhileKeepingMathMultiplication() {
+        val input = """
+            ### Résolution pas à étape
+            ---
+            **Définition** : x est l'inconnue.
+            * Produit : 2 * 3 = 6
+            * Fraction : ${'$'}\frac{6}{2} = 3${'$'}
+        """.trimIndent()
+
+        val rendered = buildCleanAiAnnotatedString(
+            raw = input,
+            headingColor = Color.Green,
+            inlineCodeBg = Color.Black,
+            inlineCodeColor = Color.White
+        ).text
+
+        assertFalse(rendered.contains("###"))
+        assertFalse(rendered.contains("---"))
+        assertFalse(rendered.contains("**"))
+        assertFalse(rendered.contains("$"))
+        assertFalse(rendered.contains("\\frac"))
+        assertTrue(rendered.contains("Résolution pas à étape"))
+        assertTrue(rendered.contains("Définition"))
+        assertTrue(rendered.contains("2 * 3 = 6"))
+        assertTrue(rendered.contains("(6) / (2) = 3"))
     }
 }

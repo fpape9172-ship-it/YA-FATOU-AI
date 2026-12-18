@@ -2,6 +2,8 @@ package com.example.data
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,8 +25,9 @@ data class WebSearchBundle(
 
 class WebSearchService {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(6, TimeUnit.SECONDS)
         .build()
 
     suspend fun searchLive(query: String, language: String = "fr"): WebSearchBundle =
@@ -34,29 +37,25 @@ class WebSearchService {
                 return@withContext WebSearchBundle(emptyList(), "", "")
             }
 
-            val results = mutableListOf<WebSearchSnippet>()
-
-            // 1. DuckDuckGo HTML lightweight results
-            runCatching {
-                results += fetchDuckDuckGoHtml(cleanQuery)
-            }.onFailure {
-                Log.w("WebSearch", "DuckDuckGo search skipped: ${it.message}")
-            }
-
-            // 2. Wikipedia open search API (in user's preferred language)
-            if (results.size < 4) {
-                runCatching {
-                    results += fetchWikipediaSummary(cleanQuery, language)
-                }.onFailure {
-                    Log.w("WebSearch", "Wikipedia search skipped: ${it.message}")
+            val (ddgResults, wikiResults) = coroutineScope {
+                val ddgDeferred = async {
+                    runCatching { fetchDuckDuckGoHtml(cleanQuery) }
+                        .onFailure { Log.w("WebSearch", "DuckDuckGo search skipped: ${it.message}") }
+                        .getOrDefault(emptyList())
                 }
+                val wikiDeferred = async {
+                    runCatching { fetchWikipediaSummary(cleanQuery, language) }
+                        .onFailure { Log.w("WebSearch", "Wikipedia search skipped: ${it.message}") }
+                        .getOrDefault(emptyList())
+                }
+                ddgDeferred.await() to wikiDeferred.await()
             }
 
-            val distinct = results.distinctBy { it.url }.take(6)
+            val distinct = (ddgResults + wikiResults).distinctBy { it.url }.take(6)
             if (distinct.isEmpty()) {
                 return@withContext WebSearchBundle(
                     snippets = emptyList(),
-                    contextForAi = "Aucun extrait Web direct récupéré pour « $cleanQuery ». Utilise tes connaissances les plus récentes et précise les limites temporelles si nécessaire.",
+                    contextForAi = "Aucun extrait Web direct récupéré pour « $cleanQuery ». Réponds uniquement avec ce qui est certain et précise que la vérification Web en direct a échoué.",
                     sourcesSummary = ""
                 )
             }

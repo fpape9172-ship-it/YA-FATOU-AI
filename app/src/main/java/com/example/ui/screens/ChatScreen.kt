@@ -115,7 +115,8 @@ fun ChatScreen(
     onSpeak: (String) -> Unit,
     onStopSpeak: () -> Unit,
     onSaveFavorite: (String, String) -> Unit,
-    onRetryReset: () -> Unit
+    onRetryReset: () -> Unit,
+    onRetryLastTurn: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -365,28 +366,38 @@ fun ChatScreen(
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
                                 modifier = Modifier.testTag("chat_error_banner")
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .padding(14.dp)
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Erreur YA FATOU AI",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.error
-                                        )
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text(
-                                            text = streamState.message,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onErrorContainer
-                                        )
-                                    }
-                                    TextButton(onClick = onRetryReset) {
-                                        Text("OK")
+                                    Text(
+                                        text = "Erreur YA FATOU AI",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = streamState.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        if (onRetryLastTurn != null) {
+                                            TextButton(
+                                                onClick = onRetryLastTurn,
+                                                modifier = Modifier.testTag("chat_retry_button")
+                                            ) {
+                                                Text("Réessayer")
+                                            }
+                                        }
+                                        TextButton(onClick = onRetryReset) {
+                                            Text("OK")
+                                        }
                                     }
                                 }
                             }
@@ -624,10 +635,10 @@ private fun EmptyChatWelcome(
         QuickStudioShortcut(AiSpace.DOCS, "Docs & Médias", Icons.Default.Description)
     )
     val suggestions = listOf(
-        "Explique-moi le fonctionnement des coroutines Kotlin avec un exemple concret",
-        "Résume les actualités technologiques majeures de cette semaine",
-        "Prépare-moi un plan de révision efficace pour le Baccalauréat",
-        "Analyse ce fichier de code et propose des améliorations de sécurité"
+        "Explique étape par étape comment résoudre 2x^2 - 5x + 2 = 0",
+        "Montre un exemple simple de StateFlow dans un ViewModel Kotlin",
+        "Prépare-moi un plan de révision clair et efficace pour le Baccalauréat",
+        "Résume les points importants d'un document ou d'une photo que je vais joindre"
     )
     Column(
         modifier = Modifier
@@ -655,7 +666,7 @@ private fun EmptyChatWelcome(
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Accès immédiat sans inscription à tous vos assistants YA FATOU AI.",
+            text = "Posez votre question, prenez une photo ou ouvrez un espace spécialisé.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

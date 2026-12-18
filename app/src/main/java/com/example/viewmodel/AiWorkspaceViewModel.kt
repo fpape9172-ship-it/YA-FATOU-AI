@@ -13,6 +13,7 @@ import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchBundle
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.collectThrowableChain
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -33,6 +34,7 @@ import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseStoppedException
 import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
 import com.google.firebase.ai.type.ServiceDisabledException
+import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.UnsupportedUserLocationException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -40,9 +42,26 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLException
 
 private const val TAG = "AiWorkspaceVM"
+
+private data class PendingChatTurn(
+    val existingConversationId: String?,
+    val history: List<ChatMessage>,
+    val userInput: String,
+    val attachment: MediaAttachment?,
+    val useWebSearch: Boolean,
+    val autoReadAloud: Boolean,
+    val language: String,
+    val reasoningMode: ReasoningMode,
+    val onConversationCreated: (String) -> Unit
+)
 
 class AiWorkspaceViewModel(
     private val aiService: YaFatouAiService,
@@ -79,6 +98,23 @@ class AiWorkspaceViewModel(
     private val _imageGenState = MutableStateFlow<ImageGenUiState>(ImageGenUiState.Idle)
     val imageGenState: StateFlow<ImageGenUiState> = _imageGenState.asStateFlow()
 
+    private var lastFailedChatTurn: PendingChatTurn? = null
+
+    fun retryLastChatTurn() {
+        val pending = lastFailedChatTurn ?: return
+        sendChatTurn(
+            existingConversationId = pending.existingConversationId,
+            history = pending.history,
+            userInput = pending.userInput,
+            attachment = pending.attachment,
+            useWebSearch = pending.useWebSearch,
+            autoReadAloud = pending.autoReadAloud,
+            language = pending.language,
+            reasoningMode = pending.reasoningMode,
+            onConversationCreated = pending.onConversationCreated
+        )
+    }
+
     fun sendChatTurn(
         existingConversationId: String?,
         history: List<ChatMessage>,
@@ -95,16 +131,29 @@ class AiWorkspaceViewModel(
         }
         if (cleanText.isBlank()) return
 
+        lastFailedChatTurn = PendingChatTurn(
+            existingConversationId = existingConversationId,
+            history = history,
+            userInput = cleanText,
+            attachment = attachment,
+            useWebSearch = useWebSearch,
+            autoReadAloud = autoReadAloud,
+            language = language,
+            reasoningMode = reasoningMode,
+            onConversationCreated = onConversationCreated
+        )
+
         if (!networkMonitor.isCurrentlyOnline()) {
             Log.w(TAG, "sendChatTurn aborted: device offline.")
             _chatStreamState.value = AiStreamState.Error(
-                "Hors ligne. Vérifiez votre connexion Internet puis réessayez."
+                "Vous êtes hors ligne. Vérifiez votre Wi-Fi ou vos données mobiles puis réessayez."
             )
             return
         }
 
         viewModelScope.launch {
             _chatStreamState.value = AiStreamState.Loading
+            var resolvedConversationId = existingConversationId
             try {
                 val convId = if (!existingConversationId.isNullOrBlank()) {
                     existingConversationId
@@ -116,21 +165,29 @@ class AiWorkspaceViewModel(
                         webSearchEnabled = useWebSearch
                     )
                     val newId = created.getOrThrow()
+                    resolvedConversationId = newId
+                    lastFailedChatTurn = lastFailedChatTurn?.copy(existingConversationId = newId)
                     onConversationCreated(newId)
                     newId
                 }
 
-                userDataRepository.appendMessage(
-                    conversationId = convId,
-                    role = "user",
-                    content = cleanText,
-                    space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
-                    attachmentLabel = attachment?.displayName,
-                    attachmentMime = attachment?.mimeType,
-                    webGrounded = useWebSearch,
-                    newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
-                ).onFailure { err ->
-                    Log.e(TAG, "Failed to persist user message for convId=$convId", err)
+                val alreadyRecordedAsLastTurn = history.lastOrNull()?.let {
+                    it.role == "user" && it.content == cleanText
+                } == true
+
+                if (!alreadyRecordedAsLastTurn) {
+                    userDataRepository.appendMessage(
+                        conversationId = convId,
+                        role = "user",
+                        content = cleanText,
+                        space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
+                        attachmentLabel = attachment?.displayName,
+                        attachmentMime = attachment?.mimeType,
+                        webGrounded = useWebSearch,
+                        newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
+                    ).onFailure { err ->
+                        Log.e(TAG, "Failed to persist user message for convId=$convId", err)
+                    }
                 }
 
                 val webBundle = if (useWebSearch) {
@@ -156,10 +213,13 @@ class AiWorkspaceViewModel(
 
                 if (reply.isBlank()) {
                     Log.w(TAG, "Gemini returned blank reply for convId=$convId")
-                    _chatStreamState.value = AiStreamState.Error("Le modèle Gemini a renvoyé une réponse vide.")
+                    _chatStreamState.value = AiStreamState.Error(
+                        "L'IA n'a renvoyé aucun texte. Touchez Réessayer ou passez en mode Rapide."
+                    )
                     return@launch
                 }
 
+                lastFailedChatTurn = null
                 userDataRepository.appendMessage(
                     conversationId = convId,
                     role = "model",
@@ -184,46 +244,18 @@ class AiWorkspaceViewModel(
                     voiceManager.speak(reply, language)
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Chat timed out", e)
-                _chatStreamState.value = AiStreamState.Error("Délai dépassé. Réessayez dans un instant.")
+                Log.e(TAG, "Chat timed out (convId=$resolvedConversationId)", e)
+                _chatStreamState.value = AiStreamState.Error(
+                    "Le serveur Gemini met trop de temps à répondre. Réessayez ou activez le mode Rapide."
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Chat failed [${e::class.java.simpleName}]", e)
                 _chatStreamState.value = AiStreamState.Error(
-                    formatAiError(e, "Erreur lors de la réponse IA.")
+                    formatAiError(e, "Impossible d'obtenir une réponse de l'IA.")
                 )
             }
-        }
-    }
-
-    private fun formatAiError(e: Exception, fallback: String): String {
-        val raw = e.localizedMessage?.trim().orEmpty()
-        val lower = raw.lowercase()
-        val typeName = e::class.java.simpleName
-        return when {
-            e is InvalidAPIKeyException || "api key not valid" in lower || "api_key_invalid" in lower ->
-                "Clé API Firebase/Gemini invalide dans cet APK ($raw). Vérifiez app/google-services.json."
-            e is APINotConfiguredException || e is ServiceDisabledException ->
-                "API Firebase AI Logic non activée sur ce projet ($raw)."
-            e is PermissionMissingException || "app check" in lower || "app attestation" in lower ->
-                "Échec d'attestation Firebase App Check ($raw). Vérifiez Google Play Services et la connexion."
-            e is QuotaExceededException ->
-                "Quota Gemini dépassé pour le moment. Réessayez dans quelques instants ($raw)."
-            e is RequestTimeoutException ->
-                "Délai d'attente Gemini dépassé ($raw). Réessayez."
-            e is ContentBlockedException || e is PromptBlockedException ->
-                "Contenu bloqué par les filtres de sécurité Gemini ($raw)."
-            e is ResponseStoppedException ->
-                "Réponse interrompue avant la fin ($raw)."
-            e is UnsupportedUserLocationException ->
-                "Service Gemini indisponible dans cette région ($raw)."
-            e is ServiceConnectionHandshakeFailedException || e is IOException ->
-                "Erreur de connexion réseau vers Firebase/Gemini ($raw)."
-            raw.isNotBlank() ->
-                "$raw [$typeName]"
-            else ->
-                "$fallback [$typeName]"
         }
     }
 
@@ -246,11 +278,11 @@ class AiWorkspaceViewModel(
                 val bundle = webSearchService.searchLive(clean, language)
                 _webSearchBundle.value = bundle
                 val prompt = buildString {
-                    appendLine("Effectue une synthèse claire, vérifiée et structurée en $language sur : $clean")
+                    appendLine("Réponds en $language, en texte simple et clair (sans astérisques ** ni dièses #), sur : $clean")
                     appendLine(bundle.contextForAi)
-                    appendLine("Cite les sources par [1], [2]... et mets en évidence les faits les plus récents.")
+                    appendLine("Appuie-toi uniquement sur ces sources [1], [2]... Si une information n'y figure pas ou reste incertaine, dis-le clairement.")
                 }
-                val answer = aiService.streamSinglePrompt(prompt) { partial ->
+                val answer = aiService.streamSinglePrompt(prompt, reasoningMode = ReasoningMode.BALANCED) { partial ->
                     _webSearchState.value = AiStreamState.Streaming(partial, bundle.sourcesSummary)
                 }
                 if (answer.isNotBlank()) {
@@ -288,18 +320,31 @@ class AiWorkspaceViewModel(
         viewModelScope.launch {
             _studyState.value = AiStreamState.Loading
             try {
-                val prompt = """
-                    Tu es le tuteur pédagogique de YA FATOU AI.
-                    Niveau scolaire : ${level.label} (${level.subtitle})
-                    Matière : $subject
-                    Format demandé : ${mode.label}
-                    Langue : $language
-                    Sujet / Question de l'élève : $clean
-
-                    Adapte rigoureusement le vocabulaire, la profondeur et les exemples au niveau ${level.label}.
-                    Si le format inclut des exercices, propose des énoncés progressifs suivis de corrigés détaillés.
-                """.trimIndent()
-                val answer = aiService.streamSinglePrompt(prompt, reasoningMode = ReasoningMode.BALANCED) { partial ->
+                val isQuantitative = subject in setOf("Mathématiques", "Physique-Chimie", "Économie", "Informatique")
+                val reasoning = when (mode) {
+                    StudyMode.SUMMARY, StudyMode.EXPLAIN -> ReasoningMode.FAST
+                    StudyMode.COURSE, StudyMode.EXERCISES -> ReasoningMode.BALANCED
+                }
+                val prompt = buildString {
+                    appendLine("Rôle : Professeur bienveillant de YA FATOU AI.")
+                    appendLine("Niveau : ${level.label} (${level.subtitle})")
+                    appendLine("Matière : $subject | Format : ${mode.label} | Langue : $language")
+                    appendLine("Sujet ou exercice : $clean")
+                    appendLine()
+                    appendLine("Consignes pédagogiques :")
+                    appendLine("- Utilise un français simple, naturel et facile à relire, sans symboles décoratifs inutiles (pas de **, pas de ###, pas de $ ou de code LaTeX brut).")
+                    appendLine("- N'invente jamais de données ni de résultats : si l'énoncé est incomplet ou ambigu, signale-le clairement avant de résoudre le cas standard.")
+                    if (isQuantitative) {
+                        appendLine("- Pour les mathématiques et sciences : commence par définir clairement chaque symbole ou lettre utilisé (ex. x : inconnue, m : masse en kg).")
+                        appendLine("- Détaille chaque calcul étape par étape, une opération par ligne, avec une notation simple (x^2, a / b, racine(x), ≈), puis vérifie le résultat final.")
+                    }
+                    if (mode == StudyMode.EXERCISES) {
+                        appendLine("- Propose 2 à 3 exercices progressifs suivis chacun d'un corrigé complet étape par étape.")
+                    } else if (mode == StudyMode.SUMMARY) {
+                        appendLine("- Va droit à l'essentiel : définitions clés, règles à retenir, un exemple simple et un piège à éviter.")
+                    }
+                }
+                val answer = aiService.streamSinglePrompt(prompt, reasoningMode = reasoning) { partial ->
                     _studyState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
@@ -314,7 +359,7 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Error("Réponse pédagogique vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                _studyState.value = AiStreamState.Error("Délai dépassé pour l'espace Études.")
+                _studyState.value = AiStreamState.Error("Délai dépassé pour l'espace Études. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -328,7 +373,8 @@ class AiWorkspaceViewModel(
         requestText: String,
         codeLanguage: CodeLanguage,
         taskMode: CodeTaskMode,
-        userLanguage: String
+        userLanguage: String,
+        deepReasoning: Boolean = false
     ) {
         val clean = requestText.trim()
         if (clean.isBlank()) return
@@ -339,18 +385,23 @@ class AiWorkspaceViewModel(
         viewModelScope.launch {
             _codeState.value = AiStreamState.Loading
             try {
+                val reasoning = if (deepReasoning) ReasoningMode.DEEP else ReasoningMode.BALANCED
                 val prompt = """
-                    Tu es l'architecte logiciel senior de YA FATOU AI.
-                    Technologie / Langage cible : ${codeLanguage.label}
-                    Action demandée : ${taskMode.label}
-                    Langue des explications : $userLanguage
+                    Rôle : Ingénieur logiciel senior YA FATOU AI.
+                    Langage / Framework : ${codeLanguage.label}
+                    Action : ${taskMode.label}
+                    Langue d'explication : $userLanguage
 
                     Demande :
                     $clean
 
-                    Fournis un code propre, moderne, sécurisé, prêt pour la production, suivi d'explications techniques claires.
+                    Consignes :
+                    - Réponds en français simple, clair et direct (sans décorations inutiles ni ** / ### hors des blocs de code).
+                    - Fournis un code complet, moderne, propre et sûr dans un bloc ```${codeLanguage.label.lowercase()} adapté à la production, en évitant les API obsolètes.
+                    - Ajoute ensuite une courte explication étape par étape, les cas limites vérifiés et comment tester le code.
+                    - Si une version exacte de bibliothèque ou un détail externe ne peut pas être confirmé, indique-le honnêtement au lieu de deviner.
                 """.trimIndent()
-                val answer = aiService.streamSinglePrompt(prompt, reasoningMode = ReasoningMode.DEEP) { partial ->
+                val answer = aiService.streamSinglePrompt(prompt, reasoningMode = reasoning) { partial ->
                     _codeState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
@@ -391,7 +442,7 @@ class AiWorkspaceViewModel(
             try {
                 val prompt = """
                     Traduis fidèlement le texte suivant de « $sourceLang » vers « $targetLang ».
-                    Préserve le ton, le sens et la mise en forme. Ajoute ensuite, si utile, une courte note sur les nuances ou expressions idiomatiques.
+                    Garde un style naturel et exact sans symboles superflus. Ajoute ensuite une courte note seulement si une nuance importante mérite d'être précisée.
 
                     Texte :
                     $clean
@@ -423,7 +474,7 @@ class AiWorkspaceViewModel(
         autoReadAloud: Boolean
     ) {
         val cleanInstr = instruction.trim().ifBlank {
-            "Analyse en détail ce fichier (${attachment.displayName}), résume les points clés et signale toute anomalie ou information importante."
+            "Analyse ce fichier (${attachment.displayName}) de façon claire et structurée : points essentiels, éléments chiffrés ou anomalies éventuelles. Si une partie est illisible ou manquante, indique-le clairement."
         }
         if (!networkMonitor.isCurrentlyOnline()) {
             _docAnalyzerState.value = AiStreamState.Error("Connexion Internet requise pour analyser ce document.")
@@ -433,7 +484,7 @@ class AiWorkspaceViewModel(
             _docAnalyzerState.value = AiStreamState.Loading
             try {
                 val result = aiService.streamSinglePrompt(
-                    promptText = "Langue de réponse : $language\nInstruction : $cleanInstr",
+                    promptText = "Langue : $language\nInstruction : $cleanInstr",
                     attachment = attachment,
                     reasoningMode = ReasoningMode.BALANCED
                 ) { partial ->
@@ -471,8 +522,8 @@ class AiWorkspaceViewModel(
         viewModelScope.launch {
             _voiceAssistantState.value = AiStreamState.Loading
             try {
-                val prompt = "Mode assistant vocal YA FATOU AI (langue: $language). " +
-                    "Réponds de façon claire, naturelle, concise et fluide pour une lecture orale :\n$clean"
+                val prompt = "Assistant vocal YA FATOU AI (langue: $language). " +
+                    "Réponds en phrases courtes, simples et naturelles pour la lecture à voix haute, sans symboles spéciaux ni listes complexes :\n$clean"
                 val answer = aiService.streamSinglePrompt(prompt, reasoningMode = ReasoningMode.FAST) { partial ->
                     _voiceAssistantState.value = AiStreamState.Streaming(partial)
                 }
@@ -532,6 +583,93 @@ class AiWorkspaceViewModel(
     }
 
     companion object {
+        internal fun formatAiError(e: Throwable, fallback: String): String {
+            val chain = collectThrowableChain(e)
+            val combinedLower = chain.joinToString(" | ") {
+                "${it::class.java.simpleName} ${it.message.orEmpty()}"
+            }.lowercase()
+
+            // Skip generic Firebase UnknownException wrapper message when looking for a useful detail.
+            val rootCause = chain.lastOrNull() ?: e
+            val usefulCause = chain.reversed().firstOrNull { item ->
+                val msg = item.message?.trim().orEmpty()
+                msg.isNotBlank() && !msg.equals("Something unexpected happened.", ignoreCase = true)
+            } ?: rootCause
+            val detail = usefulCause.localizedMessage?.trim()
+                ?.takeUnless { it.equals("Something unexpected happened.", ignoreCase = true) }
+                .orEmpty()
+
+            return when {
+                chain.any { it is InvalidAPIKeyException } ||
+                    "api key not valid" in combinedLower ||
+                    "api_key_invalid" in combinedLower ->
+                    "Clé API Firebase/Gemini invalide dans cet APK. Vérifiez app/google-services.json puis recompilez."
+
+                chain.any { it is APINotConfiguredException || it is ServiceDisabledException } ||
+                    "has not been used in project" in combinedLower ||
+                    "is disabled" in combinedLower ->
+                    "L'API Firebase AI Logic n'est pas activée sur ce projet Firebase."
+
+                chain.any { it is PermissionMissingException } ||
+                    "app check" in combinedLower ||
+                    "app attestation" in combinedLower ||
+                    "recaptcha" in combinedLower ||
+                    "403" in combinedLower ->
+                    "Vérification App Check ou autorisation Firebase refusée. Vérifiez la date/heure du téléphone, Google Play Services et l'enregistrement de l'application."
+
+                chain.any { it is QuotaExceededException } ||
+                    "429" in combinedLower ||
+                    "quota" in combinedLower ||
+                    "resource_exhausted" in combinedLower ->
+                    "Limite de requêtes Gemini atteinte temporairement. Patientez quelques secondes puis réessayez."
+
+                chain.any { it is RequestTimeoutException || it is TimeoutCancellationException || it is SocketTimeoutException } ||
+                    "timeout" in combinedLower ||
+                    "timed out" in combinedLower ->
+                    "La connexion avec Gemini a expiré. Vérifiez votre réseau ou passez en mode Rapide."
+
+                chain.any { it is ContentBlockedException || it is PromptBlockedException } ->
+                    "Votre demande ou la réponse a été bloquée par les filtres de sécurité Gemini. Reformulez plus simplement."
+
+                chain.any { it is ResponseStoppedException } ->
+                    "La réponse a été interrompue avant la fin. Essayez de diviser la question."
+
+                chain.any { it is UnsupportedUserLocationException } ->
+                    "Le service Gemini n'est pas disponible dans la région détectée."
+
+                chain.any { it is UnknownHostException } ||
+                    "unable to resolve host" in combinedLower ||
+                    "unresolved" in combinedLower ->
+                    "Serveur Gemini introuvable (DNS). Vérifiez votre connexion Wi-Fi/mobile ou désactivez un VPN."
+
+                chain.any { it is SSLException } ->
+                    "Erreur de certificat sécurisé (SSL). Vérifiez que l'heure et la date du téléphone sont exactes."
+
+                chain.any {
+                    it is ServiceConnectionHandshakeFailedException ||
+                        it is ConnectException ||
+                        it is EOFException ||
+                        it is IOException
+                } ->
+                    "Connexion réseau interrompue vers Firebase/Gemini. Touchez Réessayer."
+
+                e is UnknownException -> {
+                    val causeType = usefulCause::class.java.simpleName
+                    if (detail.isNotBlank()) {
+                        "Erreur inattendue ($causeType : $detail). Touchez Réessayer."
+                    } else {
+                        "$fallback ($causeType). Vérifiez votre connexion Internet et réessayez."
+                    }
+                }
+
+                detail.isNotBlank() ->
+                    "$detail [${usefulCause::class.java.simpleName}]"
+
+                else ->
+                    "$fallback [${e::class.java.simpleName}]"
+            }
+        }
+
         fun provideFactory(
             aiService: YaFatouAiService,
             webSearchService: WebSearchService,

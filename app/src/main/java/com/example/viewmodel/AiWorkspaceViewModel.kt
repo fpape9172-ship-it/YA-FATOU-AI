@@ -37,6 +37,7 @@ import com.google.firebase.ai.type.ServiceDisabledException
 import com.google.firebase.ai.type.UnknownException
 import com.google.firebase.ai.type.UnsupportedUserLocationException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -99,6 +100,7 @@ class AiWorkspaceViewModel(
     val imageGenState: StateFlow<ImageGenUiState> = _imageGenState.asStateFlow()
 
     private var lastFailedChatTurn: PendingChatTurn? = null
+    private var activeChatJob: Job? = null
 
     fun retryLastChatTurn() {
         val pending = lastFailedChatTurn ?: return
@@ -151,7 +153,12 @@ class AiWorkspaceViewModel(
             return
         }
 
-        viewModelScope.launch {
+        if (activeChatJob?.isActive == true) {
+            Log.w(TAG, "sendChatTurn ignored: another chat turn is already in progress.")
+            return
+        }
+
+        activeChatJob = viewModelScope.launch {
             _chatStreamState.value = AiStreamState.Loading
             var resolvedConversationId = existingConversationId
             try {
@@ -172,22 +179,28 @@ class AiWorkspaceViewModel(
                 }
 
                 val alreadyRecordedAsLastTurn = history.lastOrNull()?.let {
-                    it.role == "user" && it.content == cleanText
+                    it.role == "user" && it.content.trim() == cleanText
                 } == true
 
-                if (!alreadyRecordedAsLastTurn) {
-                    userDataRepository.appendMessage(
-                        conversationId = convId,
-                        role = "user",
-                        content = cleanText,
-                        space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
-                        attachmentLabel = attachment?.displayName,
-                        attachmentMime = attachment?.mimeType,
-                        webGrounded = useWebSearch,
-                        newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
-                    ).onFailure { err ->
-                        Log.e(TAG, "Failed to persist user message for convId=$convId", err)
+                // Persist user turn concurrently with web search / Gemini call to avoid
+                // adding an extra Firestore round-trip before Time-To-First-Token.
+                val persistUserJob = if (!alreadyRecordedAsLastTurn) {
+                    launch {
+                        userDataRepository.appendMessage(
+                            conversationId = convId,
+                            role = "user",
+                            content = cleanText,
+                            space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
+                            attachmentLabel = attachment?.displayName,
+                            attachmentMime = attachment?.mimeType,
+                            webGrounded = useWebSearch,
+                            newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
+                        ).onFailure { err ->
+                            Log.e(TAG, "Failed to persist user message for convId=$convId", err)
+                        }
                     }
+                } else {
+                    null
                 }
 
                 val webBundle = if (useWebSearch) {
@@ -212,6 +225,7 @@ class AiWorkspaceViewModel(
                 }
 
                 if (reply.isBlank()) {
+                    persistUserJob?.join()
                     Log.w(TAG, "Gemini returned blank reply for convId=$convId")
                     _chatStreamState.value = AiStreamState.Error(
                         "L'IA n'a renvoyé aucun texte. Touchez Réessayer ou passez en mode Rapide."
@@ -219,6 +233,7 @@ class AiWorkspaceViewModel(
                     return@launch
                 }
 
+                persistUserJob?.join()
                 lastFailedChatTurn = null
                 userDataRepository.appendMessage(
                     conversationId = convId,
@@ -236,7 +251,9 @@ class AiWorkspaceViewModel(
                         query = cleanText,
                         summary = reply.take(1500),
                         space = AiSpace.WEB
-                    )
+                    ).onFailure { err ->
+                        Log.w(TAG, "Failed to save chat web search history", err)
+                    }
                 }
 
                 _chatStreamState.value = AiStreamState.Success(reply, webBundle?.sourcesSummary)
@@ -288,6 +305,7 @@ class AiWorkspaceViewModel(
                 if (answer.isNotBlank()) {
                     _webSearchState.value = AiStreamState.Success(answer, bundle.sourcesSummary)
                     userDataRepository.addSearchHistory(clean, answer.take(2000), AiSpace.WEB)
+                        .onFailure { err -> Log.w(TAG, "Failed to save web search history", err) }
                     if (autoReadAloud) voiceManager.speak(answer, language)
                 } else {
                     _webSearchState.value = AiStreamState.Error("Aucun résultat généré.")
@@ -354,7 +372,7 @@ class AiWorkspaceViewModel(
                         "[${level.label} · $subject] $clean",
                         answer.take(2000),
                         AiSpace.STUDIES
-                    )
+                    ).onFailure { err -> Log.w(TAG, "Failed to save study history", err) }
                     if (autoReadAloud) voiceManager.speak(answer, language)
                 } else {
                     _studyState.value = AiStreamState.Error("Réponse pédagogique vide.")
@@ -411,7 +429,7 @@ class AiWorkspaceViewModel(
                         "[${codeLanguage.label}] ${clean.take(120)}",
                         answer.take(2000),
                         AiSpace.CODE
-                    )
+                    ).onFailure { err -> Log.w(TAG, "Failed to save code history", err) }
                 } else {
                     _codeState.value = AiStreamState.Error("Réponse de code vide.")
                 }
@@ -497,7 +515,7 @@ class AiWorkspaceViewModel(
                         "[${attachment.kind.label}] ${attachment.displayName}",
                         result.take(2000),
                         AiSpace.DOCS
-                    )
+                    ).onFailure { err -> Log.w(TAG, "Failed to save docs history", err) }
                     if (autoReadAloud) voiceManager.speak(result, language)
                 } else {
                     _docAnalyzerState.value = AiStreamState.Error("Analyse vide.")
@@ -584,6 +602,11 @@ class AiWorkspaceViewModel(
     }
 
     companion object {
+        private val SECRET_KEY_REDACTION_REGEX = Regex("AIza[0-9A-Za-z_-]{20,}")
+
+        internal fun redactSecrets(text: String): String =
+            SECRET_KEY_REDACTION_REGEX.replace(text, "[CLÉ_MASQUÉE]")
+
         internal fun formatAiError(e: Throwable, fallback: String): String {
             val chain = collectThrowableChain(e)
             val combinedLower = chain.joinToString(" | ") {
@@ -598,31 +621,68 @@ class AiWorkspaceViewModel(
             } ?: rootCause
             val detail = usefulCause.localizedMessage?.trim()
                 ?.takeUnless { it.equals("Something unexpected happened.", ignoreCase = true) }
+                ?.let { redactSecrets(it) }
                 .orEmpty()
 
             return when {
                 chain.any { it is InvalidAPIKeyException } ||
                     "api key not valid" in combinedLower ||
                     "api_key_invalid" in combinedLower ->
-                    "Clé API Firebase/Gemini invalide dans cet APK. Vérifiez app/google-services.json puis recompilez."
+                    "Clé API Firebase invalide dans cet APK. Vérifiez app/google-services.json (projet gen-lang-client-0373461867) puis recompilez."
+
+                "api_key_android_app_blocked" in combinedLower ||
+                    "requests from this android client application are blocked" in combinedLower ||
+                    "api_key_http_referrer_blocked" in combinedLower ->
+                    "Clé API Firebase restreinte pour cet appareil (403). Dans Google Cloud Console, autorisez le package com.aistudio.yafatouai.x9k4mv et l'empreinte SHA-1 affichée dans Profil → Sécurité & Diagnostic IA."
 
                 chain.any { it is APINotConfiguredException || it is ServiceDisabledException } ||
                     "has not been used in project" in combinedLower ||
                     "is disabled" in combinedLower ->
                     "L'API Firebase AI Logic n'est pas activée sur ce projet Firebase."
 
+                "billing" in combinedLower || "blaze" in combinedLower ->
+                    "Facturation Firebase requise (plan Blaze) pour ce modèle ou quota. Vérifiez la facturation du projet dans Firebase Console."
+
                 chain.any { it is PermissionMissingException } ||
                     "app check" in combinedLower ||
+                    "app_check" in combinedLower ||
                     "app attestation" in combinedLower ||
                     "recaptcha" in combinedLower ||
                     "403" in combinedLower ->
-                    "Vérification App Check ou autorisation Firebase refusée. Vérifiez la date/heure du téléphone, Google Play Services et l'enregistrement de l'application."
+                    "Vérification App Check ou autorisation Firebase refusée (403). Vérifiez la signature de l'APK, la date/heure du téléphone et Google Play Services, puis testez dans Profil → Sécurité & Diagnostic IA."
+
+                "401" in combinedLower || "unauthenticated" in combinedLower ->
+                    "Authentification Firebase refusée (401). Vérifiez la configuration Firebase de l'APK et réessayez."
 
                 chain.any { it is QuotaExceededException } ||
                     "429" in combinedLower ||
                     "quota" in combinedLower ||
                     "resource_exhausted" in combinedLower ->
-                    "Limite de requêtes Gemini atteinte temporairement. Patientez quelques secondes puis réessayez."
+                    "Limite de requêtes Gemini atteinte temporairement (429). Patientez quelques secondes puis réessayez."
+
+                chain.any { it is UnknownHostException } ||
+                    "unable to resolve host" in combinedLower ||
+                    "unresolved" in combinedLower ->
+                    "Serveur Gemini introuvable (DNS). Vérifiez votre connexion Wi-Fi/mobile ou désactivez un VPN."
+
+                chain.any { it is SSLException } ->
+                    "Erreur de certificat sécurisé (SSL). Vérifiez que l'heure et la date du téléphone sont exactes."
+
+                "404" in combinedLower ||
+                    "model not found" in combinedLower ||
+                    "model_not_found" in combinedLower ||
+                    "model is not supported" in combinedLower ->
+                    "Le modèle Gemini demandé est temporairement indisponible pour ce projet ou cette région (404)."
+
+                "503" in combinedLower ||
+                    "502" in combinedLower ||
+                    "overloaded" in combinedLower ||
+                    "high demand" in combinedLower ||
+                    "unavailable" in combinedLower ->
+                    "Le service Gemini est temporairement surchargé ou indisponible (503). Réessayez dans un instant ou activez le mode Rapide."
+
+                "400" in combinedLower || "invalid argument" in combinedLower ->
+                    "La requête a été refusée par Gemini (400). Essayez de reformuler ou d'ouvrir une nouvelle conversation."
 
                 chain.any { it is RequestTimeoutException || it is TimeoutCancellationException || it is SocketTimeoutException } ||
                     "timeout" in combinedLower ||
@@ -637,14 +697,6 @@ class AiWorkspaceViewModel(
 
                 chain.any { it is UnsupportedUserLocationException } ->
                     "Le service Gemini n'est pas disponible dans la région détectée."
-
-                chain.any { it is UnknownHostException } ||
-                    "unable to resolve host" in combinedLower ||
-                    "unresolved" in combinedLower ->
-                    "Serveur Gemini introuvable (DNS). Vérifiez votre connexion Wi-Fi/mobile ou désactivez un VPN."
-
-                chain.any { it is SSLException } ->
-                    "Erreur de certificat sécurisé (SSL). Vérifiez que l'heure et la date du téléphone sont exactes."
 
                 chain.any {
                     it is ServiceConnectionHandshakeFailedException ||

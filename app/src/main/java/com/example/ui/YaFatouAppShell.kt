@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Build
@@ -74,6 +75,8 @@ import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DocumentAnalyzerScreen
 import com.example.ui.screens.HistoryAndFavoritesScreen
 import com.example.ui.screens.ImageGeneratorScreen
+import com.example.core.QuotaFeature
+import com.example.ui.screens.PremiumSubscriptionScreen
 import com.example.ui.screens.ProfileAndSettingsScreen
 import com.example.ui.screens.StudiesAndCodeScreen
 import com.example.ui.screens.ToolsHubScreen
@@ -83,13 +86,16 @@ import com.example.ui.screens.WebSearchScreen
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalYaFatouGlow
 import com.example.viewmodel.AiWorkspaceViewModel
+import com.example.viewmodel.SubscriptionViewModel
 import com.example.viewmodel.UserDataViewModel
+import kotlinx.coroutines.launch
 
 const val ROUTE_CHAT = "chat"
 const val ROUTE_TOOLS = "tools"
 const val ROUTE_STUDIES = "studies"
 const val ROUTE_HISTORY = "history"
 const val ROUTE_PROFILE = "profile"
+const val ROUTE_PREMIUM = "premium"
 
 const val ROUTE_TOOL_IMAGE = "tool_image"
 const val ROUTE_TOOL_VOICE = "tool_voice"
@@ -119,6 +125,7 @@ fun YaFatouAppShell(
     isSignedIn: Boolean,
     userDataViewModel: UserDataViewModel,
     aiViewModel: AiWorkspaceViewModel,
+    subscriptionViewModel: SubscriptionViewModel? = null,
     onThemeChanged: (AppThemeMode) -> Unit
 ) {
     val context = LocalContext.current
@@ -151,6 +158,16 @@ fun YaFatouAppShell(
     val partialTranscript by aiViewModel.voiceManager.partialTranscript.collectAsStateWithLifecycle()
     val isSpeaking by aiViewModel.voiceManager.isSpeaking.collectAsStateWithLifecycle()
     val voiceError by aiViewModel.voiceManager.voiceError.collectAsStateWithLifecycle()
+
+    val subscription by (subscriptionViewModel?.subscription ?: kotlinx.coroutines.flow.MutableStateFlow(com.example.model.UserSubscription()))
+        .collectAsStateWithLifecycle()
+    val checkoutState by (subscriptionViewModel?.checkoutState ?: kotlinx.coroutines.flow.MutableStateFlow<com.example.viewmodel.CheckoutUiState>(com.example.viewmodel.CheckoutUiState.Idle))
+        .collectAsStateWithLifecycle()
+    val lastPendingTxId by (subscriptionViewModel?.lastPendingTxId ?: kotlinx.coroutines.flow.MutableStateFlow<String?>(null))
+        .collectAsStateWithLifecycle()
+    val chatQuota by (subscriptionViewModel?.chatQuota ?: kotlinx.coroutines.flow.MutableStateFlow<com.example.core.DailyQuotaSnapshot?>(null))
+        .collectAsStateWithLifecycle()
+    val isPremiumActive = subscription.isCurrentlyActive()
 
     val profile = (profileUiState as? UiState.Success)?.data ?: UserProfile(userId = sessionKey)
 
@@ -298,10 +315,22 @@ fun YaFatouAppShell(
                                     ROUTE_STUDIES -> "Études & Code"
                                     ROUTE_HISTORY -> "Historique & Favoris"
                                     ROUTE_PROFILE -> "Profil & Paramètres"
+                                    ROUTE_PREMIUM -> "Premium · Wave Business"
                                     else -> if (isOnline) "En ligne · Prêt" else "Hors ligne"
                                 }
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true } },
+                                    modifier = Modifier.testTag("quick_premium_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.WorkspacePremium,
+                                        contentDescription = "YA FATOU AI Premium",
+                                        tint = glow.neonAccent,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
                                 IconButton(
                                     onClick = { openToolRoute(AiSpace.WEB) },
                                     modifier = Modifier.testTag("quick_web_button")
@@ -350,20 +379,34 @@ fun YaFatouAppShell(
                                     streamState = chatStreamState,
                                     isListening = isListening,
                                     isSpeaking = isSpeaking,
+                                    isPremiumActive = isPremiumActive,
+                                    freeChatRemaining = if (isPremiumActive) null else chatQuota?.remaining,
+                                    onOpenPremium = { navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true } },
                                     onSendTurn = { text, attachment, useWeb, autoRead, mode ->
-                                        aiViewModel.sendChatTurn(
-                                            existingConversationId = activeConversationId,
-                                            history = history,
-                                            userInput = text,
-                                            attachment = attachment,
-                                            useWebSearch = useWeb,
-                                            autoReadAloud = autoRead,
-                                            language = profile.language,
-                                            reasoningMode = mode,
-                                            onConversationCreated = { newId ->
-                                                userDataViewModel.selectConversation(newId)
+                                        if (subscriptionViewModel != null && !subscriptionViewModel.canUseFeature(QuotaFeature.CHAT)) {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Limite quotidienne gratuite atteinte. Passez à Premium pour continuer en illimité.")
                                             }
-                                        )
+                                            navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true }
+                                        } else {
+                                            val effectiveMode = if (mode == ReasoningMode.DEEP && !isPremiumActive) {
+                                                ReasoningMode.BALANCED
+                                            } else mode
+                                            subscriptionViewModel?.recordFeatureUse(QuotaFeature.CHAT)
+                                            aiViewModel.sendChatTurn(
+                                                existingConversationId = activeConversationId,
+                                                history = history,
+                                                userInput = text,
+                                                attachment = attachment,
+                                                useWebSearch = useWeb,
+                                                autoReadAloud = autoRead,
+                                                language = profile.language,
+                                                reasoningMode = effectiveMode,
+                                                onConversationCreated = { newId ->
+                                                    userDataViewModel.selectConversation(newId)
+                                                }
+                                            )
+                                        }
                                     },
                                     onNewConversation = { userDataViewModel.selectConversation(null) },
                                     onOpenSpace = { space ->
@@ -467,6 +510,8 @@ fun YaFatouAppShell(
                                     profile = profile,
                                     isOnline = isOnline,
                                     isSignedIn = isSignedIn,
+                                    subscription = subscription,
+                                    onOpenPremium = { navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true } },
                                     onSavePreferences = { name, lang, level, theme, webDef, autoTts, reasoning ->
                                         onThemeChanged(theme)
                                         userDataViewModel.updateUserPreferences(
@@ -486,11 +531,42 @@ fun YaFatouAppShell(
                                 )
                             }
 
+                            composable(ROUTE_PREMIUM) {
+                                PremiumSubscriptionScreen(
+                                    isSignedIn = isSignedIn,
+                                    isBackendConfigured = subscriptionViewModel?.isBackendConfigured ?: false,
+                                    subscription = subscription,
+                                    checkoutState = checkoutState,
+                                    lastPendingTxId = lastPendingTxId,
+                                    onStartCheckout = { plan, provider ->
+                                        subscriptionViewModel?.startCheckout(plan, provider)
+                                    },
+                                    onBrowserOpened = { txId ->
+                                        subscriptionViewModel?.markBrowserOpened(txId)
+                                    },
+                                    onVerifyPayment = { txId ->
+                                        subscriptionViewModel?.verifyPendingTransaction(txId)
+                                    },
+                                    onClearMessage = {
+                                        subscriptionViewModel?.clearCheckoutMessage()
+                                    },
+                                    onBack = { navController.popBackStack() }
+                                )
+                            }
+
                             composable(ROUTE_TOOL_IMAGE) {
                                 ImageGeneratorScreen(
                                     imageState = imageGenState,
                                     onGenerate = { prompt, refBmp ->
-                                        aiViewModel.generateAiImage(prompt, refBmp)
+                                        if (subscriptionViewModel != null && !subscriptionViewModel.canUseFeature(QuotaFeature.IMAGE)) {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Limite quotidienne gratuite d'images atteinte. Passez à Premium.")
+                                            }
+                                            navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true }
+                                        } else {
+                                            subscriptionViewModel?.recordFeatureUse(QuotaFeature.IMAGE)
+                                            aiViewModel.generateAiImage(prompt, refBmp)
+                                        }
                                     },
                                     onBack = { navController.popBackStack() }
                                 )
@@ -569,12 +645,20 @@ fun YaFatouAppShell(
                                     docState = docAnalyzerState,
                                     isSpeaking = isSpeaking,
                                     onAnalyze = { att, instr ->
-                                        aiViewModel.analyzeDocument(
-                                            attachment = att,
-                                            instruction = instr,
-                                            language = profile.language,
-                                            autoReadAloud = profile.autoReadAloud
-                                        )
+                                        if (subscriptionViewModel != null && !subscriptionViewModel.canUseFeature(QuotaFeature.DOCS)) {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Limite quotidienne gratuite de documents atteinte. Passez à Premium.")
+                                            }
+                                            navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true }
+                                        } else {
+                                            subscriptionViewModel?.recordFeatureUse(QuotaFeature.DOCS)
+                                            aiViewModel.analyzeDocument(
+                                                attachment = att,
+                                                instruction = instr,
+                                                language = profile.language,
+                                                autoReadAloud = profile.autoReadAloud
+                                            )
+                                        }
                                     },
                                     onSpeak = { txt -> aiViewModel.voiceManager.speak(txt, profile.language) },
                                     onStopSpeak = { aiViewModel.voiceManager.stopSpeaking() },

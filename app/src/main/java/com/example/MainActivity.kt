@@ -17,12 +17,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.FreeQuotaStore
 import com.example.core.NetworkMonitor
 import com.example.core.ThemePreferencesStore
 import com.example.core.configureAppCheck
 import com.example.data.CloudUserDataRepository
 import com.example.data.FirestoreRepository
 import com.example.data.LocalUserDataRepository
+import com.example.data.PaymentRepository
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
@@ -33,6 +35,7 @@ import com.example.ui.YaFatouAppShell
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.YaFatouAiTheme
 import com.example.viewmodel.AiWorkspaceViewModel
+import com.example.viewmodel.SubscriptionViewModel
 import com.example.viewmodel.UserDataViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -66,10 +69,11 @@ fun YaFatouRootApp() {
     )
     var activeTheme by remember(savedTheme) { mutableStateOf(savedTheme) }
 
-    val auth = remember { Firebase.auth }
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(
-        initialValue = auth.currentUser
-    )
+    val auth = remember {
+        runCatching { Firebase.auth }.getOrNull()
+    }
+    val currentUser by (auth?.authStateFlow() ?: kotlinx.coroutines.flow.flowOf(null))
+        .collectAsStateWithLifecycle(initialValue = auth?.currentUser)
 
     YaFatouAiTheme(themeMode = activeTheme) {
         Surface(
@@ -125,11 +129,32 @@ fun YaFatouRootApp() {
                     )
                 )
 
+                val firestoreDbForBilling = remember(sessionKey) {
+                    if (user != null) {
+                        runCatching {
+                            FirebaseFirestore.getInstance(appContext.getString(R.string.firestore_database_id))
+                        }.getOrNull()
+                    } else null
+                }
+
+                val quotaStore = remember(appContext) { FreeQuotaStore(appContext) }
+
+                val subscriptionViewModel: SubscriptionViewModel = viewModel(
+                    key = "sub_$sessionKey",
+                    factory = SubscriptionViewModel.provideFactory(
+                        userId = sessionKey,
+                        isSignedIn = user != null,
+                        paymentGateway = PaymentRepository(firestoreDb = firestoreDbForBilling),
+                        quotaStore = quotaStore
+                    )
+                )
+
                 YaFatouAppShell(
                     sessionKey = sessionKey,
                     isSignedIn = user != null,
                     userDataViewModel = userDataViewModel,
                     aiViewModel = aiViewModel,
+                    subscriptionViewModel = subscriptionViewModel,
                     onThemeChanged = { activeTheme = it }
                 )
             }

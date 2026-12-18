@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -45,19 +46,28 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
+import com.example.core.AppCheckProbeResult
+import com.example.core.AppCheckRuntimeState
+import com.example.core.clearStoredDebugAppCheckToken
+import com.example.core.probeAppCheckToken
 import com.example.data.onGoogleSignInClicked
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
 import com.example.model.UserProfile
+import com.example.model.UserSubscription
 import com.example.ui.components.NeonGlowCard
+import com.example.ui.components.copyTextToClipboard
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalYaFatouGlow
+import kotlinx.coroutines.launch
 
 @Composable
 fun ProfileAndSettingsScreen(
     profile: UserProfile,
     isOnline: Boolean,
     isSignedIn: Boolean,
+    subscription: UserSubscription = UserSubscription(),
+    onOpenPremium: () -> Unit = {},
     onSavePreferences: (
         displayName: String,
         language: String,
@@ -89,6 +99,9 @@ fun ProfileAndSettingsScreen(
 
     var isSigningIn by remember { mutableStateOf(false) }
     var authError by remember { mutableStateOf<String?>(null) }
+    var diagnostics by remember { mutableStateOf(AppCheckRuntimeState.getSnapshot()) }
+    var isProbingAppCheck by remember { mutableStateOf(false) }
+    var probeStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val languageOptions = listOf(
         "fr" to "Français",
@@ -138,6 +151,47 @@ fun ProfileAndSettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+        }
+
+        NeonGlowCard(highlighted = subscription.isCurrentlyActive()) {
+            val isPremium = subscription.isCurrentlyActive()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.WorkspacePremium,
+                    contentDescription = null,
+                    tint = glow.neonAccent,
+                    modifier = Modifier.size(28.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isPremium) "YA FATOU AI Premium actif" else "Version Gratuite · Passer à Premium",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (isPremium) glow.neonAccent else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (isPremium) {
+                            "Abonnement confirmé par le serveur (${subscription.provider ?: "Premium"})."
+                        } else {
+                            "Mensuel 2 500 FCFA ou Annuel 24 000 FCFA via Wave Business · FALL BUSINESS (sans PIN)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = onOpenPremium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("open_premium_screen_button")
+            ) {
+                Icon(Icons.Default.WorkspacePremium, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (isPremium) "Gérer mon abonnement" else "Voir les offres Premium")
+            }
         }
 
         NeonGlowCard {
@@ -372,23 +426,27 @@ fun ProfileAndSettingsScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Default.Security, contentDescription = null, tint = glow.neonAccent)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Sécurité & État système", style = MaterialTheme.typography.titleMedium)
+                Text("Sécurité & Diagnostic IA", style = MaterialTheme.typography.titleMedium)
             }
             Spacer(modifier = Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
                     imageVector = Icons.Default.CheckCircle,
                     contentDescription = null,
-                    tint = if (isOnline) glow.neonAccent else MaterialTheme.colorScheme.error,
+                    tint = if (isOnline && diagnostics.firebaseInitialized && !diagnostics.isConfigPlaceholder) {
+                        glow.neonAccent
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = if (isOnline) {
                         if (isSignedIn) {
-                            "Réseau connecté · Firebase AI Logic & Cloud Firestore actifs"
+                            "Réseau connecté · Cloud Firestore actif · Mode compte"
                         } else {
-                            "Réseau connecté · Firebase AI Logic actif · Stockage local actif"
+                            "Réseau connecté · Mode local sans inscription actif"
                         }
                     } else {
                         "Hors ligne · En attente de reconnexion"
@@ -396,6 +454,124 @@ fun ProfileAndSettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            val shortSha1 = diagnostics.signingSha1Hex.ifBlank { "Indisponible" }
+            val diagSummary = buildString {
+                appendLine("Projet Firebase : ${diagnostics.projectId.ifBlank { "Non défini" }}")
+                appendLine("Package APK : ${diagnostics.packageName.ifBlank { context.packageName }}")
+                appendLine("Build : ${if (diagnostics.isDebugBuild) "Debug" else "Release"}")
+                appendLine("Clé Firebase : ${diagnostics.apiKeyStatus}")
+                appendLine("Fournisseur App Check : ${diagnostics.providerInstalled}")
+                appendLine("Clé reCAPTCHA : ${if (diagnostics.recaptchaKeyPresent) "Valide" else "Absente/Invalide"}")
+                append("SHA-1 APK : $shortSha1")
+            }
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, glow.cardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = diagSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+            diagnostics.lastInitError?.takeIf { it.isNotBlank() }?.let { initErrorText ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = initErrorText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            probeStatus?.let { (ok, message) ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        isProbingAppCheck = true
+                        probeStatus = null
+                        scope.launch {
+                            probeStatus = when (val res = probeAppCheckToken(forceRefresh = true)) {
+                                is AppCheckProbeResult.Success ->
+                                    true to "Jeton App Check validé (${res.provider})."
+                                is AppCheckProbeResult.Failure ->
+                                    false to "Échec App Check (${res.rawType}) : ${res.reason}"
+                            }
+                            isProbingAppCheck = false
+                        }
+                    },
+                    enabled = !isProbingAppCheck,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("verify_ai_connection_button")
+                ) {
+                    if (isProbingAppCheck) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("Tester App Check")
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val fullReport = buildString {
+                            appendLine(diagSummary)
+                            if (diagnostics.signingSha256Hex.isNotBlank()) {
+                                appendLine("SHA-256 APK : ${diagnostics.signingSha256Hex}")
+                            }
+                            diagnostics.lastInitError?.let { appendLine("Erreur init : $it") }
+                            probeStatus?.let { appendLine("Test App Check : ${it.second}") }
+                        }
+                        copyTextToClipboard(context, "Diagnostic YA FATOU AI", fullReport)
+                    },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("copy_diagnostics_button")
+                ) {
+                    Text("Copier")
+                }
+            }
+            if (diagnostics.isDebugBuild && diagnostics.hasStoredDebugToken) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        val cleared = clearStoredDebugAppCheckToken(context)
+                        diagnostics = AppCheckRuntimeState.getSnapshot()
+                        probeStatus = if (cleared) {
+                            true to "Jeton debug App Check effacé. Fermez puis rouvrez YA FATOU AI pour utiliser reCAPTCHA Enterprise."
+                        } else {
+                            false to "Impossible d'effacer le jeton debug App Check."
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("reset_debug_appcheck_button")
+                ) {
+                    Text("Réinitialiser jeton debug App Check")
+                }
             }
         }
     }

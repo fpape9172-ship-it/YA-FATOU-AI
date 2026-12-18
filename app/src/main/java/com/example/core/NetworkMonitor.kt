@@ -18,21 +18,29 @@ class NetworkMonitor(context: Context) {
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     fun isCurrentlyOnline(): Boolean {
-        val network = connectivityManager.activeNetwork
-        if (network == null) {
-            Log.w(TAG, "No active network reported by ConnectivityManager.")
-            return false
+        return try {
+            val active = connectivityManager.activeNetwork
+            if (active != null && hasInternetCapability(active)) {
+                return true
+            }
+            @Suppress("DEPRECATION")
+            val anyConnected = connectivityManager.allNetworks.any { hasInternetCapability(it) }
+            if (!anyConnected) {
+                Log.w(TAG, "No network with NET_CAPABILITY_INTERNET reported by ConnectivityManager.")
+            }
+            anyConnected
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Unable to query connectivity state; assuming online to avoid false block.", e)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Connectivity query failed; assuming online.", e)
+            true
         }
-        val capabilities = connectivityManager.getNetworkCapabilities(network)
-        if (capabilities == null) {
-            Log.w(TAG, "Active network capabilities unavailable.")
-            return false
-        }
-        val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        if (!hasInternet) {
-            Log.w(TAG, "Active network lacks NET_CAPABILITY_INTERNET.")
-        }
-        return hasInternet
+    }
+
+    private fun hasInternetCapability(network: Network): Boolean {
+        val caps = connectivityManager.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
     val isOnlineFlow: Flow<Boolean> = callbackFlow {
@@ -52,7 +60,8 @@ class NetworkMonitor(context: Context) {
                 networkCapabilities: NetworkCapabilities
             ) {
                 val hasInternet =
-                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                        isCurrentlyOnline()
                 trySend(hasInternet)
             }
         }

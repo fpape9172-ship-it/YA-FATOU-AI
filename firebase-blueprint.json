@@ -249,6 +249,42 @@
         "space",
         "createdAt"
       ]
+    },
+    "SubscriptionEntitlement": {
+      "title": "SubscriptionEntitlement",
+      "description": "Server-verified YA FATOU AI Premium subscription status (read-only for clients).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase UID." },
+        "planId": { "type": "string", "enum": ["free", "monthly", "yearly"], "description": "Active plan identifier." },
+        "status": { "type": "string", "enum": ["FREE", "PENDING", "ACTIVE", "EXPIRED", "FAILED"], "description": "Verified entitlement status." },
+        "provider": { "type": "string", "enum": ["WAVE"], "description": "Verified payment provider (Wave Business)." },
+        "startedAt": { "type": "string", "format": "date-time", "description": "Activation timestamp set by server." },
+        "expiresAt": { "type": "string", "format": "date-time", "description": "Expiry timestamp set by server." },
+        "lastTransactionId": { "type": "string", "description": "Last confirmed transaction ID." },
+        "verifiedAt": { "type": "string", "format": "date-time", "description": "Last server verification timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp." }
+      },
+      "required": ["userId", "planId", "status", "expiresAt", "updatedAt"]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "Server-authoritative Wave Business payment transaction log (read-only for clients).",
+      "type": "object",
+      "properties": {
+        "txId": { "type": "string", "description": "Unique transaction reference." },
+        "userId": { "type": "string", "description": "Owner Firebase UID." },
+        "planId": { "type": "string", "enum": ["monthly", "yearly"], "description": "Purchased plan." },
+        "provider": { "type": "string", "enum": ["WAVE"], "description": "Payment provider (Wave Business)." },
+        "amountXof": { "type": "integer", "description": "Server-enforced amount in XOF (FCFA)." },
+        "currency": { "type": "string", "description": "Currency code (XOF)." },
+        "durationDays": { "type": "integer", "description": "Entitlement duration in days." },
+        "status": { "type": "string", "enum": ["PENDING", "SUCCEEDED", "FAILED", "EXPIRED"], "description": "Provider-verified transaction status." },
+        "providerSessionId": { "type": "string", "description": "Official Wave session ID or Orange Money pay_token." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp." }
+      },
+      "required": ["txId", "userId", "planId", "provider", "amountXof", "currency", "durationDays", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -271,6 +307,14 @@
     "/users/{userId}/search_history/{searchId}": {
       "schema": { "$ref": "#/entities/SearchHistoryEntry" },
       "description": "Saved real-time web and knowledge searches."
+    },
+    "/users/{userId}/subscription/{docId}": {
+      "schema": { "$ref": "#/entities/SubscriptionEntitlement" },
+      "description": "Server-verified subscription rights (client read-only)."
+    },
+    "/users/{userId}/payment_transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "Server-managed Wave and Orange Money payment records (client read-only)."
     }
   }
 }

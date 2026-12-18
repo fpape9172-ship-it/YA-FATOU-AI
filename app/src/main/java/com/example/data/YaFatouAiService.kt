@@ -2,6 +2,8 @@ package com.example.data
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.core.isPlaceholderProjectId
+import com.example.core.isValidFirebaseApiKeyFormat
 import com.example.model.AiSpace
 import com.example.model.AttachmentKind
 import com.example.model.ChatMessage
@@ -32,23 +34,33 @@ import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import java.io.EOFException
 import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
 
 private const val TAG = "YaFatouAiService"
-private const val PRIMARY_TIMEOUT_MS = 18_000L
-private const val PRIMARY_DEEP_TIMEOUT_MS = 25_000L
+
+// First-token (TTFT) + mid-stream inactivity timeouts prevent killing healthy long answers
+// while failing over quickly if the primary model stalls before emitting text.
+private const val PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 12_000L
+private const val PRIMARY_DEEP_FIRST_TOKEN_TIMEOUT_MS = 18_000L
+private const val STREAM_IDLE_TIMEOUT_MS = 15_000L
+private const val PRIMARY_HARD_CAP_MS = 35_000L
 private const val FALLBACK_TIMEOUT_MS = 30_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|502|503|504)\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:404|429|502|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
@@ -67,7 +79,12 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "broken pipe",
     "eof",
     "try again",
+    "model not found",
+    "model_not_found",
+    "model is not supported",
 )
+
+internal class StreamStalledException(message: String) : Exception(message)
 
 internal fun collectThrowableChain(root: Throwable): List<Throwable> {
     val chain = mutableListOf<Throwable>()
@@ -80,6 +97,52 @@ internal fun collectThrowableChain(root: Throwable): List<Throwable> {
     return chain
 }
 
+/**
+ * Guarantees Gemini chat history constraints:
+ * 1. Non-blank messages only.
+ * 2. Trailing "user" turn(s) are stripped (sendMessageStream appends the current user turn,
+ *    preventing duplicate consecutive user messages after retries or Room/Firestore sync).
+ * 3. Strictly alternates user -> model -> user -> model (merges consecutive same-role turns).
+ * 4. Always starts with "user" and ends with "model" within [maxMessages].
+ */
+internal fun sanitizeChatHistoryPairs(
+    historyMessages: List<ChatMessage>,
+    maxMessages: Int = 12
+): List<Pair<String, String>> {
+    val cleaned = mutableListOf<Pair<String, String>>()
+    for (msg in historyMessages) {
+        val text = msg.content.trim()
+        if (text.isBlank()) continue
+        val role = if (msg.role == "model") "model" else "user"
+        if (cleaned.isNotEmpty() && cleaned.last().first == role) {
+            val prev = cleaned.removeAt(cleaned.lastIndex)
+            cleaned += role to "${prev.second}\n\n$text"
+        } else {
+            cleaned += role to text
+        }
+    }
+
+    while (cleaned.isNotEmpty() && cleaned.first().first != "user") {
+        cleaned.removeAt(0)
+    }
+    while (cleaned.isNotEmpty() && cleaned.last().first != "model") {
+        cleaned.removeAt(cleaned.lastIndex)
+    }
+
+    val bounded = if (cleaned.size > maxMessages) {
+        cleaned.takeLast(maxMessages).toMutableList()
+    } else {
+        cleaned
+    }
+    while (bounded.isNotEmpty() && bounded.first().first != "user") {
+        bounded.removeAt(0)
+    }
+    while (bounded.isNotEmpty() && bounded.last().first != "model") {
+        bounded.removeAt(bounded.lastIndex)
+    }
+    return bounded
+}
+
 class YaFatouAiService {
 
     fun verifyFirebaseAiConfig() {
@@ -88,15 +151,11 @@ class YaFatouAiService {
         } catch (e: IllegalStateException) {
             throw IllegalStateException("Firebase n'est pas initialisé dans cette application.", e)
         }
-        val projectId = options.projectId.orEmpty()
-        val appId = options.applicationId
-        val apiKey = options.apiKey
-        val invalidKey = apiKey.isBlank() ||
-            apiKey.contains("Placeholder", ignoreCase = true) ||
-            apiKey.length < 20
-        val invalidProject = projectId.isBlank() ||
-            projectId.contains("placeholder", ignoreCase = true) ||
-            appId.isBlank()
+        val projectId = options.projectId.orEmpty().trim()
+        val appId = options.applicationId.trim()
+        val apiKey = options.apiKey.trim()
+        val invalidKey = !isValidFirebaseApiKeyFormat(apiKey)
+        val invalidProject = isPlaceholderProjectId(projectId) || appId.isBlank()
 
         if (invalidKey || invalidProject) {
             Log.e(
@@ -110,7 +169,7 @@ class YaFatouAiService {
         }
         Log.d(
             TAG,
-            "Firebase config verified: projectId=$projectId, apiKeyPrefix=${apiKey.take(6)}..., apiKeyLen=${apiKey.length}"
+            "Firebase config verified: projectId=$projectId, apiKeyFormatValid=true, apiKeyLen=${apiKey.length}"
         )
     }
 
@@ -185,18 +244,24 @@ class YaFatouAiService {
             val msg = cause.message.orEmpty().lowercase()
             if ("app check" in msg ||
                 "app attestation" in msg ||
+                "app_check" in msg ||
                 "recaptcha" in msg ||
                 "api_key_invalid" in msg ||
                 "api key not valid" in msg ||
+                "api_key_android_app_blocked" in msg ||
+                "api_key_http_referrer_blocked" in msg ||
+                "requests from this android client application are blocked" in msg ||
+                "unauthenticated" in msg ||
                 NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(msg)
             ) {
                 return false
             }
         }
 
-        // Check if any cause in the wrapper chain (including UnknownException.cause) is transient.
+        // Check if any cause in the wrapper chain (including UnknownException.cause or stalled stream) is transient.
         return chain.any { cause ->
-            if (cause is RequestTimeoutException ||
+            if (cause is StreamStalledException ||
+                cause is RequestTimeoutException ||
                 cause is QuotaExceededException ||
                 cause is SocketTimeoutException ||
                 cause is ConnectException ||
@@ -218,17 +283,80 @@ class YaFatouAiService {
         }
     }
 
+    private suspend fun executeWithStreamWatchdog(
+        firstTokenTimeoutMs: Long,
+        idleTimeoutMs: Long,
+        hardCapMs: Long,
+        block: suspend (markActivity: () -> Unit) -> String
+    ): String {
+        val startedAt = System.currentTimeMillis()
+        val lastActivityAt = AtomicLong(startedAt)
+        val hasFirstToken = AtomicBoolean(false)
+        val stalledReason = AtomicBoolean(false)
+        var stallMessage = "Stream stalled"
+
+        return withTimeout(hardCapMs) {
+            coroutineScope {
+                var result = ""
+                val workJob = launch {
+                    result = block {
+                        hasFirstToken.set(true)
+                        lastActivityAt.set(System.currentTimeMillis())
+                    }
+                }
+                val watchdogJob = launch {
+                    while (workJob.isActive) {
+                        delay(400L)
+                        val now = System.currentTimeMillis()
+                        val elapsedSinceActivity = now - lastActivityAt.get()
+                        val allowedMs = if (hasFirstToken.get()) idleTimeoutMs else firstTokenTimeoutMs
+                        if (elapsedSinceActivity >= allowedMs) {
+                            stallMessage = if (hasFirstToken.get()) {
+                                "Stream idle for ${elapsedSinceActivity}ms"
+                            } else {
+                                "No first token within ${elapsedSinceActivity}ms"
+                            }
+                            stalledReason.set(true)
+                            workJob.cancel(CancellationException(stallMessage))
+                            break
+                        }
+                    }
+                }
+                try {
+                    workJob.join()
+                } finally {
+                    watchdogJob.cancel()
+                }
+                currentCoroutineContext().ensureActive()
+                if (stalledReason.get()) {
+                    throw StreamStalledException(stallMessage)
+                }
+                result
+            }
+        }
+    }
+
     private suspend fun runStreamingWithFallback(
         primary: NamedModel,
         fallback: NamedModel,
-        primaryTimeoutMs: Long,
-        block: suspend (NamedModel) -> String
+        firstTokenTimeoutMs: Long,
+        block: suspend (NamedModel, markActivity: () -> Unit) -> String
     ): String {
         verifyFirebaseAiConfig()
         var primaryEmptyReason: String? = null
         try {
-            Log.d(TAG, "Dispatching Gemini request to primary=${primary.name} (timeout=${primaryTimeoutMs}ms)")
-            val result = withTimeout(primaryTimeoutMs) { block(primary) }
+            Log.i(
+                TAG,
+                "Dispatching Gemini request to primary=${primary.name} " +
+                    "(ttftTimeout=${firstTokenTimeoutMs}ms, idle=${STREAM_IDLE_TIMEOUT_MS}ms, cap=${PRIMARY_HARD_CAP_MS}ms)"
+            )
+            val result = executeWithStreamWatchdog(
+                firstTokenTimeoutMs = firstTokenTimeoutMs,
+                idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+                hardCapMs = PRIMARY_HARD_CAP_MS
+            ) { markActivity ->
+                block(primary, markActivity)
+            }
             if (result.isNotBlank()) {
                 return result
             }
@@ -236,12 +364,12 @@ class YaFatouAiService {
             Log.w(TAG, "$primaryEmptyReason Failing over to ${fallback.name}.")
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model ${primary.name} timed out after ${primaryTimeoutMs}ms; falling back to ${fallback.name}", e)
+            Log.w(TAG, "Primary model ${primary.name} hit hard cap (${PRIMARY_HARD_CAP_MS}ms); falling back to ${fallback.name}", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val causeSummary = collectThrowableChain(e).joinToString(" -> ") {
-                "${it::class.java.simpleName}(${it.message?.take(120).orEmpty()})"
+                "${it::class.java.simpleName}(${it.message?.take(140).orEmpty()})"
             }
             if (!isTransientAiFailure(e)) {
                 Log.e(TAG, "Non-transient Gemini error on ${primary.name}: $causeSummary", e)
@@ -250,8 +378,14 @@ class YaFatouAiService {
             Log.w(TAG, "Primary model ${primary.name} hit transient error [$causeSummary]; falling back to ${fallback.name}", e)
         }
 
-        Log.d(TAG, "Dispatching Gemini fallback request to ${fallback.name}" + (primaryEmptyReason?.let { " ($it)" } ?: ""))
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        Log.i(TAG, "Dispatching Gemini fallback request to ${fallback.name}" + (primaryEmptyReason?.let { " ($it)" } ?: ""))
+        val fallbackResult = withTimeout(FALLBACK_TIMEOUT_MS) {
+            block(fallback) {}
+        }
+        if (fallbackResult.isBlank()) {
+            throw IllegalStateException("Réponse vide reçue de Gemini. Vérifiez votre connexion et réessayez.")
+        }
+        return fallbackResult
     }
 
     private data class NamedModel(val name: String, val model: GenerativeModel)
@@ -278,14 +412,12 @@ class YaFatouAiService {
         onStreamChunk: (String) -> Unit
     ): String {
         val (primary, fallback) = selectModels(reasoningMode)
-        val sdkHistory = historyMessages
-            .filter { it.content.isNotBlank() }
-            .takeLast(12)
-            .map { msg ->
-                content(role = if (msg.role == "model") "model" else "user") {
-                    text(msg.content)
-                }
+        val sanitizedPairs = sanitizeChatHistoryPairs(historyMessages, maxMessages = 12)
+        val sdkHistory = sanitizedPairs.map { (role, text) ->
+            content(role = role) {
+                text(text)
             }
+        }
 
         val promptContent = buildMultimodalContent(
             promptText = buildString {
@@ -299,19 +431,20 @@ class YaFatouAiService {
             attachment = attachment
         )
 
-        val timeoutMs = if (reasoningMode == ReasoningMode.DEEP || attachment != null) {
-            PRIMARY_DEEP_TIMEOUT_MS
+        val firstTokenTimeoutMs = if (reasoningMode == ReasoningMode.DEEP || attachment != null) {
+            PRIMARY_DEEP_FIRST_TOKEN_TIMEOUT_MS
         } else {
-            PRIMARY_TIMEOUT_MS
+            PRIMARY_FIRST_TOKEN_TIMEOUT_MS
         }
 
-        Log.d(
+        Log.i(
             TAG,
             "streamChatTurn: space=${space.name}, lang=$language, mode=${reasoningMode.name}, " +
-                "historyCount=${sdkHistory.size}, hasAttachment=${attachment != null}, hasWeb=${!webContext.isNullOrBlank()}"
+                "rawHistory=${historyMessages.size}, sanitizedHistory=${sdkHistory.size}, " +
+                "hasAttachment=${attachment != null}, hasWeb=${!webContext.isNullOrBlank()}"
         )
 
-        return runStreamingWithFallback(primary, fallback, timeoutMs) { named ->
+        return runStreamingWithFallback(primary, fallback, firstTokenTimeoutMs) { named, markActivity ->
             val startedAt = System.currentTimeMillis()
             val chat = named.model.startChat(history = sdkHistory)
             val accumulated = StringBuilder()
@@ -323,17 +456,19 @@ class YaFatouAiService {
                 lastFinishReason = chunk.candidates.firstOrNull()?.finishReason ?: lastFinishReason
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
+                    markActivity()
                     if (accumulated.isEmpty()) {
-                        Log.d(TAG, "${named.name} TTFT=${System.currentTimeMillis() - startedAt}ms")
+                        Log.i(TAG, "${named.name} TTFT=${System.currentTimeMillis() - startedAt}ms")
                     }
                     accumulated.append(delta)
                     onStreamChunk(accumulated.toString())
                 }
             }
             val finalText = accumulated.toString()
-            Log.d(
+            Log.i(
                 TAG,
-                "${named.name} completed: chunks=$chunkCount, chars=${finalText.length}, finishReason=$lastFinishReason, elapsed=${System.currentTimeMillis() - startedAt}ms"
+                "${named.name} completed: chunks=$chunkCount, chars=${finalText.length}, " +
+                    "finishReason=$lastFinishReason, elapsed=${System.currentTimeMillis() - startedAt}ms"
             )
             if (finalText.isBlank() && lastFinishReason != null && lastFinishReason != FinishReason.STOP) {
                 throw IllegalStateException("Réponse interrompue par Gemini (raison: $lastFinishReason).")
@@ -350,14 +485,14 @@ class YaFatouAiService {
     ): String {
         val (primary, fallback) = selectModels(reasoningMode)
         val inputContent = buildMultimodalContent(promptText, attachment)
-        val timeoutMs = if (reasoningMode == ReasoningMode.DEEP || attachment != null) {
-            PRIMARY_DEEP_TIMEOUT_MS
+        val firstTokenTimeoutMs = if (reasoningMode == ReasoningMode.DEEP || attachment != null) {
+            PRIMARY_DEEP_FIRST_TOKEN_TIMEOUT_MS
         } else {
-            PRIMARY_TIMEOUT_MS
+            PRIMARY_FIRST_TOKEN_TIMEOUT_MS
         }
-        Log.d(TAG, "streamSinglePrompt: mode=${reasoningMode.name}, hasAttachment=${attachment != null}")
+        Log.i(TAG, "streamSinglePrompt: mode=${reasoningMode.name}, hasAttachment=${attachment != null}")
 
-        return runStreamingWithFallback(primary, fallback, timeoutMs) { named ->
+        return runStreamingWithFallback(primary, fallback, firstTokenTimeoutMs) { named, markActivity ->
             val startedAt = System.currentTimeMillis()
             val accumulated = StringBuilder()
             var lastFinishReason: FinishReason? = null
@@ -368,17 +503,19 @@ class YaFatouAiService {
                 lastFinishReason = chunk.candidates.firstOrNull()?.finishReason ?: lastFinishReason
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
+                    markActivity()
                     if (accumulated.isEmpty()) {
-                        Log.d(TAG, "${named.name} TTFT=${System.currentTimeMillis() - startedAt}ms")
+                        Log.i(TAG, "${named.name} TTFT=${System.currentTimeMillis() - startedAt}ms")
                     }
                     accumulated.append(delta)
                     onStreamChunk(accumulated.toString())
                 }
             }
             val finalText = accumulated.toString()
-            Log.d(
+            Log.i(
                 TAG,
-                "${named.name} completed: chunks=$chunkCount, chars=${finalText.length}, finishReason=$lastFinishReason, elapsed=${System.currentTimeMillis() - startedAt}ms"
+                "${named.name} completed: chunks=$chunkCount, chars=${finalText.length}, " +
+                    "finishReason=$lastFinishReason, elapsed=${System.currentTimeMillis() - startedAt}ms"
             )
             if (finalText.isBlank() && lastFinishReason != null && lastFinishReason != FinishReason.STOP) {
                 throw IllegalStateException("Réponse interrompue par Gemini (raison: $lastFinishReason).")
@@ -392,7 +529,7 @@ class YaFatouAiService {
         referenceBitmap: Bitmap? = null
     ): Bitmap? {
         verifyFirebaseAiConfig()
-        Log.d(TAG, "generateImage: model=gemini-nano-banana-2.1, hasRef=${referenceBitmap != null}")
+        Log.i(TAG, "generateImage: model=gemini-nano-banana-2.1, hasRef=${referenceBitmap != null}")
         return withTimeout(IMAGE_TIMEOUT_MS) {
             val response = if (referenceBitmap != null) {
                 imageGenModel.generateContent(

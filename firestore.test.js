@@ -255,3 +255,96 @@ test("Owner can manage conversations, messages, favorites, and search_history; i
       .get()
   );
 });
+
+test("Clients cannot forge subscription or payment transactions; owner can read own verified records", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+  // Seed server-verified records using rules disabled
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = ctx.firestore();
+    await adminDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("subscription")
+      .doc("current")
+      .set({
+        userId: ALICE_UID,
+        planId: "monthly",
+        status: "ACTIVE",
+        provider: "WAVE",
+        expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        updatedAt: new Date(),
+      });
+    await adminDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("payment_transactions")
+      .doc("yf_tx_1")
+      .set({
+        txId: "yf_tx_1",
+        userId: ALICE_UID,
+        planId: "monthly",
+        provider: "WAVE",
+        amountXof: 2500,
+        currency: "XOF",
+        durationDays: 30,
+        status: "SUCCEEDED",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+    await adminDb.collection("server_payment_index").doc("yf_tx_1").set({
+      userId: ALICE_UID,
+      provider: "WAVE",
+    });
+  });
+
+  // Owner CAN read their own verified subscription & transaction
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").get()
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("payment_transactions").doc("yf_tx_1").get()
+  );
+
+  // Owner CANNOT create, update, or delete subscription or payment transactions
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").set({
+      userId: ALICE_UID,
+      planId: "yearly",
+      status: "ACTIVE",
+      expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000),
+      updatedAt: new Date(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").update({
+      planId: "yearly",
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").delete()
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("payment_transactions").doc("yf_fake").set({
+      txId: "yf_fake",
+      status: "SUCCEEDED",
+    })
+  );
+
+  // Cross-user and unauthenticated users cannot read or write
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("payment_transactions").doc("yf_tx_1").get()
+  );
+  await assertFails(
+    unauthDb.collection("users").doc(ALICE_UID).collection("subscription").doc("current").get()
+  );
+
+  // Internal webhook index is completely blocked for everyone
+  await assertFails(aliceDb.collection("server_payment_index").doc("yf_tx_1").get());
+  await assertFails(bobDb.collection("server_payment_index").doc("yf_tx_1").set({ userId: BOB_UID }));
+});

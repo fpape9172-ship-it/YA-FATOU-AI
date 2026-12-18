@@ -207,6 +207,25 @@ service cloud.firestore {
 
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(searchId);
       }
+
+      // Server-write-only subscription rights (verified strictly by backend via Wave / Orange Money API)
+      match /subscription/{docId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(docId);
+        allow list: if isOwner(userId);
+        allow create, update, delete: if false;
+      }
+
+      // Server-write-only payment transaction records
+      match /payment_transactions/{transactionId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(transactionId);
+        allow list: if isOwner(userId);
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Internal webhook lookup table — inaccessible to all client apps
+    match /server_payment_index/{txId} {
+      allow read, write: if false;
     }
   }
 }

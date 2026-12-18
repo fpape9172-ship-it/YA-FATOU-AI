@@ -20,6 +20,14 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val rawPaymentBackendUrl = System.getenv("PAYMENT_BACKEND_URL")?.trim()
+      ?: rootProject.file(".env").takeIf { it.exists() }?.readLines()
+        ?.firstOrNull { it.trimStart().startsWith("PAYMENT_BACKEND_URL=") }
+        ?.substringAfter("=")?.trim()?.trim('"')
+      ?: ""
+    val escapedPaymentBackendUrl = rawPaymentBackendUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", "PAYMENT_BACKEND_URL", "\"$escapedPaymentBackendUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

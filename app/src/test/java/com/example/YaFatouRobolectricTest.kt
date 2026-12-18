@@ -17,9 +17,11 @@ import com.example.core.createCameraPhotoUri
 import com.example.data.AttachmentProcessor
 import com.example.data.LocalUserDataRepository
 import com.example.data.local.YaFatouLocalDatabase
+import com.example.core.AppCheckRuntimeState
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.AttachmentKind
+import com.example.model.ChatMessage
 import com.example.model.CodeLanguage
 import com.example.model.ImageGenUiState
 import com.example.model.SchoolLevel
@@ -34,11 +36,20 @@ import com.example.ui.screens.ToolsHubScreen
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.YaFatouAiTheme
 import androidx.compose.ui.graphics.Color
+import com.example.core.FreeQuotaStore
+import com.example.core.QuotaFeature
+import com.example.data.PaymentRepository
+import com.example.data.StreamStalledException
 import com.example.data.YaFatouAiService
+import com.example.data.sanitizeChatHistoryPairs
+import com.example.model.SubscriptionStatus
+import com.example.model.UserSubscription
 import com.example.ui.components.FormattedAiText
 import com.example.ui.components.MathTypographyFormatter
 import com.example.ui.components.buildCleanAiAnnotatedString
+import com.example.ui.screens.PremiumSubscriptionScreen
 import com.example.viewmodel.AiWorkspaceViewModel
+import com.example.viewmodel.CheckoutUiState
 import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.type.InvalidAPIKeyException
 import com.google.firebase.ai.type.UnknownException
@@ -585,5 +596,249 @@ class YaFatouRobolectricTest {
         composeTestRule.onNodeWithText("A = 5x + 10", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithText("A = 5(x + 2)", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithText("x² + x³", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun sanitizeChatHistoryPairsPreventsInvalidGeminiRoleSequences() {
+        val raw = listOf(
+            ChatMessage(id = "0", role = "model", content = "Orphan model intro"),
+            ChatMessage(id = "1", role = "user", content = "Salut"),
+            ChatMessage(id = "2", role = "user", content = "Tu es là ?"),
+            ChatMessage(id = "3", role = "model", content = "Oui, bonjour !"),
+            ChatMessage(id = "4", role = "user", content = "   "),
+            ChatMessage(id = "5", role = "user", content = "Explique 2x² = 8"),
+            ChatMessage(id = "6", role = "model", content = "x² = 4 donc x = ±2."),
+            ChatMessage(id = "7", role = "user", content = "Retry message trailing")
+        )
+        val sanitized = sanitizeChatHistoryPairs(raw, maxMessages = 12)
+        assertEquals(4, sanitized.size)
+        assertEquals("user", sanitized.first().first)
+        assertEquals("model", sanitized.last().first)
+        assertEquals("Salut\n\nTu es là ?", sanitized[0].second)
+        assertEquals("Oui, bonjour !", sanitized[1].second)
+        assertEquals("Explique 2x² = 8", sanitized[2].second)
+        assertEquals("x² = 4 donc x = ±2.", sanitized[3].second)
+
+        val capped = sanitizeChatHistoryPairs(
+            historyMessages = (0 until 20).map { i ->
+                ChatMessage(id = "$i", role = if (i % 2 == 0) "user" else "model", content = "msg $i")
+            },
+            maxMessages = 5
+        )
+        assertEquals("user", capped.first().first)
+        assertEquals("model", capped.last().first)
+        assertTrue(capped.size <= 5)
+        assertTrue(capped.size % 2 == 0)
+    }
+
+    @Test
+    fun errorClassifierHandles400_403_404_429_503AndStalledStream() {
+        val aiService = YaFatouAiService()
+
+        assertTrue(aiService.isTransientAiFailure(StreamStalledException("No first token within 12000ms")))
+
+        val err404 = makeUnknownException(IllegalStateException("HTTP 404 model not found"))
+        assertTrue(aiService.isTransientAiFailure(err404))
+        assertTrue(AiWorkspaceViewModel.formatAiError(err404, "Fallback").contains("404"))
+
+        val err503 = makeUnknownException(IllegalStateException("HTTP 503 service unavailable"))
+        assertTrue(aiService.isTransientAiFailure(err503))
+        assertTrue(AiWorkspaceViewModel.formatAiError(err503, "Fallback").contains("503"))
+
+        val err429 = makeUnknownException(IllegalStateException("HTTP 429 resource_exhausted"))
+        assertTrue(aiService.isTransientAiFailure(err429))
+        assertTrue(AiWorkspaceViewModel.formatAiError(err429, "Fallback").contains("429"))
+
+        val err403 = makeUnknownException(IllegalStateException("HTTP 403 recaptcha rejected"))
+        assertFalse(aiService.isTransientAiFailure(err403))
+        assertTrue(AiWorkspaceViewModel.formatAiError(err403, "Fallback").contains("403"))
+
+        val err400 = makeUnknownException(IllegalStateException("HTTP 400 invalid argument"))
+        assertFalse(aiService.isTransientAiFailure(err400))
+        assertTrue(AiWorkspaceViewModel.formatAiError(err400, "Fallback").contains("400"))
+    }
+
+    @Test
+    fun profileScreenShowsDiagnosticsAndNeverLeaksRawApiKey() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val rawApiKey = FirebaseApp.getInstance().options.apiKey
+        com.example.core.configureAppCheck(context, null)
+        val diag = AppCheckRuntimeState.getSnapshot()
+        assertTrue(diag.firebaseInitialized)
+        assertEquals("gen-lang-client-0373461867", diag.projectId)
+        assertFalse(diag.apiKeyStatus.contains(rawApiKey))
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    isOnline = true,
+                    isSignedIn = false,
+                    onSavePreferences = { _, _, _, _, _, _, _ -> },
+                    onSignOut = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("verify_ai_connection_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("copy_diagnostics_button").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("open_premium_screen_button").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun userSubscriptionOnlyActiveWhenServerConfirmedAndNotExpired() {
+        val now = 1_750_000_000_000L
+        assertFalse(UserSubscription().isCurrentlyActive(now))
+        assertFalse(UserSubscription(status = SubscriptionStatus.PENDING, expiresAtMs = now + 10_000L).isCurrentlyActive(now))
+        assertFalse(UserSubscription(status = SubscriptionStatus.FAILED, expiresAtMs = now + 10_000L).isCurrentlyActive(now))
+        assertFalse(UserSubscription(status = SubscriptionStatus.EXPIRED, expiresAtMs = now + 10_000L).isCurrentlyActive(now))
+        assertFalse(UserSubscription(status = SubscriptionStatus.ACTIVE, expiresAtMs = now - 1L).isCurrentlyActive(now))
+        assertTrue(UserSubscription(status = SubscriptionStatus.ACTIVE, expiresAtMs = now + 60_000L).isCurrentlyActive(now))
+    }
+
+    @Test
+    fun paymentRepositoryValidatesHttpsBackendAndOfficialRedirectHosts() {
+        assertEquals(null, PaymentRepository.validateHttpsBackendUrl(""))
+        assertEquals(null, PaymentRepository.validateHttpsBackendUrl("http://payments.example.com"))
+        assertEquals(null, PaymentRepository.validateHttpsBackendUrl("https://localhost:8080"))
+        assertEquals(
+            "https://ya-fatou-payments.run.app",
+            PaymentRepository.validateHttpsBackendUrl("https://ya-fatou-payments.run.app/")
+        )
+
+        assertEquals(null, PaymentRepository.validateOfficialRedirectUrl("http://pay.wave.com/c/123"))
+        assertEquals(null, PaymentRepository.validateOfficialRedirectUrl("https://evil.example/wave"))
+        assertEquals(
+            "https://pay.wave.com/c/cos_123",
+            PaymentRepository.validateOfficialRedirectUrl("https://pay.wave.com/c/cos_123")
+        )
+        // Orange Money is temporarily disabled — only official Wave hosts are accepted
+        assertEquals(
+            null,
+            PaymentRepository.validateOfficialRedirectUrl("https://webpayment.orange-money.com/pay/abc")
+        )
+    }
+
+    @Test
+    fun freeQuotaStoreEnforcesDailyCapsForFreeUsersAndBypassesForPremium() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        var fakeNow = 1_750_000_000_000L
+        val quota = FreeQuotaStore(context, clockMs = { fakeNow })
+
+        repeat(QuotaFeature.IMAGE.freeDailyLimit) {
+            assertTrue(quota.canUse(QuotaFeature.IMAGE, isPremiumActive = false))
+            quota.recordUse(QuotaFeature.IMAGE, isPremiumActive = false)
+        }
+        assertFalse(quota.canUse(QuotaFeature.IMAGE, isPremiumActive = false))
+        assertTrue(quota.canUse(QuotaFeature.IMAGE, isPremiumActive = true))
+
+        // Next UTC day resets automatically
+        fakeNow += 24L * 60L * 60L * 1000L + 1000L
+        assertTrue(quota.canUse(QuotaFeature.IMAGE, isPremiumActive = false))
+    }
+
+    @Test
+    fun premiumSubscriptionScreenShowsPlansProvidersZeroPinAndNoFakeActivation() {
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                PremiumSubscriptionScreen(
+                    isSignedIn = false,
+                    isBackendConfigured = false,
+                    subscription = UserSubscription(),
+                    checkoutState = CheckoutUiState.Idle,
+                    lastPendingTxId = null,
+                    onStartCheckout = { _, _ -> },
+                    onBrowserOpened = {},
+                    onVerifyPayment = {},
+                    onClearMessage = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("premium_backend_unconfigured_banner").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("beneficiary_info_card").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Bénéficiaire officiel : FALL BUSINESS").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("plan_card_monthly").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("plan_card_yearly").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("provider_option_wave").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("provider_option_orange_money").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("no_pin_security_notice").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("premium_google_sign_in_button").performScrollTo().assertIsDisplayed()
+        // Never display an active Premium badge when subscription is unverified/free
+        composeTestRule.onNodeWithText("Premium actif (vérifié serveur)").assertDoesNotExist()
+    }
+
+    @Test
+    fun firebaseValidationRejectsMalformedKeysPlaceholdersAndRemixedProjectId() {
+        assertFalse(com.example.core.isValidFirebaseApiKeyFormat(""))
+        assertFalse(com.example.core.isValidFirebaseApiKeyFormat("PlaceholderApiKey1234567890"))
+        assertFalse(com.example.core.isValidFirebaseApiKeyFormat("invalid-key-not-starting-with-aiza-123456"))
+        assertTrue(com.example.core.isValidFirebaseApiKeyFormat("AIza" + "A".repeat(35)))
+
+        assertFalse(com.example.core.isValidRecaptchaSiteKey(null))
+        assertFalse(com.example.core.isValidRecaptchaSiteKey("YOUR_RECAPTCHA_ENTERPRISE_SITE_KEY"))
+        assertFalse(com.example.core.isValidRecaptchaSiteKey("placeholder_site_key_12345678"))
+        val realSiteKey = ApplicationProvider.getApplicationContext<Context>()
+            .getString(R.string.recaptcha_site_key)
+        assertTrue(com.example.core.isValidRecaptchaSiteKey(realSiteKey))
+
+        assertTrue(com.example.core.isPlaceholderProjectId(""))
+        assertTrue(com.example.core.isPlaceholderProjectId("remixed-project-id"))
+        assertFalse(com.example.core.isPlaceholderProjectId("gen-lang-client-0373461867"))
+    }
+
+    @Test
+    fun errorHandlerRedactsSecretsAndClassifiesBlockedKey401AndBilling() {
+        val aiService = YaFatouAiService()
+        val fakeKey = "AIza" + "x".repeat(35)
+
+        val blocked = makeUnknownException(
+            IllegalStateException("Requests from this Android client application are blocked (API_KEY_ANDROID_APP_BLOCKED) key=$fakeKey")
+        )
+        assertFalse(aiService.isTransientAiFailure(blocked))
+        val blockedMsg = AiWorkspaceViewModel.formatAiError(blocked, "Fallback")
+        assertTrue(blockedMsg.contains("com.aistudio.yafatouai.x9k4mv"))
+        assertFalse(blockedMsg.contains(fakeKey))
+
+        val err401 = makeUnknownException(IllegalStateException("HTTP 401 UNAUTHENTICATED key=$fakeKey"))
+        assertFalse(aiService.isTransientAiFailure(err401))
+        val msg401 = AiWorkspaceViewModel.formatAiError(err401, "Fallback")
+        assertTrue(msg401.contains("401"))
+        assertFalse(msg401.contains(fakeKey))
+
+        val appCheckExpired = makeUnknownException(IllegalStateException("INVALID_APP_CHECK_TOKEN"))
+        assertFalse(aiService.isTransientAiFailure(appCheckExpired))
+        assertTrue(AiWorkspaceViewModel.formatAiError(appCheckExpired, "Fallback").contains("403"))
+
+        val billingErr = makeUnknownException(IllegalStateException("Firebase Blaze billing required"))
+        assertTrue(AiWorkspaceViewModel.formatAiError(billingErr, "Fallback").contains("Blaze"))
+
+        val leakedUnknown = makeUnknownException(IllegalStateException("Unexpected failure near $fakeKey"))
+        val leakedMsg = AiWorkspaceViewModel.formatAiError(leakedUnknown, "Fallback")
+        assertFalse(leakedMsg.contains(fakeKey))
+        assertTrue(leakedMsg.contains("[CLÉ_MASQUÉE]"))
+    }
+
+    @Test
+    fun clearStoredDebugAppCheckTokenRecoversWithoutTouchingGuestData() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val intent = android.content.Intent().putExtra(
+            "FIREBASE_APPCHECK_DEBUG_TOKEN",
+            "stale-unregistered-debug-token"
+        )
+        com.example.core.configureAppCheck(context, intent)
+        assertTrue(AppCheckRuntimeState.getSnapshot().hasStoredDebugToken)
+        assertEquals("com.aistudio.yafatouai.x9k4mv", AppCheckRuntimeState.getSnapshot().packageName)
+
+        assertTrue(com.example.core.clearStoredDebugAppCheckToken(context))
+        assertFalse(AppCheckRuntimeState.getSnapshot().hasStoredDebugToken)
+
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        assertEquals(null, prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
     }
 }

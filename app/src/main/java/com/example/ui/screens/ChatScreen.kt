@@ -116,7 +116,10 @@ fun ChatScreen(
     onStopSpeak: () -> Unit,
     onSaveFavorite: (String, String) -> Unit,
     onRetryReset: () -> Unit,
-    onRetryLastTurn: (() -> Unit)? = null
+    onRetryLastTurn: (() -> Unit)? = null,
+    isPremiumActive: Boolean = false,
+    freeChatRemaining: Int? = null,
+    onOpenPremium: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -199,12 +202,29 @@ fun ChatScreen(
     }
 
     val messages = (messagesState as? UiState.Success)?.data.orEmpty()
+    val streamKey = when (streamState) {
+        AiStreamState.Idle -> 0
+        AiStreamState.Loading -> 1
+        is AiStreamState.Streaming -> 2
+        is AiStreamState.Success -> 3
+        is AiStreamState.Error -> 4
+    }
+    val streamedLength = (streamState as? AiStreamState.Streaming)?.text?.length ?: 0
 
-    LaunchedEffect(messages.size, streamState) {
+    LaunchedEffect(messages.size, streamKey) {
         val hasExtraItem = streamState !is AiStreamState.Idle
         val total = messages.size + if (hasExtraItem) 1 else 0
         if (total > 0) {
             listState.animateScrollToItem(total - 1)
+        }
+    }
+
+    LaunchedEffect(streamedLength / 160) {
+        if (streamState is AiStreamState.Streaming && streamedLength > 0) {
+            val total = messages.size + 1
+            if (total > 0) {
+                listState.scrollToItem(total - 1)
+            }
         }
     }
 
@@ -246,17 +266,44 @@ fun ChatScreen(
             FilterChip(
                 selected = reasoningMode == ReasoningMode.DEEP,
                 onClick = {
-                    reasoningMode = when (reasoningMode) {
+                    val next = when (reasoningMode) {
                         ReasoningMode.BALANCED -> ReasoningMode.DEEP
                         ReasoningMode.DEEP -> ReasoningMode.FAST
                         ReasoningMode.FAST -> ReasoningMode.BALANCED
                     }
+                    if (next == ReasoningMode.DEEP && !isPremiumActive) {
+                        Toast.makeText(
+                            context,
+                            "Le mode Approfondi est réservé à YA FATOU AI Premium.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        reasoningMode = ReasoningMode.FAST
+                        onOpenPremium()
+                    } else {
+                        reasoningMode = next
+                    }
                 },
-                label = { Text("Mode: ${reasoningMode.label}") },
+                label = {
+                    Text(
+                        if (!isPremiumActive && reasoningMode == ReasoningMode.DEEP) {
+                            "Mode: Équilibré"
+                        } else {
+                            "Mode: ${reasoningMode.label}"
+                        }
+                    )
+                },
                 leadingIcon = {
                     Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
             )
+            if (!isPremiumActive && freeChatRemaining != null) {
+                FilterChip(
+                    selected = false,
+                    onClick = onOpenPremium,
+                    label = { Text("$freeChatRemaining msg/j · Premium") },
+                    modifier = Modifier.testTag("chat_quota_premium_chip")
+                )
+            }
             if (activeConversationId != null) {
                 TextButton(
                     onClick = {

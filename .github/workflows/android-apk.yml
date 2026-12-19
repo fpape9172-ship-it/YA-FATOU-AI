@@ -69,26 +69,47 @@ jobs:
           import base64, binascii, hashlib, re, sys
           out_path, label = sys.argv[1], sys.argv[2]
           raw = re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060\ufeff]+", "", sys.stdin.read())
+          expected_chars = 3536
+          expected_bytes = 2650
           invalid_count = len(re.findall(r"[^A-Za-z0-9+/=]", raw))
           eq_count = raw.count("=")
-          print(f"{label} stats: chars={len(raw)} (expected 3536), mod4={len(raw) % 4}, invalid_chars={invalid_count}, padding_eq={eq_count} (expected 2)")
+          lower = raw.lower()
+          looks_like_filename = (
+              lower in ("debug.keystore.base64", "debug.keystore", "app/debug.keystore")
+              or lower.endswith((".base64", ".keystore", ".jks"))
+          )
+          print(f"{label} stats: chars={len(raw)} (expected {expected_chars}), mod4={len(raw) % 4}, invalid_chars={invalid_count}, padding_eq={eq_count} (expected 2), looks_like_filename={looks_like_filename}")
+          fix_hint = (
+              "Méthode de correction : ouvrez le fichier officiel debug.keystore.base64 à la racine du projet "
+              "(3 536 caractères sur une seule ligne se terminant par ==), copiez TOUT SON CONTENU (et non son nom), "
+              "puis remplacez le Repository secret DEBUG_KEYSTORE_BASE64 dans GitHub -> Settings -> Secrets and variables -> Actions."
+          )
           if not raw:
-              print(f"::error::{label} est vide.", file=sys.stderr)
+              print(f"::error::{label} est vide. {fix_hint}", file=sys.stderr)
+              sys.exit(1)
+          if looks_like_filename:
+              print(f"::error::{label} contient un NOM DE FICHIER ({len(raw)} caractères) au lieu du contenu Base64 complet de debug.keystore.base64 ({expected_chars} caractères). {fix_hint}", file=sys.stderr)
+              sys.exit(1)
+          if len(raw) != expected_chars:
+              print(f"::error::{label} a une longueur incorrecte ({len(raw)} caractères au lieu de {expected_chars} attendus : valeur tronquée, abrégée ou erronée). {fix_hint}", file=sys.stderr)
               sys.exit(1)
           if invalid_count > 0:
-              print(f"::error::{label} contient {invalid_count} caractère(s) non-Base64 (hors A-Z, a-z, 0-9, +, /, =).", file=sys.stderr)
+              print(f"::error::{label} contient {invalid_count} caractère(s) non-Base64 (hors A-Z, a-z, 0-9, +, /, =). {fix_hint}", file=sys.stderr)
               sys.exit(1)
           if len(raw) % 4 != 0:
-              print(f"::error::{label} est tronqué ou incomplet (longueur {len(raw)} non multiple de 4 ; attendu 3536).", file=sys.stderr)
+              print(f"::error::{label} est tronqué ou incomplet (longueur {len(raw)} non multiple de 4 ; attendu {expected_chars}). {fix_hint}", file=sys.stderr)
               sys.exit(1)
           try:
               data = base64.b64decode(raw, validate=True)
           except (binascii.Error, ValueError) as exc:
-              print(f"::error::{label} : décodage Base64 strict refusé ({exc}).", file=sys.stderr)
+              print(f"::error::{label} : décodage Base64 strict refusé ({exc}). {fix_hint}", file=sys.stderr)
+              sys.exit(1)
+          if len(data) != expected_bytes:
+              print(f"::error::{label} décodé fait {len(data)} octets au lieu de {expected_bytes} attendus pour debug.keystore officiel. {fix_hint}", file=sys.stderr)
               sys.exit(1)
           with open(out_path, "wb") as fh:
               fh.write(data)
-          print(f"{label} decoded: bytes={len(data)} (expected 2650), sha256={hashlib.sha256(data).hexdigest()}")
+          print(f"{label} decoded: bytes={len(data)} (expected {expected_bytes}), sha256={hashlib.sha256(data).hexdigest()}")
           ' "$out_path" "$label"
           }
 
@@ -121,13 +142,13 @@ jobs:
               echo "Restored official debug.keystore from repository debug.keystore.base64."
             elif [ -n "$CLEAN_SECRET_B64" ]; then
               if ! strict_b64_decode "$CLEAN_SECRET_B64" "$KS_PATH" "secrets.DEBUG_KEYSTORE_BASE64"; then
-                echo "::error::Échec du décodage de secrets.DEBUG_KEYSTORE_BASE64. Copiez l'intégralité du fichier debug.keystore.base64 (3 536 caractères exacts, finissant par ==) dans GitHub Secrets."
+                echo "::error::Échec de la restauration depuis secrets.DEBUG_KEYSTORE_BASE64. Build interrompu sans générer de nouvelle clé."
                 exit 1
               fi
               chmod 600 "$KS_PATH"
               echo "Restored official debug.keystore from secrets.DEBUG_KEYSTORE_BASE64."
             else
-              echo "::error::debug.keystore, debug.keystore.base64 et secrets.DEBUG_KEYSTORE_BASE64 sont absents. Vérifiez que debug.keystore.base64 est bien synchronisé sur la branche '${GITHUB_REF_NAME:-main}' OU que le Repository secret exact 'DEBUG_KEYSTORE_BASE64' (pas un Environment secret) est configuré dans GitHub Settings -> Secrets and variables -> Actions. Refus de générer une nouvelle clé."
+              echo "::error::debug.keystore, debug.keystore.base64 et secrets.DEBUG_KEYSTORE_BASE64 sont absents. Vérifiez que debug.keystore.base64 est bien synchronisé sur la branche '${GITHUB_REF_NAME:-main}' OU que le Repository secret exact 'DEBUG_KEYSTORE_BASE64' (3 536 caractères, pas le nom du fichier) est configuré dans GitHub Settings -> Secrets and variables -> Actions. Refus de générer une nouvelle clé."
               exit 1
             fi
           fi
@@ -150,10 +171,10 @@ jobs:
             echo "Verified debug.keystore matches decoded debug.keystore.base64 byte-for-byte ($(wc -c < "$KS_PATH") bytes)."
           fi
 
-          # If GitHub secret DEBUG_KEYSTORE_BASE64 is configured, warn if it has drifted from the official backup
+          # If GitHub secret DEBUG_KEYSTORE_BASE64 is configured, warn if it is incomplete/invalid or drifted from official backup
           if [ -n "$CLEAN_SECRET_B64" ]; then
             if ! strict_b64_decode "$CLEAN_SECRET_B64" "$TMP_SECRET_KS" "secrets.DEBUG_KEYSTORE_BASE64"; then
-              echo "::warning::secrets.DEBUG_KEYSTORE_BASE64 est invalide; la sauvegarde officielle debug.keystore est conservée."
+              echo "::warning::secrets.DEBUG_KEYSTORE_BASE64 est invalide ou incomplet (${#CLEAN_SECRET_B64} chars au lieu de 3536); la sauvegarde officielle debug.keystore est conservée."
             elif ! cmp -s "$KS_PATH" "$TMP_SECRET_KS"; then
               echo "::warning::secrets.DEBUG_KEYSTORE_BASE64 diffère de la clé officielle vérifiée; la clé officielle debug.keystore est conservée."
             else

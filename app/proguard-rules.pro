@@ -23,6 +23,8 @@
 -dontwarn okio.**
 -dontwarn io.ktor.**
 -keep class com.google.firebase.ai.** { *; }
+-keep class com.google.firebase.appcheck.** { *; }
+-keep class com.google.android.play.core.integrity.** { *; }
 -keep class com.google.android.recaptcha.** { *; }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}

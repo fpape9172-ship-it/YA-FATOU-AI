@@ -50,9 +50,13 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.core.AppCheckProbeResult
 import com.example.core.AppCheckRuntimeState
+import com.example.core.DEBUG_PROVIDER_LOGCAT_TAG
+import com.example.core.DebugTokenSaveResult
+import com.example.core.DebugTokenSource
 import com.example.core.clearStoredDebugAppCheckToken
 import com.example.core.probeAppCheckToken
-import com.example.core.saveDebugAppCheckToken
+import com.example.core.restartAppProcessForAppCheck
+import com.example.core.saveDebugAppCheckTokenDetailed
 import com.example.data.onGoogleSignInClicked
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
@@ -80,7 +84,8 @@ fun ProfileAndSettingsScreen(
         autoReadAloud: Boolean,
         reasoningMode: String
     ) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onRestartApp: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -478,7 +483,18 @@ fun ProfileAndSettingsScreen(
                 appendLine("Modèles Gemini : gemini-4-hydrogen / gemini-3.5-flash-lite")
                 appendLine("Clé reCAPTCHA XML : ${if (diagnostics.recaptchaKeyPresent) "Présente (format valide)" else "Absente/Invalide"}")
                 if (diagnostics.isDebugBuild) {
-                    appendLine("Jeton debug stocké : ${if (diagnostics.hasStoredDebugToken) "Oui (masqué)" else "Non (Logcat AppCheckDebug)"}")
+                    val tokenLabel = buildString {
+                        append(diagnostics.debugTokenSource.label)
+                        if (diagnostics.requiresProcessRestart) {
+                            append(" · redémarrage requis")
+                        }
+                    }
+                    appendLine("Jeton debug : $tokenLabel")
+                    if (diagnostics.debugTokenSource == DebugTokenSource.NONE ||
+                        diagnostics.debugTokenSource == DebugTokenSource.AUTO_GENERATED
+                    ) {
+                        appendLine("Tag Logcat debug : $DEBUG_PROVIDER_LOGCAT_TAG")
+                    }
                 } else {
                     appendLine("Attestation Release : Play Integrity (natif Android)")
                 }
@@ -621,16 +637,22 @@ fun ProfileAndSettingsScreen(
             }
             if (diagnostics.isDebugBuild) {
                 var debugTokenInput by remember { mutableStateOf("") }
+                var debugTokenFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
                 Spacer(modifier = Modifier.height(10.dp))
                 OutlinedTextField(
                     value = debugTokenInput,
-                    onValueChange = { debugTokenInput = it },
+                    onValueChange = {
+                        debugTokenInput = it
+                        if (debugTokenFeedback != null) {
+                            debugTokenFeedback = null
+                        }
+                    },
                     label = { Text("Jeton debug App Check (masqué)") },
                     placeholder = { Text("Jeton enregistré dans Firebase Console") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     supportingText = {
-                        Text("Visible uniquement en build Debug. Le jeton n'est ni affiché ni journalisé.")
+                        Text("Visible uniquement en build Debug. Collez l'UUID exact (ni affiché, ni journalisé).")
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -639,12 +661,25 @@ fun ProfileAndSettingsScreen(
                 Spacer(modifier = Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = {
-                        val saved = saveDebugAppCheckToken(context, debugTokenInput)
-                        if (saved) {
-                            debugTokenInput = ""
-                            probeStatus = true to "Jeton debug App Check enregistré (masqué). Fermez puis rouvrez YA FATOU AI pour l'activer."
-                        } else {
-                            probeStatus = false to "Jeton debug invalide (minimum 16 caractères, sans espace)."
+                        when (val result = saveDebugAppCheckTokenDetailed(context, debugTokenInput)) {
+                            is DebugTokenSaveResult.Success -> {
+                                debugTokenInput = ""
+                                val msg = if (result.requiresRestart) {
+                                    "Jeton debug App Check enregistré et vérifié sur l'appareil (masqué). Appuyez sur « Redémarrer pour activer » pour que Firebase AI Logic l'utilise."
+                                } else {
+                                    "Jeton debug App Check enregistré et vérifié sur l'appareil (masqué)."
+                                }
+                                debugTokenFeedback = true to msg
+                                probeStatus = true to msg
+                            }
+                            is DebugTokenSaveResult.Invalid -> {
+                                debugTokenFeedback = false to result.reason
+                                probeStatus = false to result.reason
+                            }
+                            is DebugTokenSaveResult.Failure -> {
+                                debugTokenFeedback = false to result.reason
+                                probeStatus = false to result.reason
+                            }
                         }
                     },
                     enabled = debugTokenInput.isNotBlank(),
@@ -655,16 +690,54 @@ fun ProfileAndSettingsScreen(
                 ) {
                     Text("Enregistrer jeton debug")
                 }
+                debugTokenFeedback?.let { (ok, message) ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("debug_token_feedback_banner")
+                    ) {
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                if (diagnostics.requiresProcessRestart) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            if (onRestartApp != null) {
+                                onRestartApp()
+                            } else {
+                                restartAppProcessForAppCheck(context)
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("restart_app_for_debug_token_button")
+                    ) {
+                        Text("Redémarrer pour activer")
+                    }
+                }
                 if (diagnostics.hasStoredDebugToken) {
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = {
                             val cleared = clearStoredDebugAppCheckToken(context)
-                            probeStatus = if (cleared) {
-                                true to "Jeton debug App Check effacé. Fermez puis rouvrez YA FATOU AI pour régénérer un jeton debug (Logcat : AppCheckDebug) ou saisissez un jeton enregistré."
+                            val msg = if (cleared) {
+                                "Jeton debug App Check et cache effacés. Redémarrez YA FATOU AI pour régénérer un jeton (tag Logcat : $DEBUG_PROVIDER_LOGCAT_TAG) ou saisissez un jeton enregistré."
                             } else {
-                                false to "Impossible d'effacer le jeton debug App Check."
+                                "Impossible d'effacer le jeton debug App Check."
                             }
+                            debugTokenFeedback = cleared to msg
+                            probeStatus = cleared to msg
                         },
                         modifier = Modifier
                             .fillMaxWidth()

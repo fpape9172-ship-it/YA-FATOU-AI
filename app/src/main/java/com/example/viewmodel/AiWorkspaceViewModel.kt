@@ -63,7 +63,8 @@ private data class PendingChatTurn(
     val autoReadAloud: Boolean,
     val language: String,
     val reasoningMode: ReasoningMode,
-    val onConversationCreated: (String) -> Unit
+    val onConversationCreated: (String) -> Unit,
+    val onSuccess: () -> Unit = {}
 )
 
 class AiWorkspaceViewModel(
@@ -115,7 +116,8 @@ class AiWorkspaceViewModel(
             autoReadAloud = pending.autoReadAloud,
             language = pending.language,
             reasoningMode = pending.reasoningMode,
-            onConversationCreated = pending.onConversationCreated
+            onConversationCreated = pending.onConversationCreated,
+            onSuccess = pending.onSuccess
         )
     }
 
@@ -128,7 +130,8 @@ class AiWorkspaceViewModel(
         autoReadAloud: Boolean,
         language: String,
         reasoningMode: ReasoningMode,
-        onConversationCreated: (String) -> Unit
+        onConversationCreated: (String) -> Unit,
+        onSuccess: () -> Unit = {}
     ) {
         val cleanText = userInput.trim().ifBlank {
             if (attachment != null) "Analyse ce fichier joint : ${attachment.displayName}" else ""
@@ -144,7 +147,8 @@ class AiWorkspaceViewModel(
             autoReadAloud = autoReadAloud,
             language = language,
             reasoningMode = reasoningMode,
-            onConversationCreated = onConversationCreated
+            onConversationCreated = onConversationCreated,
+            onSuccess = onSuccess
         )
 
         if (!networkMonitor.isCurrentlyOnline()) {
@@ -164,7 +168,7 @@ class AiWorkspaceViewModel(
             _chatStreamState.value = AiStreamState.Loading
             var resolvedConversationId = existingConversationId
             try {
-                val convId = if (!existingConversationId.isNullOrBlank()) {
+                val convId: String? = if (!existingConversationId.isNullOrBlank()) {
                     existingConversationId
                 } else {
                     val created = userDataRepository.createConversation(
@@ -173,10 +177,16 @@ class AiWorkspaceViewModel(
                         lastPreview = cleanText,
                         webSearchEnabled = useWebSearch
                     )
-                    val newId = created.getOrThrow()
-                    resolvedConversationId = newId
-                    lastFailedChatTurn = lastFailedChatTurn?.copy(existingConversationId = newId)
-                    onConversationCreated(newId)
+                    created.onFailure { err ->
+                        // Never let a Firestore/history write failure abort the Gemini call or masquerade as App Check 403.
+                        Log.e(TAG, "createConversation failed; continuing Gemini call without persistence", err)
+                    }
+                    val newId = created.getOrNull()
+                    if (newId != null) {
+                        resolvedConversationId = newId
+                        lastFailedChatTurn = lastFailedChatTurn?.copy(existingConversationId = newId)
+                        onConversationCreated(newId)
+                    }
                     newId
                 }
 
@@ -186,7 +196,7 @@ class AiWorkspaceViewModel(
 
                 // Persist user turn concurrently with web search / Gemini call to avoid
                 // adding an extra Firestore round-trip before Time-To-First-Token.
-                val persistUserJob = if (!alreadyRecordedAsLastTurn) {
+                val persistUserJob = if (convId != null && !alreadyRecordedAsLastTurn) {
                     launch {
                         userDataRepository.appendMessage(
                             conversationId = convId,
@@ -237,15 +247,17 @@ class AiWorkspaceViewModel(
 
                 persistUserJob?.join()
                 lastFailedChatTurn = null
-                userDataRepository.appendMessage(
-                    conversationId = convId,
-                    role = "model",
-                    content = reply,
-                    space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
-                    webGrounded = useWebSearch,
-                    sourcesSummary = webBundle?.sourcesSummary
-                ).onFailure { err ->
-                    Log.e(TAG, "Failed to persist model reply for convId=$convId", err)
+                if (convId != null) {
+                    userDataRepository.appendMessage(
+                        conversationId = convId,
+                        role = "model",
+                        content = reply,
+                        space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
+                        webGrounded = useWebSearch,
+                        sourcesSummary = webBundle?.sourcesSummary
+                    ).onFailure { err ->
+                        Log.e(TAG, "Failed to persist model reply for convId=$convId", err)
+                    }
                 }
 
                 if (useWebSearch) {
@@ -259,6 +271,7 @@ class AiWorkspaceViewModel(
                 }
 
                 AppCheckRuntimeState.recordSuccess("Chat Gemini")
+                onSuccess()
                 _chatStreamState.value = AiStreamState.Success(reply, webBundle?.sourcesSummary)
                 if (autoReadAloud) {
                     voiceManager.speak(reply, language)
@@ -502,7 +515,8 @@ class AiWorkspaceViewModel(
         attachment: MediaAttachment,
         instruction: String,
         language: String,
-        autoReadAloud: Boolean
+        autoReadAloud: Boolean,
+        onSuccess: () -> Unit = {}
     ) {
         val cleanInstr = instruction.trim().ifBlank {
             "Analyse ce fichier (${attachment.displayName}) de façon claire et structurée : points essentiels, éléments chiffrés ou anomalies éventuelles. Si une partie est illisible ou manquante, indique-le clairement."
@@ -523,6 +537,7 @@ class AiWorkspaceViewModel(
                 }
                 if (result.isNotBlank()) {
                     AppCheckRuntimeState.recordSuccess("Analyse Doc/Photo")
+                    onSuccess()
                     _docAnalyzerState.value = AiStreamState.Success(result)
                     userDataRepository.addSearchHistory(
                         "[${attachment.kind.label}] ${attachment.displayName}",
@@ -581,7 +596,11 @@ class AiWorkspaceViewModel(
         }
     }
 
-    fun generateAiImage(prompt: String, referenceBitmap: Bitmap? = null) {
+    fun generateAiImage(
+        prompt: String,
+        referenceBitmap: Bitmap? = null,
+        onSuccess: () -> Unit = {}
+    ) {
         val clean = prompt.trim()
         if (clean.isBlank()) return
         if (!networkMonitor.isCurrentlyOnline()) {
@@ -594,6 +613,7 @@ class AiWorkspaceViewModel(
                 val bitmap = aiService.generateImage(clean, referenceBitmap)
                 if (bitmap != null) {
                     AppCheckRuntimeState.recordSuccess("Image IA")
+                    onSuccess()
                     _imageGenState.value = ImageGenUiState.Success(bitmap, clean)
                 } else {
                     _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le modèle.")

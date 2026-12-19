@@ -392,7 +392,6 @@ fun YaFatouAppShell(
                                             val effectiveMode = if (mode == ReasoningMode.DEEP && !isPremiumActive) {
                                                 ReasoningMode.BALANCED
                                             } else mode
-                                            subscriptionViewModel?.recordFeatureUse(QuotaFeature.CHAT)
                                             aiViewModel.sendChatTurn(
                                                 existingConversationId = activeConversationId,
                                                 history = history,
@@ -404,6 +403,9 @@ fun YaFatouAppShell(
                                                 reasoningMode = effectiveMode,
                                                 onConversationCreated = { newId ->
                                                     userDataViewModel.selectConversation(newId)
+                                                },
+                                                onSuccess = {
+                                                    subscriptionViewModel?.recordFeatureUse(QuotaFeature.CHAT)
                                                 }
                                             )
                                         }
@@ -564,8 +566,13 @@ fun YaFatouAppShell(
                                             }
                                             navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true }
                                         } else {
-                                            subscriptionViewModel?.recordFeatureUse(QuotaFeature.IMAGE)
-                                            aiViewModel.generateAiImage(prompt, refBmp)
+                                            aiViewModel.generateAiImage(
+                                                prompt = prompt,
+                                                referenceBitmap = refBmp,
+                                                onSuccess = {
+                                                    subscriptionViewModel?.recordFeatureUse(QuotaFeature.IMAGE)
+                                                }
+                                            )
                                         }
                                     },
                                     onBack = { navController.popBackStack() }
@@ -651,12 +658,14 @@ fun YaFatouAppShell(
                                             }
                                             navController.navigate(ROUTE_PREMIUM) { launchSingleTop = true }
                                         } else {
-                                            subscriptionViewModel?.recordFeatureUse(QuotaFeature.DOCS)
                                             aiViewModel.analyzeDocument(
                                                 attachment = att,
                                                 instruction = instr,
                                                 language = profile.language,
-                                                autoReadAloud = profile.autoReadAloud
+                                                autoReadAloud = profile.autoReadAloud,
+                                                onSuccess = {
+                                                    subscriptionViewModel?.recordFeatureUse(QuotaFeature.DOCS)
+                                                }
                                             )
                                         }
                                     },

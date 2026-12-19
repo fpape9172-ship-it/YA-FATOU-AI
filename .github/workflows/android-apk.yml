@@ -441,7 +441,7 @@ jobs:
           if not db_id or "placeholder" in db_id.lower():
               fail(f"Invalid or missing firestore_database_id in {APPLET_XML}.")
           if len(recaptcha_key) < 20 or "placeholder" in recaptcha_key.lower() or "YOUR_RECAPTCHA" in recaptcha_key.upper():
-              fail(f"Invalid or missing recaptcha_site_key in {APPLET_XML}. App Check/reCAPTCHA will fail with HTTP 403 on other Android devices.")
+              fail(f"Invalid or missing recaptcha_site_key in {APPLET_XML}. Release uses Play Integrity, but XML config validation expects a valid entry.")
 
           # Warn if the active debug signing SHA-1 is not registered in oauth_client
           debug_sha1_norm = os.environ.get("DEBUG_SIGNING_SHA1", "").replace(":", "").strip().lower()
@@ -515,6 +515,18 @@ jobs:
             exit 1
           fi
           echo "Verified app-debug.apk signature matches official SHA-1 and SHA-256 fingerprints."
+          AAPT2="$SDK_DIR/build-tools/36.0.0/aapt2"
+          if [ ! -x "$AAPT2" ] && [ -d "$SDK_DIR/build-tools" ]; then
+            AAPT2=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "${AAPT2:-}" ] && [ -x "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$APK_PATH")
+            echo "$BADGING" | grep -E '^(package:|sdkVersion:|targetSdkVersion:)'
+            if ! printf '%s\n' "$BADGING" | grep -q "package: name='com.aistudio.yafatouai.x9k4mv'"; then
+              echo "::error::Unexpected package name in Debug APK."
+              exit 1
+            fi
+          fi
 
       - name: Upload YA FATOU AI Debug APK artifact
         uses: actions/upload-artifact@v4
@@ -546,22 +558,48 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           PAYMENT_BACKEND_URL: ${{ secrets.PAYMENT_BACKEND_URL }}
         run: |
-          echo "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"
+          set -euo pipefail
+          if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"; then
+            echo "::error::Échec du décodage Base64 de secrets.KEYSTORE_BASE64."
+            exit 1
+          fi
           chmod 600 "$RUNNER_TEMP/my-upload-key.jks"
           if ! keytool -list -keystore "$RUNNER_TEMP/my-upload-key.jks" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
             echo "::error::Le keystore Release ne contient pas l'alias 'upload' ou STORE_PASSWORD est incorrect."
             exit 1
           fi
-          REL_SHA1=$(keytool -list -v -keystore "$RUNNER_TEMP/my-upload-key.jks" -alias upload -storepass "$STORE_PASSWORD" 2>/dev/null | awk -F'SHA1: ' '/SHA1:/{print $2}' | tr -d '[:space:]')
+          REL_CERT_INFO=$(LC_ALL=C keytool -list -v -keystore "$RUNNER_TEMP/my-upload-key.jks" -alias upload -storepass "$STORE_PASSWORD" 2>/dev/null)
+          REL_SHA1=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}' | tr -d '[:space:]')
+          REL_SHA256=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d '[:space:]')
+          echo "Release keystore SHA-1: ${REL_SHA1:-<unknown>}"
+          echo "Release keystore SHA-256 (required for Play Integrity): ${REL_SHA256:-<unknown>}"
           REL_SHA1_NORM=$(echo "${REL_SHA1:-}" | tr -d ':' | tr '[:upper:]' '[:lower:]')
           if [ -n "$REL_SHA1_NORM" ] && ! grep -qi "$REL_SHA1_NORM" app/google-services.json; then
-            echo "::warning::Release keystore SHA-1 (${REL_SHA1}) is NOT registered in app/google-services.json. Add this SHA-1 (and SHA-256) in Firebase Console (Project Settings + App Check / reCAPTCHA Enterprise) so Gemini & Google Sign-In work on all users' phones!"
+            echo "::warning::Release keystore SHA-1 (${REL_SHA1}) is NOT registered in app/google-services.json. Add this SHA-1 AND SHA-256 (${REL_SHA256}) in Firebase Console (Project Settings + App Check / Play Integrity) so Gemini & Google Sign-In work on all users' phones!"
           fi
           KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks" ./gradlew :app:assembleRelease --no-daemon --stacktrace --info
-          APKSIGNER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/36.0.0/apksigner"
-          if [ -x "$APKSIGNER" ]; then
-            echo "=== RELEASE APK SIGNATURE VERIFICATION ==="
-            "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | head -n 16
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$SDK_DIR/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ] && [ -d "$SDK_DIR/build-tools" ]; then
+            APKSIGNER=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "${APKSIGNER:-}" ] || [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found under '$SDK_DIR/build-tools'. Cannot verify Release APK signature."
+            exit 1
+          fi
+          echo "=== RELEASE APK SIGNATURE VERIFICATION ==="
+          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | head -n 20
+          AAPT2="$SDK_DIR/build-tools/36.0.0/aapt2"
+          if [ ! -x "$AAPT2" ] && [ -d "$SDK_DIR/build-tools" ]; then
+            AAPT2=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "${AAPT2:-}" ] && [ -x "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging app/build/outputs/apk/release/app-release.apk)
+            echo "$BADGING" | grep -E '^(package:|sdkVersion:|targetSdkVersion:)'
+            if ! printf '%s\n' "$BADGING" | grep -q "package: name='com.aistudio.yafatouai.x9k4mv'"; then
+              echo "::error::Unexpected package name in Release APK."
+              exit 1
+            fi
           fi
 
       - name: Clean up temporary Release keystore

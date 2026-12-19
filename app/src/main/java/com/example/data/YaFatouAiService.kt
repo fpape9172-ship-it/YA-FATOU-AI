@@ -55,8 +55,8 @@ private const val TAG = "YaFatouAiService"
 
 // First-token (TTFT) + mid-stream inactivity timeouts prevent killing healthy long answers
 // while failing over quickly if the primary model stalls before emitting text.
-private const val PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 12_000L
-private const val PRIMARY_DEEP_FIRST_TOKEN_TIMEOUT_MS = 18_000L
+private const val PRIMARY_FIRST_TOKEN_TIMEOUT_MS = 20_000L
+private const val PRIMARY_DEEP_FIRST_TOKEN_TIMEOUT_MS = 25_000L
 private const val STREAM_IDLE_TIMEOUT_MS = 15_000L
 private const val PRIMARY_HARD_CAP_MS = 35_000L
 private const val FALLBACK_TIMEOUT_MS = 30_000L
@@ -145,7 +145,7 @@ internal fun sanitizeChatHistoryPairs(
     return bounded
 }
 
-class YaFatouAiService {
+open class YaFatouAiService {
 
     fun verifyFirebaseAiConfig() {
         val options = try {
@@ -167,6 +167,12 @@ class YaFatouAiService {
             throw IllegalStateException(
                 "Configuration Firebase absente ou invalide dans cet APK (projet=$projectId). " +
                     "Reconstruisez l'APK avec le vrai fichier app/google-services.json."
+            )
+        }
+        if (AppCheckRuntimeState.getSnapshot().requiresProcessRestart) {
+            throw IllegalStateException(
+                "App Check : le nouveau jeton debug est enregistré, mais un redémarrage complet est requis pour l'activer " +
+                    "(Profil & Paramètres → Redémarrer pour activer)."
             )
         }
         Log.d(
@@ -409,7 +415,7 @@ class YaFatouAiService {
         }
     }
 
-    suspend fun streamChatTurn(
+    open suspend fun streamChatTurn(
         historyMessages: List<ChatMessage>,
         userText: String,
         attachment: MediaAttachment?,
@@ -485,7 +491,7 @@ class YaFatouAiService {
         }
     }
 
-    suspend fun streamSinglePrompt(
+    open suspend fun streamSinglePrompt(
         promptText: String,
         attachment: MediaAttachment? = null,
         reasoningMode: ReasoningMode = ReasoningMode.BALANCED,
@@ -532,7 +538,7 @@ class YaFatouAiService {
         }
     }
 
-    suspend fun generateImage(
+    open suspend fun generateImage(
         prompt: String,
         referenceBitmap: Bitmap? = null
     ): Bitmap? {

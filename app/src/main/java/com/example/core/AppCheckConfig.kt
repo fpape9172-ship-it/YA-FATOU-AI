@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.example.BuildConfig
 import com.google.android.gms.common.ConnectionResult
@@ -17,8 +19,6 @@ import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
 import com.google.firebase.ai.type.ServiceDisabledException
 import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
-import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,14 +31,35 @@ import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import kotlin.system.exitProcess
 
 private const val TAG = "AppCheckInit"
 
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+private const val APP_CHECK_TOKEN_STORE_PREFIX = "com.google.firebase.appcheck.store."
+private const val APP_CHECK_TOKEN_KEY = "com.google.firebase.appcheck.APP_CHECK_TOKEN"
+private const val APP_CHECK_TOKEN_TYPE_KEY = "com.google.firebase.appcheck.TOKEN_TYPE"
+private const val META_PREFS_NAME = "yafatou_appcheck_meta"
+private const val META_DEBUG_TOKEN_SOURCE_KEY = "debug_token_source"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+
+internal const val DEBUG_PROVIDER_LOGCAT_TAG =
+    "com.google.firebase.appcheck.debug.internal.DebugAppCheckProvider"
+
+private val appCheckListenerRegistered = AtomicBoolean(false)
+@Volatile
+private var activeProcessDebugSecretHash: String? = null
+@Volatile
+private var debugProviderCreatedInProcess: Boolean = false
+
+internal fun resetAppCheckProcessStateForTest() {
+    activeProcessDebugSecretHash = null
+    debugProviderCreatedInProcess = false
+}
 
 internal const val EXPECTED_PACKAGE_NAME = "com.aistudio.yafatouai.x9k4mv"
 internal const val EXPECTED_FIREBASE_PROJECT_ID = "gen-lang-client-0373461867"
@@ -79,6 +100,19 @@ data class DiagnosticFailureReport(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+enum class DebugTokenSource(val label: String) {
+    NONE("Aucun (sera auto-généré par le SDK)"),
+    INTENT("Configuré via Intent (masqué)"),
+    MANUAL("Enregistré manuellement (masqué)"),
+    AUTO_GENERATED("Auto-généré par le SDK (à enregistrer dans Firebase Console)")
+}
+
+sealed interface DebugTokenSaveResult {
+    data class Success(val requiresRestart: Boolean) : DebugTokenSaveResult
+    data class Invalid(val reason: String) : DebugTokenSaveResult
+    data class Failure(val reason: String) : DebugTokenSaveResult
+}
+
 /**
  * Non-secret runtime diagnostics snapshot so testers and users on any Android device
  * can see exact Firebase, App Check, Play Services, signature, and HTTP 403 status without logcat.
@@ -95,6 +129,8 @@ data class AppCheckDiagnostics(
     val appCheckStrategyNote: String = "Debug : Debug App Check · Release : Play Integrity",
     val recaptchaKeyPresent: Boolean = false,
     val hasStoredDebugToken: Boolean = false,
+    val debugTokenSource: DebugTokenSource = DebugTokenSource.NONE,
+    val requiresProcessRestart: Boolean = false,
     val playServicesAvailable: Boolean = true,
     val playServicesStatus: String = "Non vérifié",
     val isDebugBuild: Boolean = BuildConfig.DEBUG,
@@ -279,7 +315,7 @@ internal fun classifyFirebaseFailure(
                 cause = Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
                 title = "HTTP 403 — Jeton debug App Check refusé ou non enregistré",
                 explanation = "Cet APK Debug utilise Debug App Check, mais son jeton local n'est pas encore autorisé dans Firebase App Check pour $EXPECTED_FIREBASE_PROJECT_ID.",
-                nextSteps = "Dans Firebase Console → App Check → Apps → $EXPECTED_PACKAGE_NAME → Manage debug tokens, enregistrez le jeton debug (visible dans Logcat sous AppCheckDebug) ou saisissez un jeton enregistré dans le champ masqué ci-dessous, puis redémarrez l'application.",
+                nextSteps = "Dans Firebase Console → App Check → Apps → $EXPECTED_PACKAGE_NAME → Manage debug tokens, enregistrez le jeton affiché dans Logcat (tag : $DEBUG_PROVIDER_LOGCAT_TAG, ligne « Firebase App Check debug token: »), ou collez un jeton déjà enregistré dans le champ masqué ci-dessous puis appuyez sur « Redémarrer pour activer ».",
                 technicalSummary = technical
             )
 
@@ -500,67 +536,110 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
 
         val appCheck = FirebaseAppCheck.getInstance()
+        val appContext = context.applicationContext ?: context
         val providerName: String
         var initError: String? = null
         var hasStoredDebugToken = false
+        var debugTokenSource = DebugTokenSource.NONE
+        var requiresProcessRestart = false
 
         if (BuildConfig.DEBUG) {
             val persistenceKey = app.persistenceKey
-            val prefs = context.getSharedPreferences(
+            val debugPrefs = appContext.getSharedPreferences(
                 "$DEBUG_STORE_PREFIX$persistenceKey",
                 Context.MODE_PRIVATE
             )
-            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.trim()
-            if (!debugToken.isNullOrEmpty()) {
-                // Synchronous commit ensures DebugAppCheckProviderFactory sees the secret immediately.
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
+            val metaPrefs = appContext.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
+            val previousStoredSecret = debugPrefs.getString(DEBUG_SECRET_KEY, null)?.trim()
+            val intentDebugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.trim()
+            val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+
+            if (!intentDebugToken.isNullOrEmpty()) {
+                val intentHash = sha256HexCompact(intentDebugToken)
+                val secretChanged = previousStoredSecret != intentDebugToken
+                // Synchronous commit ensures DebugAppCheckProviderFactory reads this secret immediately.
+                debugPrefs.edit()
+                    .putString(DEBUG_SECRET_KEY, intentDebugToken)
                     .commit()
+                if (secretChanged) {
+                    clearCachedExchangedAppCheckToken(appContext, persistenceKey)
+                }
+                metaPrefs.edit()
+                    .putString(META_DEBUG_TOKEN_SOURCE_KEY, DebugTokenSource.INTENT.name)
+                    .commit()
+
                 hasStoredDebugToken = true
-                Log.d(TAG, "App Check debug secret configured from launch Intent.")
-                appCheck.installAppCheckProviderFactory(
-                    DebugAppCheckProviderFactory.getInstance()
-                )
-                providerName = "Debug Token (Intent)"
-                Log.i(TAG, "Installed DebugAppCheckProviderFactory (Intent debug token).")
+                debugTokenSource = DebugTokenSource.INTENT
+                if (debugProviderCreatedInProcess && activeProcessDebugSecretHash != intentHash) {
+                    requiresProcessRestart = true
+                } else {
+                    activeProcessDebugSecretHash = intentHash
+                    debugProviderCreatedInProcess = true
+                }
+
+                installDebugAppCheckProvider(appCheck)
+                providerName = if (requiresProcessRestart) {
+                    "Debug Token (Intent — redémarrage requis)"
+                } else {
+                    "Debug Token (Intent)"
+                }
+                Log.i(TAG, "Installed DebugAppCheckProviderFactory (Intent debug token, restartNeeded=$requiresProcessRestart).")
             } else {
-                val savedDebugSecret = prefs.getString(DEBUG_SECRET_KEY, null)?.trim()
-                hasStoredDebugToken = !savedDebugSecret.isNullOrEmpty()
-                val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+                val savedSourceRaw = metaPrefs.getString(META_DEBUG_TOKEN_SOURCE_KEY, null)
+                val savedSecretHash = previousStoredSecret?.takeIf { it.isNotEmpty() }?.let(::sha256HexCompact)
+                hasStoredDebugToken = !previousStoredSecret.isNullOrEmpty()
+                debugTokenSource = when {
+                    !hasStoredDebugToken -> DebugTokenSource.NONE
+                    savedSourceRaw == DebugTokenSource.INTENT.name -> DebugTokenSource.INTENT
+                    savedSourceRaw == DebugTokenSource.MANUAL.name -> DebugTokenSource.MANUAL
+                    else -> DebugTokenSource.AUTO_GENERATED
+                }
+                if (debugProviderCreatedInProcess && activeProcessDebugSecretHash != savedSecretHash) {
+                    if (debugTokenSource == DebugTokenSource.AUTO_GENERATED && activeProcessDebugSecretHash == null) {
+                        // First launch generated this UUID inside DebugAppCheckProvider; adopt it in memory
+                        // so a screen rotation before restart does not falsely block App Check or Gemini.
+                        activeProcessDebugSecretHash = savedSecretHash
+                    } else {
+                        requiresProcessRestart = true
+                    }
+                } else {
+                    activeProcessDebugSecretHash = savedSecretHash
+                    debugProviderCreatedInProcess = true
+                }
+
                 // Always use DebugAppCheckProviderFactory on Debug builds instead of falling back
                 // to reCAPTCHA Enterprise (which causes HTTP 403 APP_CHECK_RECAPTCHA_REJECTED on test devices).
-                appCheck.installAppCheckProviderFactory(
-                    DebugAppCheckProviderFactory.getInstance()
-                )
+                installDebugAppCheckProvider(appCheck)
                 providerName = when {
+                    requiresProcessRestart -> "Debug Token (Modifié — redémarrage requis)"
                     isRobolectric -> "Debug (Robolectric)"
-                    hasStoredDebugToken -> "Debug Token (Stocké)"
+                    debugTokenSource == DebugTokenSource.MANUAL -> "Debug Token (Manuel)"
+                    debugTokenSource == DebugTokenSource.INTENT -> "Debug Token (Intent)"
+                    debugTokenSource == DebugTokenSource.AUTO_GENERATED -> "Debug App Check (auto-généré — à enregistrer)"
                     else -> "Debug App Check (à enregistrer)"
                 }
-                if (hasStoredDebugToken || isRobolectric) {
-                    Log.i(TAG, "Installed DebugAppCheckProviderFactory (stored/Robolectric context).")
-                } else {
-                    Log.i(
-                        TAG,
-                        "Installed DebugAppCheckProviderFactory without pre-stored token; register the Logcat AppCheckDebug secret in Firebase Console."
-                    )
-                }
+                Log.i(
+                    TAG,
+                    "Installed DebugAppCheckProviderFactory (source=${debugTokenSource.name}, " +
+                        "hasSecret=$hasStoredDebugToken, restartNeeded=$requiresProcessRestart, " +
+                        "logcatTag=$DEBUG_PROVIDER_LOGCAT_TAG)."
+                )
             }
         } else {
             // Production Android builds use Firebase's native Play Integrity provider.
-            appCheck.installAppCheckProviderFactory(
-                PlayIntegrityAppCheckProviderFactory.getInstance()
-            )
+            installReleaseAppCheckProvider(appCheck)
             providerName = "Play Integrity"
             Log.i(TAG, "Installed PlayIntegrityAppCheckProviderFactory for Release build.")
         }
 
         appCheck.setTokenAutoRefreshEnabled(true)
-        appCheck.addAppCheckListener { token ->
-            Log.d(
-                TAG,
-                "App Check token updated: tokenPresent=${token.token.isNotBlank()}, expireTimeMs=${token.expireTimeMillis}"
-            )
+        if (appCheckListenerRegistered.compareAndSet(false, true)) {
+            appCheck.addAppCheckListener { token ->
+                Log.d(
+                    TAG,
+                    "App Check token updated: tokenPresent=${token.token.isNotBlank()}, expireTimeMs=${token.expireTimeMillis}"
+                )
+            }
         }
 
         AppCheckRuntimeState.update(
@@ -575,6 +654,8 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 providerInstalled = providerName,
                 recaptchaKeyPresent = recaptchaValid,
                 hasStoredDebugToken = hasStoredDebugToken,
+                debugTokenSource = debugTokenSource,
+                requiresProcessRestart = requiresProcessRestart,
                 playServicesAvailable = gmsAvailable,
                 playServicesStatus = gmsStatus,
                 isDebugBuild = BuildConfig.DEBUG,
@@ -612,36 +693,60 @@ fun configureAppCheck(context: Context, intent: Intent?) {
     }
 }
 
+private fun clearCachedExchangedAppCheckToken(context: Context, persistenceKey: String): Boolean {
+    val tokenPrefs = context.getSharedPreferences(
+        "$APP_CHECK_TOKEN_STORE_PREFIX$persistenceKey",
+        Context.MODE_PRIVATE
+    )
+    return tokenPrefs.edit()
+        .remove(APP_CHECK_TOKEN_KEY)
+        .remove(APP_CHECK_TOKEN_TYPE_KEY)
+        .commit()
+}
+
+private fun sha256HexCompact(value: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
 /**
- * Removes any locally cached App Check debug secret so a Debug APK stuck on an
- * unregistered debug token can regenerate a fresh debug secret (or accept a registered one)
- * on next restart without erasing the user's local guest chats or preferences.
+ * Removes any locally cached App Check debug secret and exchanged App Check JWT so a Debug APK
+ * stuck on an unregistered debug token can regenerate a fresh debug secret (or accept a registered one)
+ * on next cold restart without erasing the user's local guest chats or preferences.
  */
 fun clearStoredDebugAppCheckToken(context: Context): Boolean {
     return try {
-        val app = if (FirebaseApp.getApps(context).isNotEmpty()) {
+        val appContext = context.applicationContext ?: context
+        val app = if (FirebaseApp.getApps(appContext).isNotEmpty()) {
             FirebaseApp.getInstance()
         } else {
-            FirebaseApp.initializeApp(context) ?: return false
+            FirebaseApp.initializeApp(appContext) ?: return false
         }
-        val prefs = context.getSharedPreferences(
-            "$DEBUG_STORE_PREFIX${app.persistenceKey}",
+        val persistenceKey = app.persistenceKey
+        val prefs = appContext.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
             Context.MODE_PRIVATE
         )
+        val metaPrefs = appContext.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
         val committed = prefs.edit().remove(DEBUG_SECRET_KEY).commit()
+        clearCachedExchangedAppCheckToken(appContext, persistenceKey)
+        metaPrefs.edit().remove(META_DEBUG_TOKEN_SOURCE_KEY).commit()
+        val needsRestart = debugProviderCreatedInProcess && activeProcessDebugSecretHash != null
         val current = AppCheckRuntimeState.getSnapshot()
         AppCheckRuntimeState.update(
             current.copy(
                 hasStoredDebugToken = false,
+                debugTokenSource = DebugTokenSource.NONE,
+                requiresProcessRestart = needsRestart,
                 lastFailure = null,
-                providerInstalled = if (current.providerInstalled.startsWith("Debug Token")) {
-                    "Réinitialisé (redémarrer)"
+                providerInstalled = if (current.providerInstalled.contains("Debug", ignoreCase = true)) {
+                    if (needsRestart) "Réinitialisé (redémarrage requis)" else "Debug App Check (à enregistrer)"
                 } else {
                     current.providerInstalled
                 }
             )
         )
-        Log.i(TAG, "Cleared stored App Check debug token (committed=$committed).")
+        Log.i(TAG, "Cleared stored App Check debug token and token cache (committed=$committed, needsRestart=$needsRestart).")
         committed
     } catch (e: Exception) {
         Log.e(TAG, "Failed to clear stored App Check debug token: ${e.message}", e)
@@ -650,44 +755,106 @@ fun clearStoredDebugAppCheckToken(context: Context): Boolean {
 }
 
 /**
- * Saves a user-provided Firebase App Check debug token synchronously in Debug builds only,
- * without ever logging or exposing the token in UI text or diagnostics.
+ * Validates, persists synchronously, clears any stale exchanged App Check token cache,
+ * and verifies read-back of a user-provided Firebase App Check debug token (Debug builds only).
+ * Never logs or exposes the token value.
  */
-fun saveDebugAppCheckToken(context: Context, rawToken: String): Boolean {
-    if (!BuildConfig.DEBUG) return false
-    val cleaned = rawToken.trim()
-    if (cleaned.length < 16 || cleaned.any { it.isWhitespace() }) {
-        return false
+fun saveDebugAppCheckTokenDetailed(context: Context, rawToken: String): DebugTokenSaveResult {
+    if (!BuildConfig.DEBUG) {
+        return DebugTokenSaveResult.Failure("Disponible uniquement en build Debug.")
     }
+    val cleaned = rawToken.trim()
+    when {
+        cleaned.isEmpty() ->
+            return DebugTokenSaveResult.Invalid("Le champ du jeton debug est vide.")
+        cleaned.contains("debug token", ignoreCase = true) || cleaned.contains(':') ->
+            return DebugTokenSaveResult.Invalid("Collez uniquement le jeton (ex. UUID), sans texte ni préfixe.")
+        cleaned.startsWith('"') || cleaned.endsWith('"') || cleaned.startsWith('\'') || cleaned.endsWith('\'') ->
+            return DebugTokenSaveResult.Invalid("Retirez les guillemets autour du jeton debug.")
+        cleaned.any { it.isWhitespace() } ->
+            return DebugTokenSaveResult.Invalid("Le jeton debug ne doit contenir aucun espace ni retour à la ligne.")
+        cleaned.length < 16 ->
+            return DebugTokenSaveResult.Invalid("Jeton debug trop court (minimum 16 caractères).")
+    }
+
     return try {
-        val app = if (FirebaseApp.getApps(context).isNotEmpty()) {
+        val appContext = context.applicationContext ?: context
+        val app = if (FirebaseApp.getApps(appContext).isNotEmpty()) {
             FirebaseApp.getInstance()
         } else {
-            FirebaseApp.initializeApp(context) ?: return false
+            FirebaseApp.initializeApp(appContext)
+                ?: return DebugTokenSaveResult.Failure("Firebase n'est pas initialisé.")
         }
-        val prefs = context.getSharedPreferences(
-            "$DEBUG_STORE_PREFIX${app.persistenceKey}",
+        val persistenceKey = app.persistenceKey
+        val prefs = appContext.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX$persistenceKey",
             Context.MODE_PRIVATE
         )
+        val metaPrefs = appContext.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
         val committed = prefs.edit()
             .putString(DEBUG_SECRET_KEY, cleaned)
             .commit()
-        if (committed) {
-            val current = AppCheckRuntimeState.getSnapshot()
-            AppCheckRuntimeState.update(
-                current.copy(
-                    hasStoredDebugToken = true,
-                    lastFailure = null,
-                    providerInstalled = "Debug Token (Stocké — redémarrer)"
-                )
-            )
-            Log.i(TAG, "Saved App Check debug token securely (length=${cleaned.length}).")
+        val persistedReadBack = prefs.getString(DEBUG_SECRET_KEY, null)
+        if (!committed || persistedReadBack != cleaned) {
+            return DebugTokenSaveResult.Failure("Impossible de vérifier la sauvegarde locale du jeton debug.")
         }
-        committed
+        clearCachedExchangedAppCheckToken(appContext, persistenceKey)
+        metaPrefs.edit()
+            .putString(META_DEBUG_TOKEN_SOURCE_KEY, DebugTokenSource.MANUAL.name)
+            .commit()
+
+        val savedHash = sha256HexCompact(cleaned)
+        // DebugAppCheckProvider caches its secretTask once inside its constructor for the lifetime
+        // of the OS process, so a cold restart is required whenever the secret changes at runtime.
+        val needsRestart = debugProviderCreatedInProcess && activeProcessDebugSecretHash != savedHash
+        val current = AppCheckRuntimeState.getSnapshot()
+        AppCheckRuntimeState.update(
+            current.copy(
+                hasStoredDebugToken = true,
+                debugTokenSource = DebugTokenSource.MANUAL,
+                requiresProcessRestart = needsRestart,
+                lastFailure = null,
+                providerInstalled = if (needsRestart) {
+                    "Debug Token (Manuel — redémarrage requis)"
+                } else {
+                    "Debug Token (Manuel)"
+                }
+            )
+        )
+        Log.i(
+            TAG,
+            "Saved App Check debug token securely and verified read-back (length=${cleaned.length}, restartNeeded=$needsRestart)."
+        )
+        DebugTokenSaveResult.Success(requiresRestart = needsRestart)
     } catch (e: Exception) {
         Log.e(TAG, "Failed to save App Check debug token: ${e.message}", e)
-        false
+        DebugTokenSaveResult.Failure("Erreur lors de l'enregistrement du jeton debug.")
     }
+}
+
+/**
+ * Convenience boolean wrapper around [saveDebugAppCheckTokenDetailed].
+ */
+fun saveDebugAppCheckToken(context: Context, rawToken: String): Boolean =
+    saveDebugAppCheckTokenDetailed(context, rawToken) is DebugTokenSaveResult.Success
+
+/**
+ * Restarts the app process cleanly so DebugAppCheckProvider constructs fresh and reads
+ * the newly saved debug token from SharedPreferences.
+ */
+fun restartAppProcessForAppCheck(context: Context) {
+    if (Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+        return
+    }
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+    val component = launchIntent.component ?: return
+    val restartIntent = Intent.makeRestartActivityTask(component).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+    }
+    context.startActivity(restartIntent)
+    Handler(Looper.getMainLooper()).postDelayed({
+        exitProcess(0)
+    }, 150L)
 }
 
 private fun readRecaptchaSiteKey(context: Context): String? {
@@ -728,6 +895,18 @@ suspend fun probeAppCheckToken(forceRefresh: Boolean = true): AppCheckProbeResul
             explanation = "Clé API ou identifiant projet manquant/factice (projet=${diag.projectId}).",
             nextSteps = "Recompilez l'APK avec le vrai app/google-services.json du projet $EXPECTED_FIREBASE_PROJECT_ID.",
             technicalSummary = "PlaceholderConfig"
+        )
+        AppCheckRuntimeState.recordFailure(report)
+        return AppCheckProbeResult.Failure(report)
+    }
+    if (diag.requiresProcessRestart) {
+        val report = DiagnosticFailureReport(
+            source = "Test App Check",
+            cause = Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
+            title = "Redémarrage requis pour activer le nouveau jeton debug",
+            explanation = "Le nouveau jeton debug App Check est bien enregistré sur l'appareil, mais le SDK Firebase garde l'ancien jeton en mémoire jusqu'au redémarrage complet du processus.",
+            nextSteps = "Appuyez sur « Redémarrer pour activer » dans Profil & Paramètres, puis relancez « Tester App Check ».",
+            technicalSummary = "DebugTokenRestartRequired"
         )
         AppCheckRuntimeState.recordFailure(report)
         return AppCheckProbeResult.Failure(report)

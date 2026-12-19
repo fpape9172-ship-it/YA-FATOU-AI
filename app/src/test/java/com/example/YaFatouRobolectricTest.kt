@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.ThemePreferencesStore
@@ -1005,5 +1006,201 @@ class YaFatouRobolectricTest {
         composeTestRule.onNodeWithText("SHA-256 APK", substring = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("gemini-4-hydrogen", substring = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("Clé reCAPTCHA XML", substring = true).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun debugTokenUiSavesPersistsAcrossRestartClearsCacheAndGuardsStaleProcess() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val debugPrefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        val tokenPrefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+
+        // Start from a simulated fresh cold process with no pre-saved secret
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        com.example.core.resetAppCheckProcessStateForTest()
+        com.example.core.configureAppCheck(context, null)
+        // Simulate a stale cached JWT from a prior failed/old session
+        tokenPrefs.edit()
+            .putString("com.google.firebase.appcheck.APP_CHECK_TOKEN", "stale-cached-jwt")
+            .putString("com.google.firebase.appcheck.TOKEN_TYPE", "DEFAULT_APP_CHECK_TOKEN")
+            .commit()
+
+        assertEquals(
+            com.example.core.DebugTokenSource.NONE,
+            AppCheckRuntimeState.getSnapshot().debugTokenSource
+        )
+        assertFalse(AppCheckRuntimeState.getSnapshot().requiresProcessRestart)
+
+        var restartTriggered = false
+        val sampleRegisteredToken = "11112222-3333-4444-5555-666677778888"
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    isOnline = true,
+                    isSignedIn = false,
+                    onSavePreferences = { _, _, _, _, _, _, _ -> },
+                    onSignOut = {},
+                    onRestartApp = { restartTriggered = true }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        // Exact Firebase App Check 20.0.0 Logcat tag is displayed
+        composeTestRule.onNodeWithText(
+            com.example.core.DEBUG_PROVIDER_LOGCAT_TAG,
+            substring = true
+        ).performScrollTo().assertIsDisplayed()
+
+        // Enter valid debug token in masked input and tap Save
+        composeTestRule.onNodeWithTag("debug_appcheck_token_input")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performTextInput(sampleRegisteredToken)
+        composeTestRule.onNodeWithTag("save_debug_appcheck_token_button")
+            .performScrollTo()
+            .performClick()
+        composeTestRule.waitForIdle()
+
+        // Token is saved synchronously, stale JWT cache is cleared, secret never appears in UI state
+        assertEquals(
+            sampleRegisteredToken,
+            debugPrefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null)
+        )
+        assertEquals(null, tokenPrefs.getString("com.google.firebase.appcheck.APP_CHECK_TOKEN", null))
+        assertEquals(null, tokenPrefs.getString("com.google.firebase.appcheck.TOKEN_TYPE", null))
+
+        val afterSave = AppCheckRuntimeState.getSnapshot()
+        assertEquals(com.example.core.DebugTokenSource.MANUAL, afterSave.debugTokenSource)
+        assertTrue(afterSave.hasStoredDebugToken)
+        assertTrue(afterSave.requiresProcessRestart)
+        assertFalse(afterSave.toString().contains(sampleRegisteredToken))
+
+        // Inline feedback banner and Restart button appear directly below Save button
+        composeTestRule.onNodeWithTag("debug_token_feedback_banner").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("restart_app_for_debug_token_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue(restartTriggered)
+
+        // Before cold restart, both probeAppCheckToken and YaFatouAiService block stale in-memory token use
+        val probeBeforeRestart = com.example.core.probeAppCheckToken(forceRefresh = true)
+        assertTrue(probeBeforeRestart is com.example.core.AppCheckProbeResult.Failure)
+        val probeReport = (probeBeforeRestart as com.example.core.AppCheckProbeResult.Failure).report
+        assertEquals("DebugTokenRestartRequired", probeReport.technicalSummary)
+
+        var serviceBlocked = false
+        try {
+            YaFatouAiService().verifyFirebaseAiConfig()
+        } catch (e: IllegalStateException) {
+            serviceBlocked = e.message?.contains("redémarrage", ignoreCase = true) == true
+        }
+        assertTrue(serviceBlocked)
+
+        // Simulate real cold process restart: token persists and becomes active with requiresProcessRestart=false
+        com.example.core.resetAppCheckProcessStateForTest()
+        com.example.core.configureAppCheck(context, null)
+        val afterRestart = AppCheckRuntimeState.getSnapshot()
+        assertEquals(com.example.core.DebugTokenSource.MANUAL, afterRestart.debugTokenSource)
+        assertTrue(afterRestart.hasStoredDebugToken)
+        assertFalse(afterRestart.requiresProcessRestart)
+        // Gemini config check now passes cleanly
+        YaFatouAiService().verifyFirebaseAiConfig()
+
+        // Clean up test token and state
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        com.example.core.resetAppCheckProcessStateForTest()
+    }
+
+    @Test
+    fun autoGeneratedDebugTokenIsNotReportedAsManualAndInvalidFormatsRejected() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val debugPrefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        val metaPrefs = context.getSharedPreferences("yafatou_appcheck_meta", Context.MODE_PRIVATE)
+
+        // Simulate SDK auto-generating a random UUID without user/Intent metadata
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        metaPrefs.edit().clear().commit()
+        val autoUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        debugPrefs.edit()
+            .putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", autoUuid)
+            .commit()
+        com.example.core.resetAppCheckProcessStateForTest()
+        com.example.core.configureAppCheck(context, null)
+
+        val autoDiag = AppCheckRuntimeState.getSnapshot()
+        assertTrue(autoDiag.hasStoredDebugToken)
+        assertEquals(com.example.core.DebugTokenSource.AUTO_GENERATED, autoDiag.debugTokenSource)
+        assertTrue(autoDiag.debugTokenSource.label.contains("Auto-généré", ignoreCase = true))
+        assertTrue(autoDiag.providerInstalled.contains("Debug", ignoreCase = true))
+
+        // Invalid formats are rejected with explicit reasons without overwriting stored secret
+        val emptyRes = com.example.core.saveDebugAppCheckTokenDetailed(context, "   ")
+        assertTrue(emptyRes is com.example.core.DebugTokenSaveResult.Invalid)
+        val prefixRes = com.example.core.saveDebugAppCheckTokenDetailed(
+            context,
+            "Firebase App Check debug token: $autoUuid"
+        )
+        assertTrue(prefixRes is com.example.core.DebugTokenSaveResult.Invalid)
+        val quotesRes = com.example.core.saveDebugAppCheckTokenDetailed(context, "\"$autoUuid\"")
+        assertTrue(quotesRes is com.example.core.DebugTokenSaveResult.Invalid)
+        val spaceRes = com.example.core.saveDebugAppCheckTokenDetailed(context, "1111 2222 3333 4444")
+        assertTrue(spaceRes is com.example.core.DebugTokenSaveResult.Invalid)
+        val shortRes = com.example.core.saveDebugAppCheckTokenDetailed(context, "12345")
+        assertTrue(shortRes is com.example.core.DebugTokenSaveResult.Invalid)
+
+        assertEquals(autoUuid, debugPrefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
+
+        // Clean up
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        com.example.core.resetAppCheckProcessStateForTest()
+    }
+
+    @Test
+    fun rotationDuringFirstLaunchAdoptsAutoGeneratedTokenWithoutFalseRestart() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val debugPrefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        val metaPrefs = context.getSharedPreferences("yafatou_appcheck_meta", Context.MODE_PRIVATE)
+
+        // Launch #1 with no pre-saved secret
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        metaPrefs.edit().clear().commit()
+        com.example.core.resetAppCheckProcessStateForTest()
+        com.example.core.configureAppCheck(context, null)
+        assertFalse(AppCheckRuntimeState.getSnapshot().requiresProcessRestart)
+
+        // SDK generates a random UUID on a background thread during launch #1
+        val sdkUuid = "99998888-7777-6666-5555-444433332222"
+        debugPrefs.edit()
+            .putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", sdkUuid)
+            .commit()
+
+        // Screen rotation calls configureAppCheck() again in the same process
+        com.example.core.configureAppCheck(context, null)
+        val rotated = AppCheckRuntimeState.getSnapshot()
+        assertEquals(com.example.core.DebugTokenSource.AUTO_GENERATED, rotated.debugTokenSource)
+        assertFalse(rotated.requiresProcessRestart)
+        // Gemini config check must NOT be falsely blocked
+        YaFatouAiService().verifyFirebaseAiConfig()
+
+        // Clean up
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        com.example.core.resetAppCheckProcessStateForTest()
     }
 }

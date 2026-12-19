@@ -2,8 +2,10 @@ package com.example.data
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.core.AppCheckRuntimeState
 import com.example.core.isPlaceholderProjectId
 import com.example.core.isValidFirebaseApiKeyFormat
+import com.example.core.redactDiagnosticSecrets
 import com.example.model.AiSpace
 import com.example.model.AttachmentKind
 import com.example.model.ChatMessage
@@ -345,9 +347,10 @@ class YaFatouAiService {
         verifyFirebaseAiConfig()
         var primaryEmptyReason: String? = null
         try {
+            val activeProvider = AppCheckRuntimeState.getSnapshot().providerInstalled
             Log.i(
                 TAG,
-                "Dispatching Gemini request to primary=${primary.name} " +
+                "Dispatching Gemini request to primary=${primary.name}, appCheckProvider=$activeProvider " +
                     "(ttftTimeout=${firstTokenTimeoutMs}ms, idle=${STREAM_IDLE_TIMEOUT_MS}ms, cap=${PRIMARY_HARD_CAP_MS}ms)"
             )
             val result = executeWithStreamWatchdog(
@@ -369,10 +372,15 @@ class YaFatouAiService {
             throw e
         } catch (e: Exception) {
             val causeSummary = collectThrowableChain(e).joinToString(" -> ") {
-                "${it::class.java.simpleName}(${it.message?.take(140).orEmpty()})"
+                val safeMsg = redactDiagnosticSecrets(it.message?.take(350).orEmpty())
+                "${it::class.java.simpleName}($safeMsg)"
             }
             if (!isTransientAiFailure(e)) {
-                Log.e(TAG, "Non-transient Gemini error on ${primary.name}: $causeSummary", e)
+                Log.e(
+                    TAG,
+                    "Non-transient Gemini error on ${primary.name} [appCheck=${AppCheckRuntimeState.getSnapshot().providerInstalled}]: $causeSummary",
+                    e
+                )
                 throw e
             }
             Log.w(TAG, "Primary model ${primary.name} hit transient error [$causeSummary]; falling back to ${fallback.name}", e)

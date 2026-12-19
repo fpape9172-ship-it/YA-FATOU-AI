@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -51,6 +52,7 @@ import com.example.core.AppCheckProbeResult
 import com.example.core.AppCheckRuntimeState
 import com.example.core.clearStoredDebugAppCheckToken
 import com.example.core.probeAppCheckToken
+import com.example.core.saveDebugAppCheckToken
 import com.example.data.onGoogleSignInClicked
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
@@ -458,6 +460,7 @@ fun ProfileAndSettingsScreen(
             }
             Spacer(modifier = Modifier.height(10.dp))
             val shortSha1 = diagnostics.signingSha1Hex.ifBlank { "Indisponible" }
+            val shortSha256 = diagnostics.signingSha256Hex.ifBlank { "Indisponible" }
             val sigCompatLabel = when {
                 diagnostics.signingSha1Hex.isBlank() -> "Indisponible"
                 diagnostics.signatureMatchesRegisteredDebug -> "Compatible (Debug enregistré)"
@@ -472,10 +475,17 @@ fun ProfileAndSettingsScreen(
                 appendLine("Clé Firebase : ${diagnostics.apiKeyStatus}")
                 appendLine("Fournisseur App Check : ${diagnostics.providerInstalled}")
                 appendLine("Stratégie : ${diagnostics.appCheckStrategyNote}")
-                appendLine("Clé reCAPTCHA : ${if (diagnostics.recaptchaKeyPresent) "Valide" else "Absente/Invalide"}")
+                appendLine("Modèles Gemini : gemini-4-hydrogen / gemini-3.5-flash-lite")
+                appendLine("Clé reCAPTCHA XML : ${if (diagnostics.recaptchaKeyPresent) "Présente (format valide)" else "Absente/Invalide"}")
+                if (diagnostics.isDebugBuild) {
+                    appendLine("Jeton debug stocké : ${if (diagnostics.hasStoredDebugToken) "Oui (masqué)" else "Non (Logcat AppCheckDebug)"}")
+                } else {
+                    appendLine("Attestation Release : Play Integrity (natif Android)")
+                }
                 appendLine("Google Play Services : ${diagnostics.playServicesStatus}")
                 appendLine("Signature Firebase : $sigCompatLabel")
-                append("SHA-1 APK : $shortSha1")
+                appendLine("SHA-1 APK : $shortSha1")
+                append("SHA-256 APK : $shortSha256")
             }
             Surface(
                 shape = MaterialTheme.shapes.small,
@@ -591,9 +601,6 @@ fun ProfileAndSettingsScreen(
                     onClick = {
                         val fullReport = buildString {
                             appendLine(diagSummary)
-                            if (diagnostics.signingSha256Hex.isNotBlank()) {
-                                appendLine("SHA-256 APK : ${diagnostics.signingSha256Hex}")
-                            }
                             diagnostics.lastInitError?.let { appendLine("Erreur init : $it") }
                             diagnostics.lastFailure?.let { f ->
                                 appendLine("Dernière erreur (${f.source}) : ${f.title} [${f.cause.code}]")
@@ -612,23 +619,60 @@ fun ProfileAndSettingsScreen(
                     Text("Copier")
                 }
             }
-            if (diagnostics.isDebugBuild && diagnostics.hasStoredDebugToken) {
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = {
-                        val cleared = clearStoredDebugAppCheckToken(context)
-                        probeStatus = if (cleared) {
-                            true to "Jeton debug App Check effacé. Fermez puis rouvrez YA FATOU AI pour utiliser reCAPTCHA Enterprise."
-                        } else {
-                            false to "Impossible d'effacer le jeton debug App Check."
-                        }
+            if (diagnostics.isDebugBuild) {
+                var debugTokenInput by remember { mutableStateOf("") }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = debugTokenInput,
+                    onValueChange = { debugTokenInput = it },
+                    label = { Text("Jeton debug App Check (masqué)") },
+                    placeholder = { Text("Jeton enregistré dans Firebase Console") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    supportingText = {
+                        Text("Visible uniquement en build Debug. Le jeton n'est ni affiché ni journalisé.")
                     },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .testTag("debug_appcheck_token_input")
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        val saved = saveDebugAppCheckToken(context, debugTokenInput)
+                        if (saved) {
+                            debugTokenInput = ""
+                            probeStatus = true to "Jeton debug App Check enregistré (masqué). Fermez puis rouvrez YA FATOU AI pour l'activer."
+                        } else {
+                            probeStatus = false to "Jeton debug invalide (minimum 16 caractères, sans espace)."
+                        }
+                    },
+                    enabled = debugTokenInput.isNotBlank(),
+                    modifier = Modifier
+                        .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("reset_debug_appcheck_button")
+                        .testTag("save_debug_appcheck_token_button")
                 ) {
-                    Text("Réinitialiser jeton debug App Check")
+                    Text("Enregistrer jeton debug")
+                }
+                if (diagnostics.hasStoredDebugToken) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            val cleared = clearStoredDebugAppCheckToken(context)
+                            probeStatus = if (cleared) {
+                                true to "Jeton debug App Check effacé. Fermez puis rouvrez YA FATOU AI pour régénérer un jeton debug (Logcat : AppCheckDebug) ou saisissez un jeton enregistré."
+                            } else {
+                                false to "Impossible d'effacer le jeton debug App Check."
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("reset_debug_appcheck_button")
+                    ) {
+                        Text("Réinitialiser jeton debug App Check")
+                    }
                 }
             }
         }

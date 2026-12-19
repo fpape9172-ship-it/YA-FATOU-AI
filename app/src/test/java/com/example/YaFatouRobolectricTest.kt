@@ -919,4 +919,91 @@ class YaFatouRobolectricTest {
         AppCheckRuntimeState.recordSuccess("Chat Gemini")
         assertEquals(null, AppCheckRuntimeState.getSnapshot().lastFailure)
     }
+
+    @Test
+    fun debugBuildInstallsDebugProviderAndSaveTokenIsMaskedAndPlayIntegrityClassified() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.core.clearStoredDebugAppCheckToken(context)
+        com.example.core.configureAppCheck(context, null)
+
+        val afterNullIntent = AppCheckRuntimeState.getSnapshot()
+        assertTrue(afterNullIntent.providerInstalled.contains("Debug", ignoreCase = true))
+        assertFalse(afterNullIntent.providerInstalled.contains("reCAPTCHA", ignoreCase = true))
+
+        // Invalid tokens are rejected without modifying stored state
+        assertFalse(com.example.core.saveDebugAppCheckToken(context, ""))
+        assertFalse(com.example.core.saveDebugAppCheckToken(context, "short-token"))
+        assertFalse(com.example.core.saveDebugAppCheckToken(context, "valid-length token-with-space"))
+        assertFalse(AppCheckRuntimeState.getSnapshot().hasStoredDebugToken)
+
+        // Valid token commits synchronously and is never exposed in runtime diagnostics state
+        val secretSample = "00000000-1111-2222-3333-444444444444"
+        assertTrue(com.example.core.saveDebugAppCheckToken(context, "  $secretSample  "))
+        val afterSave = AppCheckRuntimeState.getSnapshot()
+        assertTrue(afterSave.hasStoredDebugToken)
+        assertTrue(afterSave.providerInstalled.contains("Debug Token", ignoreCase = true))
+        assertFalse(afterSave.toString().contains(secretSample))
+
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        assertEquals(secretSample, prefs.getString("com.google.firebase.appcheck.debug.DEBUG_SECRET", null))
+
+        // Play Integrity failure classification works cleanly for Release builds
+        val releaseDiag = com.example.core.AppCheckDiagnostics(
+            firebaseInitialized = true,
+            projectId = "gen-lang-client-0373461867",
+            packageName = "com.aistudio.yafatouai.x9k4mv",
+            expectedPackageNameMatch = true,
+            providerInstalled = "Play Integrity",
+            playServicesAvailable = true,
+            playServicesStatus = "Disponible et à jour",
+            isDebugBuild = false,
+            signingSha1Hex = "89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A",
+            signatureMatchesRegisteredDebug = true
+        )
+        val piRejected = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("HTTP 403 Play Integrity attestation failed")),
+            diag = releaseDiag,
+            source = "Test App Check"
+        )
+        assertEquals(com.example.core.Http403Cause.APP_CHECK_PLAY_INTEGRITY_REJECTED, piRejected.cause)
+        assertTrue(piRejected.nextSteps.contains("SHA-256"))
+
+        // Clean up stored test token
+        assertTrue(com.example.core.clearStoredDebugAppCheckToken(context))
+    }
+
+    @Test
+    fun profileDiagnosticsDisplaysSha256AndModelsAndHttp403CodeIsRedacted() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        com.example.core.configureAppCheck(context, null)
+        val fakeKey = "AIza" + "Q".repeat(35)
+        val report = com.example.core.classifyFirebaseFailure(
+            error = makeUnknownException(IllegalStateException("HTTP 403 App attestation failed key=$fakeKey")),
+            diag = AppCheckRuntimeState.getSnapshot(),
+            source = "Chat Gemini"
+        )
+        assertEquals(com.example.core.Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED, report.cause)
+        assertFalse(report.technicalSummary.contains(fakeKey))
+        assertTrue(report.technicalSummary.contains("[CLÉ_MASQUÉE]"))
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    isOnline = true,
+                    isSignedIn = false,
+                    onSavePreferences = { _, _, _, _, _, _, _ -> },
+                    onSignOut = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("SHA-256 APK", substring = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("gemini-4-hydrogen", substring = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Clé reCAPTCHA XML", substring = true).performScrollTo().assertIsDisplayed()
+    }
 }

@@ -18,7 +18,7 @@ import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
 import com.google.firebase.ai.type.ServiceDisabledException
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
-import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +54,7 @@ enum class Http403Cause(val code: String) {
     API_KEY_ANDROID_RESTRICTED("API_KEY_ANDROID_APP_BLOCKED"),
     AI_LOGIC_DISABLED("FIREBASE_AI_LOGIC_DISABLED"),
     APP_CHECK_DEBUG_TOKEN_UNREGISTERED("APP_CHECK_DEBUG_TOKEN_UNREGISTERED"),
+    APP_CHECK_PLAY_INTEGRITY_REJECTED("APP_CHECK_PLAY_INTEGRITY_REJECTED"),
     APP_CHECK_RECAPTCHA_REJECTED("APP_CHECK_RECAPTCHA_REJECTED"),
     SIGNATURE_MISMATCH("APK_SIGNATURE_NOT_REGISTERED"),
     PERMISSION_MISSING_IAM("FIREBASE_PERMISSION_DENIED_403"),
@@ -91,7 +92,7 @@ data class AppCheckDiagnostics(
     val apiKeyStatus: String = "Inconnue",
     val isConfigPlaceholder: Boolean = false,
     val providerInstalled: String = "Non initialisé",
-    val appCheckStrategyNote: String = "reCAPTCHA Enterprise + Debug (Play Integrity non inclus)",
+    val appCheckStrategyNote: String = "Debug : Debug App Check · Release : Play Integrity",
     val recaptchaKeyPresent: Boolean = false,
     val hasStoredDebugToken: Boolean = false,
     val playServicesAvailable: Boolean = true,
@@ -198,7 +199,7 @@ internal fun classifyFirebaseFailure(
         .distinct()
         .joinToString(" -> ")
         .ifBlank { error::class.java.simpleName }
-    val technical = redactDiagnosticSecrets(technicalRaw).take(320)
+    val technical = redactDiagnosticSecrets(technicalRaw).take(450)
 
     val isUsingDebugProvider = diag.providerInstalled.contains("Debug", ignoreCase = true)
     val hasDistinctSignature = diag.signingSha1Hex.isNotBlank() && !diag.signatureMatchesRegisteredDebug
@@ -261,7 +262,7 @@ internal fun classifyFirebaseFailure(
                 source = source,
                 cause = Http403Cause.PLAY_SERVICES_UNAVAILABLE,
                 title = "HTTP 403 — Google Play Services indisponible",
-                explanation = "L'attestation App Check (reCAPTCHA Enterprise) nécessite Google Play Services à jour sur ce téléphone (état : ${diag.playServicesStatus}).",
+                explanation = "L'attestation App Check (Play Integrity / Android) nécessite Google Play Services à jour sur ce téléphone (état : ${diag.playServicesStatus}).",
                 nextSteps = "Mettez à jour ou activez Google Play Services depuis le Play Store puis relancez « Tester App Check ».",
                 technicalSummary = technical
             )
@@ -276,9 +277,9 @@ internal fun classifyFirebaseFailure(
             DiagnosticFailureReport(
                 source = source,
                 cause = Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
-                title = "HTTP 403 — Jeton debug App Check refusé",
-                explanation = "Cet APK Debug utilise un fournisseur Debug dont le jeton n'est pas enregistré dans Firebase App Check pour $EXPECTED_FIREBASE_PROJECT_ID.",
-                nextSteps = "Si un jeton debug est stocké, touchez « Réinitialiser jeton debug App Check » puis redémarrez pour utiliser reCAPTCHA Enterprise, ou enregistrez ce jeton dans Firebase Console → App Check.",
+                title = "HTTP 403 — Jeton debug App Check refusé ou non enregistré",
+                explanation = "Cet APK Debug utilise Debug App Check, mais son jeton local n'est pas encore autorisé dans Firebase App Check pour $EXPECTED_FIREBASE_PROJECT_ID.",
+                nextSteps = "Dans Firebase Console → App Check → Apps → $EXPECTED_PACKAGE_NAME → Manage debug tokens, enregistrez le jeton debug (visible dans Logcat sous AppCheckDebug) ou saisissez un jeton enregistré dans le champ masqué ci-dessous, puis redémarrez l'application.",
                 technicalSummary = technical
             )
 
@@ -286,6 +287,7 @@ internal fun classifyFirebaseFailure(
             "app check" in combinedLower ||
                 "app_check" in combinedLower ||
                 "app attestation" in combinedLower ||
+                "play integrity" in combinedLower ||
                 "recaptcha" in combinedLower ||
                 "403" in combinedLower
             ) ->
@@ -294,7 +296,25 @@ internal fun classifyFirebaseFailure(
                 cause = Http403Cause.SIGNATURE_MISMATCH,
                 title = "HTTP 403 — Signature APK non reconnue par Firebase",
                 explanation = "Le SHA-1 réel de cet APK (${diag.signingSha1Hex}) diffère du SHA-1 Debug enregistré ($REGISTERED_DEBUG_SHA1_HEX) dans app/google-services.json.",
-                nextSteps = "Utilisez le keystore Debug officiel (SHA-1 $REGISTERED_DEBUG_SHA1_HEX) ou ajoutez ce SHA-1 et son SHA-256 dans Firebase Console → Paramètres du projet → $EXPECTED_PACKAGE_NAME et reCAPTCHA Enterprise.",
+                nextSteps = "Utilisez le keystore Debug officiel (SHA-1 $REGISTERED_DEBUG_SHA1_HEX) ou ajoutez ce SHA-1 et son SHA-256 dans Firebase Console → Paramètres du projet → $EXPECTED_PACKAGE_NAME et App Check (Play Integrity).",
+                technicalSummary = technical
+            )
+
+        diag.providerInstalled.contains("Play Integrity", ignoreCase = true) && (
+            "play integrity" in combinedLower ||
+                "integrity" in combinedLower ||
+                "app check" in combinedLower ||
+                "app_check" in combinedLower ||
+                "app attestation" in combinedLower ||
+                "invalid_app_check_token" in combinedLower ||
+                "403" in combinedLower
+            ) ->
+            DiagnosticFailureReport(
+                source = source,
+                cause = Http403Cause.APP_CHECK_PLAY_INTEGRITY_REJECTED,
+                title = "HTTP 403 — Attestation Play Integrity refusée",
+                explanation = "Firebase App Check a rejeté l'attestation Play Integrity de cet appareil ou de cette installation.",
+                nextSteps = "Vérifiez dans Firebase Console → App Check → Apps → $EXPECTED_PACKAGE_NAME que Play Integrity est activé avec le SHA-256 de cet APK, que le projet est lié à Google Play Console (pour la production), et que Google Play Services est à jour.",
                 technicalSummary = technical
             )
 
@@ -309,7 +329,7 @@ internal fun classifyFirebaseFailure(
                 cause = Http403Cause.APP_CHECK_RECAPTCHA_REJECTED,
                 title = "HTTP 403 — Attestation App Check / reCAPTCHA refusée",
                 explanation = "Firebase App Check a rejeté la vérification reCAPTCHA Enterprise de cet appareil ou de cette session.",
-                nextSteps = "Vérifiez la date/heure automatique du téléphone, mettez à jour Google Play Services, vérifiez que la clé reCAPTCHA Enterprise autorise $EXPECTED_PACKAGE_NAME, et vérifiez que le SHA-1 de cet APK est enregistré dans Firebase.",
+                nextSteps = "Utilisez Play Integrity en version Release ou Debug App Check (avec jeton enregistré dans Firebase Console) en version Debug. Vérifiez aussi la date/heure automatique et Google Play Services.",
                 technicalSummary = technical
             )
 
@@ -480,13 +500,6 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
 
         val appCheck = FirebaseAppCheck.getInstance()
-        appCheck.addAppCheckListener { token ->
-            Log.d(
-                TAG,
-                "App Check token updated: tokenPresent=${token.token.isNotBlank()}, expireTimeMs=${token.expireTimeMillis}"
-            )
-        }
-
         val providerName: String
         var initError: String? = null
         var hasStoredDebugToken = false
@@ -514,31 +527,40 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 val savedDebugSecret = prefs.getString(DEBUG_SECRET_KEY, null)?.trim()
                 hasStoredDebugToken = !savedDebugSecret.isNullOrEmpty()
                 val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+                // Always use DebugAppCheckProviderFactory on Debug builds instead of falling back
+                // to reCAPTCHA Enterprise (which causes HTTP 403 APP_CHECK_RECAPTCHA_REJECTED on test devices).
+                appCheck.installAppCheckProviderFactory(
+                    DebugAppCheckProviderFactory.getInstance()
+                )
+                providerName = when {
+                    isRobolectric -> "Debug (Robolectric)"
+                    hasStoredDebugToken -> "Debug Token (Stocké)"
+                    else -> "Debug App Check (à enregistrer)"
+                }
                 if (hasStoredDebugToken || isRobolectric) {
-                    appCheck.installAppCheckProviderFactory(
-                        DebugAppCheckProviderFactory.getInstance()
-                    )
-                    providerName = if (isRobolectric) "Debug (Robolectric)" else "Debug Token (Stocké)"
                     Log.i(TAG, "Installed DebugAppCheckProviderFactory (stored/Robolectric context).")
-                } else if (installRecaptchaProvider(recaptchaSiteKey)) {
-                    providerName = "reCAPTCHA Enterprise"
-                    Log.i(TAG, "No debug token supplied; installed RecaptchaAppCheckProviderFactory.")
                 } else {
-                    Log.e(
+                    Log.i(
                         TAG,
-                        "No debug token or valid reCAPTCHA site key found; refusing to install an unregistered DebugAppCheckProviderFactory."
+                        "Installed DebugAppCheckProviderFactory without pre-stored token; register the Logcat AppCheckDebug secret in Firebase Console."
                     )
-                    providerName = "Non installé"
-                    initError = "Clé recaptcha_site_key absente ou invalide et aucun jeton debug fourni : l'attestation App Check ne peut pas s'exécuter."
                 }
             }
         } else {
-            if (installRecaptchaProvider(recaptchaSiteKey)) {
-                providerName = "reCAPTCHA Enterprise"
-            } else {
-                providerName = "Non installé"
-                initError = "Clé recaptcha_site_key absente ou invalide dans cette version Release. Les appels Gemini seront refusés (HTTP 403)."
-            }
+            // Production Android builds use Firebase's native Play Integrity provider.
+            appCheck.installAppCheckProviderFactory(
+                PlayIntegrityAppCheckProviderFactory.getInstance()
+            )
+            providerName = "Play Integrity"
+            Log.i(TAG, "Installed PlayIntegrityAppCheckProviderFactory for Release build.")
+        }
+
+        appCheck.setTokenAutoRefreshEnabled(true)
+        appCheck.addAppCheckListener { token ->
+            Log.d(
+                TAG,
+                "App Check token updated: tokenPresent=${token.token.isNotBlank()}, expireTimeMs=${token.expireTimeMillis}"
+            )
         }
 
         AppCheckRuntimeState.update(
@@ -592,8 +614,8 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
 /**
  * Removes any locally cached App Check debug secret so a Debug APK stuck on an
- * unregistered debug token can switch back to reCAPTCHA Enterprise on next restart
- * without erasing the user's local guest chats or preferences.
+ * unregistered debug token can regenerate a fresh debug secret (or accept a registered one)
+ * on next restart without erasing the user's local guest chats or preferences.
  */
 fun clearStoredDebugAppCheckToken(context: Context): Boolean {
     return try {
@@ -612,7 +634,7 @@ fun clearStoredDebugAppCheckToken(context: Context): Boolean {
             current.copy(
                 hasStoredDebugToken = false,
                 lastFailure = null,
-                providerInstalled = if (current.providerInstalled == "Debug Token (Stocké)") {
+                providerInstalled = if (current.providerInstalled.startsWith("Debug Token")) {
                     "Réinitialisé (redémarrer)"
                 } else {
                     current.providerInstalled
@@ -627,6 +649,47 @@ fun clearStoredDebugAppCheckToken(context: Context): Boolean {
     }
 }
 
+/**
+ * Saves a user-provided Firebase App Check debug token synchronously in Debug builds only,
+ * without ever logging or exposing the token in UI text or diagnostics.
+ */
+fun saveDebugAppCheckToken(context: Context, rawToken: String): Boolean {
+    if (!BuildConfig.DEBUG) return false
+    val cleaned = rawToken.trim()
+    if (cleaned.length < 16 || cleaned.any { it.isWhitespace() }) {
+        return false
+    }
+    return try {
+        val app = if (FirebaseApp.getApps(context).isNotEmpty()) {
+            FirebaseApp.getInstance()
+        } else {
+            FirebaseApp.initializeApp(context) ?: return false
+        }
+        val prefs = context.getSharedPreferences(
+            "$DEBUG_STORE_PREFIX${app.persistenceKey}",
+            Context.MODE_PRIVATE
+        )
+        val committed = prefs.edit()
+            .putString(DEBUG_SECRET_KEY, cleaned)
+            .commit()
+        if (committed) {
+            val current = AppCheckRuntimeState.getSnapshot()
+            AppCheckRuntimeState.update(
+                current.copy(
+                    hasStoredDebugToken = true,
+                    lastFailure = null,
+                    providerInstalled = "Debug Token (Stocké — redémarrer)"
+                )
+            )
+            Log.i(TAG, "Saved App Check debug token securely (length=${cleaned.length}).")
+        }
+        committed
+    } catch (e: Exception) {
+        Log.e(TAG, "Failed to save App Check debug token: ${e.message}", e)
+        false
+    }
+}
+
 private fun readRecaptchaSiteKey(context: Context): String? {
     val resId = context.resources.getIdentifier(
         RECAPTCHA_SITE_KEY_RES,
@@ -634,23 +697,9 @@ private fun readRecaptchaSiteKey(context: Context): String? {
         context.packageName
     )
     if (resId == 0) {
-        Log.e(TAG, "recaptcha_site_key string resource not found in package ${context.packageName}.")
         return null
     }
     return context.getString(resId).trim().takeIf { it.isNotBlank() }
-}
-
-private fun installRecaptchaProvider(siteKey: String?): Boolean {
-    if (!isValidRecaptchaSiteKey(siteKey)) {
-        Log.e(TAG, "recaptcha_site_key resource string is blank, too short, or placeholder.")
-        return false
-    }
-    val cleanKey = siteKey!!.trim()
-    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-        RecaptchaAppCheckProviderFactory.getInstance(cleanKey)
-    )
-    Log.i(TAG, "Installed RecaptchaAppCheckProviderFactory (siteKeyLen=${cleanKey.length}).")
-    return true
 }
 
 /**
@@ -693,12 +742,20 @@ suspend fun probeAppCheckToken(forceRefresh: Boolean = true): AppCheckProbeResul
                 provider = diag.providerInstalled
             )
         } else {
+            val emptyCause = when {
+                diag.providerInstalled.contains("Debug", ignoreCase = true) ->
+                    Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED
+                diag.providerInstalled.contains("Play Integrity", ignoreCase = true) ->
+                    Http403Cause.APP_CHECK_PLAY_INTEGRITY_REJECTED
+                else ->
+                    Http403Cause.APP_CHECK_RECAPTCHA_REJECTED
+            }
             val report = DiagnosticFailureReport(
                 source = "Test App Check",
-                cause = Http403Cause.APP_CHECK_RECAPTCHA_REJECTED,
+                cause = emptyCause,
                 title = "HTTP 403 potentiel — Jeton App Check vide",
                 explanation = "Firebase App Check a retourné un jeton vide.",
-                nextSteps = "Vérifiez votre connexion réseau, Google Play Services et la date/heure du téléphone.",
+                nextSteps = "Vérifiez votre connexion réseau, Google Play Services, la date/heure du téléphone et la configuration App Check dans Firebase Console.",
                 technicalSummary = "EmptyToken"
             )
             AppCheckRuntimeState.recordFailure(report)

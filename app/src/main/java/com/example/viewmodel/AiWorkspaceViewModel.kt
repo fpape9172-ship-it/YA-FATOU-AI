@@ -620,10 +620,29 @@ class AiWorkspaceViewModel(
         voiceManager.release()
     }
 
-    private fun recordAndFormatAiError(e: Throwable, fallback: String, source: String): String {
+    internal fun recordAndFormatAiError(e: Throwable, fallback: String, source: String): String {
         val report = classifyFirebaseFailure(e, source = source)
         AppCheckRuntimeState.recordFailure(report)
-        return formatAiError(e, fallback)
+        Log.e(
+            TAG,
+            "AI failure [$source] cause=${report.cause.code} summary=${report.technicalSummary}",
+            e
+        )
+        return when (report.cause) {
+            com.example.core.Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
+            com.example.core.Http403Cause.APP_CHECK_PLAY_INTEGRITY_REJECTED,
+            com.example.core.Http403Cause.APP_CHECK_RECAPTCHA_REJECTED,
+            com.example.core.Http403Cause.SIGNATURE_MISMATCH,
+            com.example.core.Http403Cause.PERMISSION_MISSING_IAM,
+            com.example.core.Http403Cause.API_KEY_ANDROID_RESTRICTED,
+            com.example.core.Http403Cause.API_KEY_INVALID,
+            com.example.core.Http403Cause.AI_LOGIC_DISABLED,
+            com.example.core.Http403Cause.PLAY_SERVICES_UNAVAILABLE,
+            com.example.core.Http403Cause.AUTH_401 ->
+                "${report.title} [${report.cause.code}].\n${report.explanation}\nAction : ${report.nextSteps}\nDétail : ${report.technicalSummary}"
+
+            else -> formatAiError(e, fallback)
+        }
     }
 
     companion object {

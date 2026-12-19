@@ -1,10 +1,6 @@
 package com.example.model
 
 import androidx.annotation.Keep
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.DocumentId
-import com.google.firebase.firestore.IgnoreExtraProperties
-import com.google.firebase.firestore.ServerTimestamp
 
 enum class AiSpace(val label: String, val shortLabel: String) {
     CHAT("Assistant IA", "Chat"),
@@ -58,9 +54,8 @@ enum class CodeTaskMode(val label: String) {
 }
 
 @Keep
-@IgnoreExtraProperties
 data class UserProfile(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val displayName: String = "Utilisateur YA FATOU",
     val email: String? = null,
@@ -70,28 +65,26 @@ data class UserProfile(
     val webSearchDefault: Boolean = false,
     val autoReadAloud: Boolean = false,
     val reasoningMode: String = ReasoningMode.BALANCED.name,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
 )
 
 @Keep
-@IgnoreExtraProperties
 data class Conversation(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val title: String = "",
     val space: String = AiSpace.CHAT.name,
     val lastPreview: String = "",
     val webSearchEnabled: Boolean = false,
     val messageCount: Long = 0L,
-    @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
 )
 
 @Keep
-@IgnoreExtraProperties
 data class ChatMessage(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val role: String = "user",
     val content: String = "",
@@ -100,30 +93,28 @@ data class ChatMessage(
     val attachmentMime: String? = null,
     val webGrounded: Boolean = false,
     val sourcesSummary: String? = null,
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAtMs: Long = 0L
 )
 
 @Keep
-@IgnoreExtraProperties
 data class FavoriteItem(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val title: String = "",
     val content: String = "",
     val space: String = AiSpace.CHAT.name,
     val tags: List<String> = emptyList(),
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAtMs: Long = 0L
 )
 
 @Keep
-@IgnoreExtraProperties
 data class SearchHistoryEntry(
-    @DocumentId val id: String = "",
+    val id: String = "",
     val userId: String = "",
     val query: String = "",
     val summary: String = "",
     val space: String = AiSpace.WEB.name,
-    @ServerTimestamp val createdAt: Timestamp? = null
+    val createdAtMs: Long = 0L
 )
 
 data class MediaAttachment(

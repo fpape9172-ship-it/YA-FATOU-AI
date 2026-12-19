@@ -15,15 +15,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Login
-import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -44,24 +41,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.core.AppCheckProbeResult
-import com.example.core.AppCheckRuntimeState
-import com.example.core.DEBUG_PROVIDER_LOGCAT_TAG
-import com.example.core.DebugTokenSaveResult
-import com.example.core.DebugTokenSource
-import com.example.core.clearStoredDebugAppCheckToken
-import com.example.core.probeAppCheckToken
-import com.example.core.restartAppProcessForAppCheck
-import com.example.core.saveDebugAppCheckTokenDetailed
-import com.example.data.onGoogleSignInClicked
+import com.example.BuildConfig
+import com.example.core.AiProxyHealthResult
+import com.example.core.AiProxyRuntimeState
+import com.example.core.saveAiProxyUrl
+import com.example.data.YaFatouAiService
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
 import com.example.model.UserProfile
-import com.example.model.UserSubscription
 import com.example.ui.components.NeonGlowCard
 import com.example.ui.components.copyTextToClipboard
 import com.example.ui.theme.AppThemeMode
@@ -72,9 +61,7 @@ import kotlinx.coroutines.launch
 fun ProfileAndSettingsScreen(
     profile: UserProfile,
     isOnline: Boolean,
-    isSignedIn: Boolean,
-    subscription: UserSubscription = UserSubscription(),
-    onOpenPremium: () -> Unit = {},
+    aiService: YaFatouAiService,
     onSavePreferences: (
         displayName: String,
         language: String,
@@ -83,13 +70,10 @@ fun ProfileAndSettingsScreen(
         webSearchDefault: Boolean,
         autoReadAloud: Boolean,
         reasoningMode: String
-    ) -> Unit,
-    onSignOut: () -> Unit,
-    onRestartApp: (() -> Unit)? = null
+    ) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
     val glow = LocalYaFatouGlow.current
 
     var displayName by remember(profile.displayName) { mutableStateOf(profile.displayName) }
@@ -105,11 +89,11 @@ fun ProfileAndSettingsScreen(
     var autoReadAloud by remember(profile.autoReadAloud) { mutableStateOf(profile.autoReadAloud) }
     var reasoningMode by remember(profile.reasoningMode) { mutableStateOf(profile.reasoningMode) }
 
-    var isSigningIn by remember { mutableStateOf(false) }
-    var authError by remember { mutableStateOf<String?>(null) }
-    val diagnostics by AppCheckRuntimeState.stateFlow.collectAsStateWithLifecycle()
-    var isProbingAppCheck by remember { mutableStateOf(false) }
-    var probeStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    val proxySnapshot by AiProxyRuntimeState.stateFlow.collectAsStateWithLifecycle()
+    var proxyUrlInput by remember(proxySnapshot.serverUrl) { mutableStateOf(proxySnapshot.serverUrl) }
+    var proxyUrlFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var isTestingServer by remember { mutableStateOf(false) }
+    var healthTestStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val languageOptions = listOf(
         "fr" to "Français",
@@ -141,13 +125,9 @@ fun ProfileAndSettingsScreen(
                         style = MaterialTheme.typography.titleLarge
                     )
                     Text(
-                        text = if (isSignedIn) {
-                            profile.email ?: "Compte Google connecté"
-                        } else {
-                            "Mode Local · Aucun compte requis"
-                        },
+                        text = "Mode local sans compte · 100% gratuit",
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (isSignedIn) glow.neonAccent else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = glow.neonAccent
                     )
                 }
             }
@@ -159,47 +139,6 @@ fun ProfileAndSettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
-        }
-
-        NeonGlowCard(highlighted = subscription.isCurrentlyActive()) {
-            val isPremium = subscription.isCurrentlyActive()
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.WorkspacePremium,
-                    contentDescription = null,
-                    tint = glow.neonAccent,
-                    modifier = Modifier.size(28.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = if (isPremium) "YA FATOU AI Premium actif" else "Version Gratuite · Passer à Premium",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (isPremium) glow.neonAccent else MaterialTheme.colorScheme.onSurface
-                    )
-                    Text(
-                        text = if (isPremium) {
-                            "Abonnement confirmé par le serveur (${subscription.provider ?: "Premium"})."
-                        } else {
-                            "Mensuel 2 500 FCFA ou Annuel 24 000 FCFA via Wave Business · FALL BUSINESS (sans PIN)."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            Spacer(modifier = Modifier.height(10.dp))
-            Button(
-                onClick = onOpenPremium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("open_premium_screen_button")
-            ) {
-                Icon(Icons.Default.WorkspacePremium, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (isPremium) "Gérer mon abonnement" else "Voir les offres Premium")
-            }
         }
 
         NeonGlowCard {
@@ -337,177 +276,166 @@ fun ProfileAndSettingsScreen(
         NeonGlowCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = if (isSignedIn) Icons.Default.CloudDone else Icons.Default.Smartphone,
+                    imageVector = Icons.Default.Smartphone,
                     contentDescription = null,
                     tint = glow.neonAccent
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Sauvegarde & Compte (Optionnel)",
+                    text = "Données locales & confidentialité",
                     style = MaterialTheme.typography.titleMedium
                 )
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = if (isSignedIn) {
-                    "Synchronisation Cloud Google activée via Firebase Firestore."
-                } else {
-                    "Vos conversations, favoris et recherches sont sauvegardés localement sur cet appareil sans compte. Vous pouvez connecter Google à tout moment pour sauvegarder dans le Cloud."
-                },
+                text = "Vos conversations, favoris et recherches sont stockés directement sur cet appareil. Aucun compte ni paiement n'est requis, et aucune clé API Gemini n'est enregistrée dans l'application.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-
-            if (authError != null) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = authError!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-            if (!isSignedIn) {
-                OutlinedButton(
-                    onClick = {
-                        isSigningIn = true
-                        authError = null
-                        onGoogleSignInClicked(
-                            context = context,
-                            credentialManager = credentialManager,
-                            onAuthSuccess = { isSigningIn = false },
-                            onAuthError = { msg ->
-                                isSigningIn = false
-                                authError = msg
-                            },
-                            scope = scope,
-                            onAuthCancelled = { isSigningIn = false }
-                        )
-                    },
-                    enabled = !isSigningIn,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("optional_google_sign_in_button")
-                ) {
-                    if (isSigningIn) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Login,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Connecter Google (Optionnel)")
-                    }
-                }
-            } else {
-                OutlinedButton(
-                    onClick = onSignOut,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("sign_out_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Se déconnecter (Revenir en mode local)")
-                }
-            }
         }
 
         NeonGlowCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Security, contentDescription = null, tint = glow.neonAccent)
+                Icon(Icons.Default.Cloud, contentDescription = null, tint = glow.neonAccent)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Sécurité & Diagnostic IA", style = MaterialTheme.typography.titleMedium)
+                Text("Serveur IA & Diagnostic", style = MaterialTheme.typography.titleMedium)
             }
             Spacer(modifier = Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = Icons.Default.CheckCircle,
+                    imageVector = if (isOnline && proxySnapshot.isConfigured) Icons.Default.CheckCircle else Icons.Default.Warning,
                     contentDescription = null,
-                    tint = if (isOnline && diagnostics.firebaseInitialized && !diagnostics.isConfigPlaceholder) {
-                        glow.neonAccent
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
+                    tint = if (isOnline && proxySnapshot.isConfigured) glow.neonAccent else MaterialTheme.colorScheme.error,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (isOnline) {
-                        if (isSignedIn) {
-                            "Réseau connecté · Cloud Firestore actif · Mode compte"
-                        } else {
-                            "Réseau connecté · Mode local sans inscription actif"
-                        }
-                    } else {
-                        "Hors ligne · En attente de reconnexion"
+                    text = when {
+                        !isOnline -> "Hors ligne · Vérifiez votre connexion Internet"
+                        proxySnapshot.isConfigured -> "Réseau connecté · Serveur intermédiaire configuré"
+                        else -> "Réseau connecté · URL du serveur IA non configurée"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
             Spacer(modifier = Modifier.height(10.dp))
-            val shortSha1 = diagnostics.signingSha1Hex.ifBlank { "Indisponible" }
-            val shortSha256 = diagnostics.signingSha256Hex.ifBlank { "Indisponible" }
-            val sigCompatLabel = when {
-                diagnostics.signingSha1Hex.isBlank() -> "Indisponible"
-                diagnostics.signatureMatchesRegisteredDebug -> "Compatible (Debug enregistré)"
-                diagnostics.isDebugBuild -> "SHA-1 différent du Debug enregistré"
-                else -> "Clé Release distincte (à enregistrer)"
-            }
-            val pkgStatus = if (diagnostics.expectedPackageNameMatch) "OK" else "Écart détecté"
-            val diagSummary = buildString {
-                appendLine("Projet Firebase : ${diagnostics.projectId.ifBlank { "Non défini" }}")
-                appendLine("Package APK : ${diagnostics.packageName.ifBlank { context.packageName }} ($pkgStatus)")
-                appendLine("Build : ${if (diagnostics.isDebugBuild) "Debug" else "Release"}")
-                appendLine("Clé Firebase : ${diagnostics.apiKeyStatus}")
-                appendLine("Fournisseur App Check : ${diagnostics.providerInstalled}")
-                appendLine("Stratégie : ${diagnostics.appCheckStrategyNote}")
-                appendLine("Modèles Gemini : gemini-4-hydrogen / gemini-3.5-flash-lite")
-                appendLine("Clé reCAPTCHA XML : ${if (diagnostics.recaptchaKeyPresent) "Présente (format valide)" else "Absente/Invalide"}")
-                if (diagnostics.isDebugBuild) {
-                    val tokenLabel = buildString {
-                        append(diagnostics.debugTokenSource.label)
-                        if (diagnostics.requiresProcessRestart) {
-                            append(" · redémarrage requis")
+            OutlinedTextField(
+                value = proxyUrlInput,
+                onValueChange = {
+                    proxyUrlInput = it
+                    if (proxyUrlFeedback != null) proxyUrlFeedback = null
+                },
+                label = { Text("URL publique du serveur IA") },
+                placeholder = { Text("https://votre-serveur-yafatou.run.app") },
+                singleLine = true,
+                supportingText = {
+                    Text(
+                        if (BuildConfig.DEBUG) {
+                            "Adresse publique du serveur intermédiaire (pas une clé API). HTTPS requis (HTTP autorisé uniquement pour 10.0.2.2 / localhost en Debug)."
+                        } else {
+                            "Adresse HTTPS publique du serveur intermédiaire (pas une clé API secrète)."
                         }
-                    }
-                    appendLine("Jeton debug : $tokenLabel")
-                    if (diagnostics.debugTokenSource == DebugTokenSource.NONE ||
-                        diagnostics.debugTokenSource == DebugTokenSource.AUTO_GENERATED
-                    ) {
-                        appendLine("Tag Logcat debug : $DEBUG_PROVIDER_LOGCAT_TAG")
-                    }
-                } else {
-                    appendLine("Attestation Release : Play Integrity (natif Android)")
-                }
-                appendLine("Google Play Services : ${diagnostics.playServicesStatus}")
-                appendLine("Signature Firebase : $sigCompatLabel")
-                appendLine("SHA-1 APK : $shortSha1")
-                append("SHA-256 APK : $shortSha256")
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_proxy_url_input")
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    saveAiProxyUrl(context, proxyUrlInput)
+                        .onSuccess { savedUrl ->
+                            proxyUrlInput = savedUrl
+                            val msg = if (savedUrl.isNotEmpty()) {
+                                "URL du serveur IA enregistrée : $savedUrl"
+                            } else {
+                                "URL personnalisée effacée."
+                            }
+                            proxyUrlFeedback = true to msg
+                            healthTestStatus = null
+                        }
+                        .onFailure { err ->
+                            proxyUrlFeedback = false to (err.message ?: "URL du serveur IA invalide.")
+                        }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("save_ai_proxy_url_button")
+            ) {
+                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Enregistrer l'URL du serveur")
             }
+
+            proxyUrlFeedback?.let { (ok, msg) ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_proxy_url_feedback")
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            val diagSummary = buildString {
+                appendLine("Mode : Local sans compte · 100% gratuit")
+                appendLine("Package APK : ${context.packageName}")
+                appendLine("Build : ${if (BuildConfig.DEBUG) "Debug" else "Release"}")
+                appendLine("Serveur IA : ${if (proxySnapshot.isConfigured) "Configuré" else "Non configuré"}")
+                if (proxySnapshot.serverUrl.isNotBlank()) {
+                    appendLine("URL serveur : ${proxySnapshot.serverUrl}")
+                }
+                appendLine(
+                    "Joignabilité : " + when (proxySnapshot.serverReachable) {
+                        true -> "Serveur joint"
+                        false -> "Injoignable"
+                        null -> "Non testé"
+                    }
+                )
+                appendLine(
+                    "Clé Gemini (serveur) : " + when (proxySnapshot.geminiConfiguredOnServer) {
+                        true -> "Configurée côté serveur"
+                        false -> "Absente côté serveur"
+                        null -> "Inconnue"
+                    }
+                )
+                if (proxySnapshot.primaryModel.isNotBlank()) {
+                    appendLine("Modèle principal : ${proxySnapshot.primaryModel}")
+                }
+                if (proxySnapshot.fallbackModel.isNotBlank()) {
+                    appendLine("Modèle secours : ${proxySnapshot.fallbackModel}")
+                }
+                if (proxySnapshot.imageModel.isNotBlank()) {
+                    appendLine("Modèle image : ${proxySnapshot.imageModel}")
+                }
+                if (!proxySnapshot.lastErrorCode.isNullOrBlank()) {
+                    append("Dernière erreur : ${proxySnapshot.lastErrorCode}")
+                } else {
+                    append("Dernière erreur : Aucune")
+                }
+            }
+
             Surface(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, glow.cardBorder),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_proxy_diagnostic_card")
             ) {
                 Text(
                     text = diagSummary,
@@ -516,63 +444,33 @@ fun ProfileAndSettingsScreen(
                     modifier = Modifier.padding(10.dp)
                 )
             }
-            diagnostics.lastInitError?.takeIf { it.isNotBlank() }?.let { initErrorText ->
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = initErrorText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-            diagnostics.lastFailure?.let { failure ->
+
+            proxySnapshot.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
                 Spacer(modifier = Modifier.height(8.dp))
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.errorContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("http_403_diagnostic_card")
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "${failure.title} (${failure.source})",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        Text(
-                            text = "Code : ${failure.cause.code}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        Text(
-                            text = failure.explanation,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        Text(
-                            text = "Action : ${failure.nextSteps}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        Text(
-                            text = "Détail technique : ${failure.technicalSummary}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    }
+                    Text(
+                        text = errMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
                 }
             }
-            probeStatus?.let { (ok, message) ->
+
+            healthTestStatus?.let { (ok, message) ->
                 Spacer(modifier = Modifier.height(8.dp))
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
                     border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_proxy_health_banner")
                 ) {
                     Text(
                         text = message,
@@ -582,6 +480,7 @@ fun ProfileAndSettingsScreen(
                     )
                 }
             }
+
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -589,42 +488,63 @@ fun ProfileAndSettingsScreen(
             ) {
                 OutlinedButton(
                     onClick = {
-                        isProbingAppCheck = true
-                        probeStatus = null
+                        isTestingServer = true
+                        healthTestStatus = null
                         scope.launch {
-                            probeStatus = when (val res = probeAppCheckToken(forceRefresh = true)) {
-                                is AppCheckProbeResult.Success ->
-                                    true to "Jeton App Check validé (${res.provider})."
-                                is AppCheckProbeResult.Failure ->
-                                    false to "${res.report.title} (${res.report.cause.code}). Consultez le bloc diagnostic ci-dessus."
+                            healthTestStatus = when (val res = aiService.checkServerHealth()) {
+                                is AiProxyHealthResult.Ready -> {
+                                    val modelInfo = buildList {
+                                        if (res.primaryModel.isNotBlank()) {
+                                            val st = when (res.primaryAvailable) {
+                                                true -> "OK"
+                                                false -> "indisponible"
+                                                null -> "non vérifié"
+                                            }
+                                            add("${res.primaryModel} ($st)")
+                                        }
+                                        if (res.fallbackModel.isNotBlank()) {
+                                            val st = when (res.fallbackAvailable) {
+                                                true -> "OK"
+                                                false -> "indisponible"
+                                                null -> "non vérifié"
+                                            }
+                                            add("${res.fallbackModel} ($st)")
+                                        }
+                                        if (res.imageModel.isNotBlank()) {
+                                            val st = when (res.imageAvailable) {
+                                                true -> "OK"
+                                                false -> "indisponible"
+                                                null -> "non vérifié"
+                                            }
+                                            add("${res.imageModel} ($st)")
+                                        }
+                                    }.joinToString(", ")
+                                    true to "Serveur IA prêt. Modèles : ${modelInfo.ifBlank { "configurés" }}."
+                                }
+                                is AiProxyHealthResult.NotReady ->
+                                    false to "${res.code} : ${res.message}"
                             }
-                            isProbingAppCheck = false
+                            isTestingServer = false
                         }
                     },
-                    enabled = !isProbingAppCheck,
+                    enabled = !isTestingServer,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
                         .testTag("verify_ai_connection_button")
                 ) {
-                    if (isProbingAppCheck) {
+                    if (isTestingServer) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
-                        Text("Tester App Check")
+                        Text("Tester le serveur IA")
                     }
                 }
                 OutlinedButton(
                     onClick = {
                         val fullReport = buildString {
                             appendLine(diagSummary)
-                            diagnostics.lastInitError?.let { appendLine("Erreur init : $it") }
-                            diagnostics.lastFailure?.let { f ->
-                                appendLine("Dernière erreur (${f.source}) : ${f.title} [${f.cause.code}]")
-                                appendLine("Explication : ${f.explanation}")
-                                appendLine("Action : ${f.nextSteps}")
-                                appendLine("Détail : ${f.technicalSummary}")
-                            }
-                            probeStatus?.let { appendLine("Test App Check : ${it.second}") }
+                            proxySnapshot.lastErrorMessage?.let { appendLine("Détail : $it") }
+                            healthTestStatus?.let { appendLine("Test serveur : ${it.second}") }
                         }
                         copyTextToClipboard(context, "Diagnostic YA FATOU AI", fullReport)
                     },
@@ -633,119 +553,6 @@ fun ProfileAndSettingsScreen(
                         .testTag("copy_diagnostics_button")
                 ) {
                     Text("Copier")
-                }
-            }
-            if (diagnostics.isDebugBuild) {
-                var debugTokenInput by remember { mutableStateOf("") }
-                var debugTokenFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = debugTokenInput,
-                    onValueChange = {
-                        debugTokenInput = it
-                        if (debugTokenFeedback != null) {
-                            debugTokenFeedback = null
-                        }
-                    },
-                    label = { Text("Jeton debug App Check (masqué)") },
-                    placeholder = { Text("Jeton enregistré dans Firebase Console") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    supportingText = {
-                        Text("Visible uniquement en build Debug. Collez l'UUID exact (ni affiché, ni journalisé).")
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("debug_appcheck_token_input")
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                OutlinedButton(
-                    onClick = {
-                        when (val result = saveDebugAppCheckTokenDetailed(context, debugTokenInput)) {
-                            is DebugTokenSaveResult.Success -> {
-                                debugTokenInput = ""
-                                val msg = if (result.requiresRestart) {
-                                    "Jeton debug App Check enregistré et vérifié sur l'appareil (masqué). Appuyez sur « Redémarrer pour activer » pour que Firebase AI Logic l'utilise."
-                                } else {
-                                    "Jeton debug App Check enregistré et vérifié sur l'appareil (masqué)."
-                                }
-                                debugTokenFeedback = true to msg
-                                probeStatus = true to msg
-                            }
-                            is DebugTokenSaveResult.Invalid -> {
-                                debugTokenFeedback = false to result.reason
-                                probeStatus = false to result.reason
-                            }
-                            is DebugTokenSaveResult.Failure -> {
-                                debugTokenFeedback = false to result.reason
-                                probeStatus = false to result.reason
-                            }
-                        }
-                    },
-                    enabled = debugTokenInput.isNotBlank(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("save_debug_appcheck_token_button")
-                ) {
-                    Text("Enregistrer jeton debug")
-                }
-                debugTokenFeedback?.let { (ok, message) ->
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Surface(
-                        shape = MaterialTheme.shapes.small,
-                        color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
-                        border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("debug_token_feedback_banner")
-                    ) {
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-                if (diagnostics.requiresProcessRestart) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            if (onRestartApp != null) {
-                                onRestartApp()
-                            } else {
-                                restartAppProcessForAppCheck(context)
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("restart_app_for_debug_token_button")
-                    ) {
-                        Text("Redémarrer pour activer")
-                    }
-                }
-                if (diagnostics.hasStoredDebugToken) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = {
-                            val cleared = clearStoredDebugAppCheckToken(context)
-                            val msg = if (cleared) {
-                                "Jeton debug App Check et cache effacés. Redémarrez YA FATOU AI pour régénérer un jeton (tag Logcat : $DEBUG_PROVIDER_LOGCAT_TAG) ou saisissez un jeton enregistré."
-                            } else {
-                                "Impossible d'effacer le jeton debug App Check."
-                            }
-                            debugTokenFeedback = cleared to msg
-                            probeStatus = cleared to msg
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("reset_debug_appcheck_button")
-                    ) {
-                        Text("Réinitialiser jeton debug App Check")
-                    }
                 }
             }
         }

@@ -206,272 +206,13 @@ jobs:
           fi
           echo "Verified official debug.keystore SHA-1 and SHA-256 fingerprints."
 
-      - name: Ensure Firebase google-services.json for CI build
-        id: ensure_firebase
-        env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
-          FIREBASE_API_KEY: ${{ secrets.FIREBASE_API_KEY }}
-        run: |
-          python3 - <<'PY'
-          import base64
-          import binascii
-          import json
-          import os
-          import re
-          import sys
+      - name: Set up Node.js for backend proxy tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-          EXPECTED_PACKAGE = "com.aistudio.yafatouai.x9k4mv"
-          EXPECTED_PROJECT = "gen-lang-client-0373461867"
-          EXPECTED_PROJECT_NUMBER = "37163148679"
-          EXPECTED_STORAGE_BUCKET = "gen-lang-client-0373461867.firebasestorage.app"
-          EXPECTED_MOBILE_SDK_APP_ID = "1:37163148679:android:a07182ccbdf8f08fbbdf22"
-          EXPECTED_ANDROID_CLIENT_ID = "37163148679-alckbc7uj4f749na0g3runpg47fl12sl.apps.googleusercontent.com"
-          EXPECTED_ANDROID_CERT_SHA1 = "895efe57cbf715131bd67bcdb87548de11f16d9a"
-          EXPECTED_WEB_CLIENT_ID = "37163148679-1poh9ft78s4aihn2lmc5nn22reo5b23v.apps.googleusercontent.com"
-          TARGET_PATH = "app/google-services.json"
-          API_KEY_RE = re.compile(r"^AIza[0-9A-Za-z_-]{30,}$")
-
-          def fail(msg: str) -> None:
-              print(f"::error::{msg}", file=sys.stderr)
-              sys.exit(1)
-
-          def strip_bom_and_fences(text: str) -> str:
-              cleaned = text.lstrip("\ufeff").strip()
-              if cleaned.startswith("```"):
-                  lines = cleaned.splitlines()
-                  if lines and lines[0].lstrip().startswith("```"):
-                      lines = lines[1:]
-                  if lines and lines[-1].strip() == "```":
-                      lines = lines[:-1]
-                  cleaned = "\n".join(lines).strip()
-              return cleaned
-
-          def is_valid_firebase_api_key(value: str) -> bool:
-              cleaned = strip_bom_and_fences(value)
-              return bool(API_KEY_RE.match(cleaned)) and "placeholder" not in cleaned.lower()
-
-          def build_config_from_api_key(api_key: str) -> dict:
-              clean_key = strip_bom_and_fences(api_key)
-              return {
-                  "project_info": {
-                      "project_number": EXPECTED_PROJECT_NUMBER,
-                      "project_id": EXPECTED_PROJECT,
-                      "storage_bucket": EXPECTED_STORAGE_BUCKET,
-                  },
-                  "client": [
-                      {
-                          "client_info": {
-                              "mobilesdk_app_id": EXPECTED_MOBILE_SDK_APP_ID,
-                              "android_client_info": {
-                                  "package_name": EXPECTED_PACKAGE,
-                              },
-                          },
-                          "oauth_client": [
-                              {
-                                  "client_id": EXPECTED_ANDROID_CLIENT_ID,
-                                  "client_type": 1,
-                                  "android_info": {
-                                      "package_name": EXPECTED_PACKAGE,
-                                      "certificate_hash": EXPECTED_ANDROID_CERT_SHA1,
-                                  },
-                              },
-                              {
-                                  "client_id": EXPECTED_WEB_CLIENT_ID,
-                                  "client_type": 3,
-                              },
-                          ],
-                          "api_key": [
-                              {
-                                  "current_key": clean_key,
-                              }
-                          ],
-                          "services": {
-                              "appinvite_service": {
-                                  "other_platform_oauth_client": [
-                                      {
-                                          "client_id": EXPECTED_WEB_CLIENT_ID,
-                                          "client_type": 3,
-                                      }
-                                  ]
-                              }
-                          },
-                      }
-                  ],
-                  "configuration_version": "1",
-              }
-
-          def try_decode_json_or_b64(raw_value: str, source_name: str):
-              has_bom = raw_value.startswith("\ufeff")
-              cleaned = strip_bom_and_fences(raw_value)
-              if not cleaned:
-                  return None, None, (
-                      f"{source_name} is set (raw_chars={len(raw_value)}), but contains only whitespace/empty lines."
-                  )
-
-              # 1. Try direct JSON object parse
-              try:
-                  obj = json.loads(cleaned)
-                  if not isinstance(obj, dict):
-                      raise ValueError(f"JSON root must be an object {{...}}, got {type(obj).__name__}")
-                  return obj, "raw-json", None
-              except (json.JSONDecodeError, ValueError) as direct_err:
-                  # 2. Fallback: try Base64-encoded JSON object
-                  compact_b64 = re.sub(r"\s+", "", cleaned)
-                  b64_err_msg = None
-                  try:
-                      decoded_bytes = base64.b64decode(compact_b64, validate=True)
-                      decoded_text = strip_bom_and_fences(decoded_bytes.decode("utf-8"))
-                      obj = json.loads(decoded_text)
-                      if not isinstance(obj, dict):
-                          raise ValueError(f"JSON root must be an object {{...}}, got {type(obj).__name__}")
-                      return obj, "base64-json", None
-                  except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as b64_err:
-                      b64_err_msg = f"{type(b64_err).__name__}: {b64_err}"
-
-                  hint = (
-                      "It looks like an API key was pasted into GOOGLE_SERVICES_JSON; move it to secrets.FIREBASE_API_KEY or paste the full JSON."
-                      if cleaned.startswith("AIza")
-                      else "Option A (easiest): set secrets.FIREBASE_API_KEY to your 39-char 'AIza...' Firebase API key and delete/fix GOOGLE_SERVICES_JSON. Option B: paste the complete JSON starting with '{' (or its single-line Base64) into GOOGLE_SERVICES_JSON."
-                  )
-                  direct_err_msg = (
-                      f"{direct_err.msg} (line {direct_err.lineno}, col {direct_err.colno})"
-                      if isinstance(direct_err, json.JSONDecodeError)
-                      else str(direct_err)
-                  )
-                  return None, None, (
-                      f"{source_name} is invalid (raw_chars={len(raw_value)}, trimmed_chars={len(cleaned)}, "
-                      f"has_bom={has_bom}, starts_with_brace={cleaned.startswith('{')}). "
-                      f"Direct JSON parse error: {direct_err_msg}. "
-                      f"Base64 fallback error: {b64_err_msg}. {hint}"
-                  )
-
-          raw_json_secret = os.environ.get("GOOGLE_SERVICES_JSON", "")
-          raw_b64_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
-          raw_api_key_secret = os.environ.get("FIREBASE_API_KEY", "")
-
-          data = None
-          mode = None
-          errors = []
-          ci_generated = True
-
-          if raw_b64_secret.strip():
-              parsed, parsed_mode, err = try_decode_json_or_b64(raw_b64_secret, "secrets.GOOGLE_SERVICES_JSON_BASE64")
-              if parsed is not None:
-                  data, mode = parsed, parsed_mode
-              else:
-                  errors.append(err)
-
-          if data is None and raw_json_secret != "":
-              parsed, parsed_mode, err = try_decode_json_or_b64(raw_json_secret, "secrets.GOOGLE_SERVICES_JSON")
-              if parsed is not None:
-                  data, mode = parsed, parsed_mode
-              else:
-                  errors.append(err)
-
-          if data is None and raw_api_key_secret.strip():
-              if is_valid_firebase_api_key(raw_api_key_secret):
-                  if errors:
-                      print(f"::warning::Ignoring invalid GOOGLE_SERVICES_JSON secret because valid secrets.FIREBASE_API_KEY is configured.")
-                  data = build_config_from_api_key(raw_api_key_secret)
-                  mode = "firebase-api-key-secret"
-              else:
-                  cleaned_key = strip_bom_and_fences(raw_api_key_secret)
-                  errors.append(
-                      f"secrets.FIREBASE_API_KEY is invalid (chars={len(cleaned_key)}, starts_with_AIza={cleaned_key.startswith('AIza')}). "
-                      f"Expected the real 39-character Firebase API key starting with 'AIza'."
-                  )
-
-          if data is None and os.path.isfile(TARGET_PATH) and not errors:
-              with open(TARGET_PATH, "r", encoding="utf-8") as fh:
-                  repo_text = fh.read()
-              parsed, parsed_mode, err = try_decode_json_or_b64(repo_text, "repository app/google-services.json")
-              if parsed is not None:
-                  data, mode = parsed, f"repo-{parsed_mode}"
-                  ci_generated = False
-              else:
-                  errors.append(err)
-
-          if data is None:
-              if errors:
-                  fail(" | ".join(errors))
-              fail(
-                  "Missing Firebase configuration: add secrets.FIREBASE_API_KEY (39-char 'AIza...' key) OR "
-                  "secrets.GOOGLE_SERVICES_JSON (full app/google-services.json content) in GitHub repository settings "
-                  "(Settings -> Secrets and variables -> Actions)."
-              )
-
-          if not isinstance(data, dict):
-              fail("Firebase config root must be a JSON object.")
-
-          project_id = (data.get("project_info") or {}).get("project_id", "")
-          if not project_id or "placeholder" in project_id.lower() or project_id == "remixed-project-id":
-              fail(f"Invalid Firebase project_id '{project_id}'. Expected real project '{EXPECTED_PROJECT}'.")
-          if project_id != EXPECTED_PROJECT:
-              fail(f"Firebase project_id mismatch: found '{project_id}', expected '{EXPECTED_PROJECT}'.")
-
-          clients = data.get("client") or []
-          matching_client = next(
-              (
-                  c for c in clients
-                  if ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name") == EXPECTED_PACKAGE
-              ),
-              None,
-          )
-          if matching_client is None:
-              found_pkgs = [
-                  ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name")
-                  for c in clients
-              ]
-              fail(f"Firebase config is missing Android package '{EXPECTED_PACKAGE}'. Found packages: {found_pkgs}.")
-
-          api_keys = [k.get("current_key", "") for k in (matching_client.get("api_key") or [])]
-          if not any(is_valid_firebase_api_key(k) for k in api_keys):
-              fail(f"Firebase config for '{EXPECTED_PACKAGE}' has missing, placeholder, or malformed API key (expected 'AIza...').")
-
-          # Check firebase_applet_config.xml for real firestore_database_id & recaptcha_site_key
-          import xml.etree.ElementTree as ET
-          APPLET_XML = "app/src/main/res/values/firebase_applet_config.xml"
-          if not os.path.isfile(APPLET_XML):
-              fail(f"Missing required Firebase resource file: {APPLET_XML}.")
-          xml_root = ET.parse(APPLET_XML).getroot()
-          xml_strings = {el.attrib.get("name"): (el.text or "").strip() for el in xml_root.findall("string")}
-          db_id = xml_strings.get("firestore_database_id", "")
-          recaptcha_key = xml_strings.get("recaptcha_site_key", "")
-          if not db_id or "placeholder" in db_id.lower():
-              fail(f"Invalid or missing firestore_database_id in {APPLET_XML}.")
-          if len(recaptcha_key) < 20 or "placeholder" in recaptcha_key.lower() or "YOUR_RECAPTCHA" in recaptcha_key.upper():
-              fail(f"Invalid or missing recaptcha_site_key in {APPLET_XML}. Release uses Play Integrity, but XML config validation expects a valid entry.")
-
-          # Warn if the active debug signing SHA-1 is not registered in oauth_client
-          debug_sha1_norm = os.environ.get("DEBUG_SIGNING_SHA1", "").replace(":", "").strip().lower()
-          registered_hashes = {
-              (oc.get("android_info") or {}).get("certificate_hash", "").replace(":", "").strip().lower()
-              for oc in (matching_client.get("oauth_client") or [])
-              if oc.get("client_type") == 1
-          }
-          if debug_sha1_norm and debug_sha1_norm not in registered_hashes:
-              fail(
-                  f"Debug keystore SHA-1 ({debug_sha1_norm}) is NOT listed in oauth_client for "
-                  f"{EXPECTED_PACKAGE} in app/google-services.json (found: {sorted(registered_hashes)})."
-              )
-
-          os.makedirs(os.path.dirname(TARGET_PATH), exist_ok=True)
-          with open(TARGET_PATH, "w", encoding="utf-8") as out:
-              json.dump(data, out, indent=2)
-              out.write("\n")
-
-          github_output = os.environ.get("GITHUB_OUTPUT")
-          if github_output:
-              with open(github_output, "a", encoding="utf-8") as gh_out:
-                  gh_out.write(f"ci_generated={'true' if ci_generated else 'false'}\n")
-
-          print(
-              f"Validated real Firebase configuration ({mode}): "
-              f"project_id={project_id}, package={EXPECTED_PACKAGE}, clients={len(clients)}, "
-              f"registered_sha1_count={len(registered_hashes)}, recaptcha_key_ok=True."
-          )
-          PY
+      - name: Run backend proxy tests
+        run: node --test backend/test/proxy.test.js
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -481,7 +222,7 @@ jobs:
 
       - name: Verify Release compilation and lint checks
         env:
-          PAYMENT_BACKEND_URL: ${{ secrets.PAYMENT_BACKEND_URL }}
+          AI_PROXY_URL: ${{ secrets.AI_PROXY_URL }}
         run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon --stacktrace --info
 
       - name: Assemble installable Debug APK
@@ -556,7 +297,7 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          PAYMENT_BACKEND_URL: ${{ secrets.PAYMENT_BACKEND_URL }}
+          AI_PROXY_URL: ${{ secrets.AI_PROXY_URL }}
         run: |
           set -euo pipefail
           if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"; then
@@ -572,11 +313,7 @@ jobs:
           REL_SHA1=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}' | tr -d '[:space:]')
           REL_SHA256=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d '[:space:]')
           echo "Release keystore SHA-1: ${REL_SHA1:-<unknown>}"
-          echo "Release keystore SHA-256 (required for Play Integrity): ${REL_SHA256:-<unknown>}"
-          REL_SHA1_NORM=$(echo "${REL_SHA1:-}" | tr -d ':' | tr '[:upper:]' '[:lower:]')
-          if [ -n "$REL_SHA1_NORM" ] && ! grep -qi "$REL_SHA1_NORM" app/google-services.json; then
-            echo "::warning::Release keystore SHA-1 (${REL_SHA1}) is NOT registered in app/google-services.json. Add this SHA-1 AND SHA-256 (${REL_SHA256}) in Firebase Console (Project Settings + App Check / Play Integrity) so Gemini & Google Sign-In work on all users' phones!"
-          fi
+          echo "Release keystore SHA-256: ${REL_SHA256:-<unknown>}"
           KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks" ./gradlew :app:assembleRelease --no-daemon --stacktrace --info
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           APKSIGNER="$SDK_DIR/build-tools/36.0.0/apksigner"
@@ -614,7 +351,3 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30
           if-no-files-found: error
-
-      - name: Clean up CI-generated google-services.json
-        if: always() && steps.ensure_firebase.outputs.ci_generated == 'true'
-        run: rm -f app/google-services.json

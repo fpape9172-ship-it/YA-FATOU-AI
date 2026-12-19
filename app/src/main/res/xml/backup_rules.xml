@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Allowlist only Room databases and DataStore preferences; sharedpref (incl. App Check debug tokens) is excluded by default. -->
+    <!-- Backup Room local history database and DataStore user preferences only. -->
     <include domain="database" path="." />
     <include domain="file" path="datastore/" />
 </full-backup-content>

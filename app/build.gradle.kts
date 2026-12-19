@@ -1,4 +1,3 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import java.io.File
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -14,7 +13,6 @@ plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
 }
 
 android {
@@ -30,13 +28,13 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-    val rawPaymentBackendUrl = System.getenv("PAYMENT_BACKEND_URL")?.trim()
+    val rawAiProxyUrl = System.getenv("AI_PROXY_URL")?.trim()
       ?: rootProject.file(".env").takeIf { it.exists() }?.readLines()
-        ?.firstOrNull { it.trimStart().startsWith("PAYMENT_BACKEND_URL=") }
+        ?.firstOrNull { it.trimStart().startsWith("AI_PROXY_URL=") }
         ?.substringAfter("=")?.trim()?.trim('"')
       ?: ""
-    val escapedPaymentBackendUrl = rawPaymentBackendUrl.replace("\\", "\\\\").replace("\"", "\\\"")
-    buildConfigField("String", "PAYMENT_BACKEND_URL", "\"$escapedPaymentBackendUrl\"")
+    val escapedAiProxyUrl = rawAiProxyUrl.replace("\\", "\\\\").replace("\"", "\\\"")
+    buildConfigField("String", "AI_PROXY_URL", "\"$escapedAiProxyUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -92,10 +90,7 @@ android {
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
-  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
-
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
 abstract class VerifyOfficialDebugKeystoreTask : DefaultTask() {
   @get:Internal
@@ -187,7 +182,6 @@ tasks.matching { it.name == "preDebugBuild" }.configureEach {
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
-  implementation(platform(libs.firebase.bom))
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
   // implementation(libs.androidx.camera.camera2)
@@ -210,16 +204,6 @@ dependencies {
   implementation(libs.androidx.room.runtime)
   implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
-  implementation(libs.firebase.ai)
-  implementation(libs.firebase.firestore)
-
-  implementation(libs.firebase.auth)
-  implementation(libs.androidx.credentials)
-  implementation(libs.androidx.credentials.play.services)
-  implementation(libs.googleid)
-  implementation(libs.firebase.appcheck.playintegrity)
-  // implementation(libs.firebase.appcheck.recaptcha) // Unused: Release uses Play Integrity exclusively.
-  debugImplementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   // implementation(libs.logging.interceptor)

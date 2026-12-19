@@ -116,10 +116,7 @@ fun ChatScreen(
     onStopSpeak: () -> Unit,
     onSaveFavorite: (String, String) -> Unit,
     onRetryReset: () -> Unit,
-    onRetryLastTurn: (() -> Unit)? = null,
-    isPremiumActive: Boolean = false,
-    freeChatRemaining: Int? = null,
-    onOpenPremium: () -> Unit = {}
+    onRetryLastTurn: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -266,44 +263,19 @@ fun ChatScreen(
             FilterChip(
                 selected = reasoningMode == ReasoningMode.DEEP,
                 onClick = {
-                    val next = when (reasoningMode) {
+                    reasoningMode = when (reasoningMode) {
                         ReasoningMode.BALANCED -> ReasoningMode.DEEP
                         ReasoningMode.DEEP -> ReasoningMode.FAST
                         ReasoningMode.FAST -> ReasoningMode.BALANCED
                     }
-                    if (next == ReasoningMode.DEEP && !isPremiumActive) {
-                        Toast.makeText(
-                            context,
-                            "Le mode Approfondi est réservé à YA FATOU AI Premium.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        reasoningMode = ReasoningMode.FAST
-                        onOpenPremium()
-                    } else {
-                        reasoningMode = next
-                    }
                 },
                 label = {
-                    Text(
-                        if (!isPremiumActive && reasoningMode == ReasoningMode.DEEP) {
-                            "Mode: Équilibré"
-                        } else {
-                            "Mode: ${reasoningMode.label}"
-                        }
-                    )
+                    Text("Mode: ${reasoningMode.label}")
                 },
                 leadingIcon = {
                     Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
             )
-            if (!isPremiumActive && freeChatRemaining != null) {
-                FilterChip(
-                    selected = false,
-                    onClick = onOpenPremium,
-                    label = { Text("$freeChatRemaining msg/j · Premium") },
-                    modifier = Modifier.testTag("chat_quota_premium_chip")
-                )
-            }
             if (activeConversationId != null) {
                 TextButton(
                     onClick = {

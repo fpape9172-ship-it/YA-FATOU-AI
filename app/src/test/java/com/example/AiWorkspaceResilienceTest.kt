@@ -6,15 +6,11 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import androidx.test.core.app.ApplicationProvider
-import com.example.core.AppCheckDiagnostics
-import com.example.core.AppCheckRuntimeState
-import com.example.core.FreeQuotaStore
-import com.example.core.Http403Cause
+import com.example.core.AiProxyErrorCode
+import com.example.core.AiProxyException
+import com.example.core.AiProxyHealthResult
+import com.example.core.AiProxyRuntimeState
 import com.example.core.NetworkMonitor
-import com.example.core.QuotaFeature
-import com.example.core.classifyFirebaseFailure
-import com.example.core.configureAppCheck
-import com.example.core.resetAppCheckProcessStateForTest
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
@@ -29,8 +25,6 @@ import com.example.model.ReasoningMode
 import com.example.model.SearchHistoryEntry
 import com.example.model.UserProfile
 import com.example.viewmodel.AiWorkspaceViewModel
-import com.google.firebase.FirebaseApp
-import com.google.firebase.ai.type.UnknownException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
@@ -42,6 +36,11 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,8 +54,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
+import java.io.ByteArrayOutputStream
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Base64
 import javax.net.ssl.SSLException
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -69,13 +70,8 @@ class AiWorkspaceResilienceTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
+        AiProxyRuntimeState.resetForTest()
         val context = ApplicationProvider.getApplicationContext<Context>()
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
-        }
-        resetAppCheckProcessStateForTest()
-        configureAppCheck(context, null)
-        AppCheckRuntimeState.clearLastFailure()
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val shadowCm = Shadows.shadowOf(cm)
         @Suppress("DEPRECATION")
@@ -100,13 +96,23 @@ class AiWorkspaceResilienceTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
-        resetAppCheckProcessStateForTest()
+        AiProxyRuntimeState.resetForTest()
     }
 
-    private fun makeUnknownException(cause: Throwable): UnknownException =
-        UnknownException::class.java
-            .getDeclaredConstructor(String::class.java, Throwable::class.java)
-            .newInstance("Something unexpected happened.", cause)
+    private fun mockHttpClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =
+        OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val (code, body) = handler(req)
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code in 200..299) "OK" else "ERR")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
 
     private fun createViewModel(
         aiService: YaFatouAiService,
@@ -127,7 +133,7 @@ class AiWorkspaceResilienceTest {
         private val failAppendMessage: Boolean = false,
         private val failSearchHistory: Boolean = false
     ) : UserDataRepository {
-        override val isCloudBacked: Boolean = true
+        override val isCloudBacked: Boolean = false
         val savedMessages = mutableListOf<Pair<String, String>>()
 
         override fun observeUserProfile(): Flow<UserProfile?> = flowOf(null)
@@ -151,7 +157,7 @@ class AiWorkspaceResilienceTest {
             lastPreview: String,
             webSearchEnabled: Boolean
         ): Result<String> = if (failCreateConversation) {
-            Result.failure(IllegalStateException("PERMISSION_DENIED: Firestore unavailable"))
+            Result.failure(IllegalStateException("SQLite unavailable"))
         } else {
             Result.success("conv-test-1")
         }
@@ -167,7 +173,7 @@ class AiWorkspaceResilienceTest {
             sourcesSummary: String?,
             newTitleIfFirst: String?
         ): Result<String> = if (failAppendMessage) {
-            Result.failure(IllegalStateException("UNAVAILABLE: Firestore write failed"))
+            Result.failure(IllegalStateException("Local write failed"))
         } else {
             savedMessages += role to content
             Result.success("msg-${savedMessages.size}")
@@ -189,7 +195,7 @@ class AiWorkspaceResilienceTest {
             summary: String,
             space: AiSpace
         ): Result<String> = if (failSearchHistory) {
-            Result.failure(IllegalStateException("Firestore search history error"))
+            Result.failure(IllegalStateException("Local search history error"))
         } else {
             Result.success("search-1")
         }
@@ -229,13 +235,106 @@ class AiWorkspaceResilienceTest {
     }
 
     @Test
-    fun http403DebugTokenUnregisteredSurfacesExactCodeWithoutConsumingQuota() = runTest {
+    fun proxyServiceHandlesChatGenerateImageAndHealthRoundTrips() = runTest {
+        val sampleBmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        sampleBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        val pngB64 = Base64.getEncoder().encodeToString(out.toByteArray())
+        sampleBmp.recycle()
+
+        val client = mockHttpClient { req ->
+            when (req.url.encodedPath) {
+                "/health" -> 200 to """{"ok":true,"geminiConfigured":true,"primaryModel":"gemini-3.8-flash","fallbackModel":"gemini-3.5-flash-lite","imageModel":"gemini-nano-banana-2.1"}"""
+                "/api/ai/models" -> 200 to """{"primaryAvailable":true,"fallbackAvailable":true,"imageAvailable":true}"""
+                "/api/ai/chat" -> 200 to """{"text":"Bonjour depuis le proxy !","model":"gemini-3.8-flash"}"""
+                "/api/ai/generate" -> 200 to """{"text":"Résumé généré","model":"gemini-3.8-flash"}"""
+                "/api/ai/image" -> 200 to """{"imageBase64":"$pngB64","mimeType":"image/png","model":"gemini-nano-banana-2.1"}"""
+                else -> 404 to """{"error":"NOT_FOUND","message":"Route absente"}"""
+            }
+        }
+        val service = YaFatouAiService(baseUrlProvider = { "https://proxy.example.com" }, client = client)
+
+        val health = service.checkServerHealth()
+        assertTrue(health is AiProxyHealthResult.Ready)
+        assertEquals("gemini-3.8-flash", (health as AiProxyHealthResult.Ready).primaryModel)
+
+        val chatReply = service.streamChatTurn(
+            historyMessages = emptyList(),
+            userText = "Salut",
+            attachment = null,
+            webContext = null,
+            space = AiSpace.CHAT,
+            language = "fr",
+            reasoningMode = ReasoningMode.BALANCED,
+            onStreamChunk = {}
+        )
+        assertEquals("Bonjour depuis le proxy !", chatReply)
+
+        val genReply = service.streamSinglePrompt("Résume", null, ReasoningMode.FAST) {}
+        assertEquals("Résumé généré", genReply)
+
+        val img = service.generateImage("Soleil à Dakar")
+        assertTrue(img != null)
+        img?.recycle()
+    }
+
+    @Test
+    fun proxyServiceMaps503_403_404_429_504AndEmptyResponsesClearly() = runTest {
+        val cases = listOf(
+            503 to """{"error":"GEMINI_NOT_CONFIGURED","message":"Clé serveur absente"}""" to AiProxyErrorCode.GEMINI_NOT_CONFIGURED.code,
+            403 to """{"error":"GEMINI_AUTH_ERROR","message":"Clé refusée"}""" to AiProxyErrorCode.GEMINI_AUTH_ERROR.code,
+            404 to """{"error":"MODEL_NOT_FOUND","message":"Modèle introuvable"}""" to AiProxyErrorCode.MODEL_NOT_FOUND.code,
+            429 to """{"error":"RATE_LIMITED","message":"Trop de requêtes"}""" to AiProxyErrorCode.RATE_LIMITED.code,
+            504 to """{"error":"UPSTREAM_TIMEOUT","message":"Délai dépassé"}""" to AiProxyErrorCode.UPSTREAM_TIMEOUT.code
+        )
+        for ((statusAndBody, expectedCode) in cases) {
+            val (status, body) = statusAndBody
+            val svc = YaFatouAiService(
+                baseUrlProvider = { "https://proxy.example.com" },
+                client = mockHttpClient { status to body }
+            )
+            val err = runCatching {
+                svc.streamChatTurn(emptyList(), "Test", null, null, AiSpace.CHAT, "fr", ReasoningMode.FAST) {}
+            }.exceptionOrNull()
+            assertTrue("Expected AiProxyException for HTTP $status", err is AiProxyException)
+            assertEquals(expectedCode, (err as AiProxyException).code)
+            assertEquals(status, err.httpStatus)
+        }
+
+        val emptySvc = YaFatouAiService(
+            baseUrlProvider = { "https://proxy.example.com" },
+            client = mockHttpClient { 200 to """{"text":"   ","model":"gemini-3.8-flash"}""" }
+        )
+        val emptyErr = runCatching {
+            emptySvc.streamChatTurn(emptyList(), "Test", null, null, AiSpace.CHAT, "fr", ReasoningMode.FAST) {}
+        }.exceptionOrNull()
+        assertTrue(emptyErr is AiProxyException)
+        assertEquals(AiProxyErrorCode.EMPTY_RESPONSE.code, (emptyErr as AiProxyException).code)
+    }
+
+    @Test
+    fun proxyHealthReportsGeminiNotConfiguredOnServer() = runTest {
+        val svc = YaFatouAiService(
+            baseUrlProvider = { "https://proxy.example.com" },
+            client = mockHttpClient {
+                200 to """{"ok":true,"geminiConfigured":false,"primaryModel":"gemini-3.8-flash"}"""
+            }
+        )
+        val res = svc.checkServerHealth()
+        assertTrue(res is AiProxyHealthResult.NotReady)
+        assertEquals(AiProxyErrorCode.GEMINI_NOT_CONFIGURED.code, (res as AiProxyHealthResult.NotReady).code)
+    }
+
+    @Test
+    fun proxyErrorRedactsSecretsAndUpdatesRuntimeState() = runTest {
         val fakeKey = "AIza" + "M".repeat(35)
         val repo = FakeUserDataRepository()
         val ai = FakeAiService(
             chatBehavior = {
-                throw makeUnknownException(
-                    IllegalStateException("HTTP 403 Firebase App Check token is invalid. key=$fakeKey")
+                throw AiProxyException(
+                    code = AiProxyErrorCode.GEMINI_AUTH_ERROR.code,
+                    httpStatus = 403,
+                    message = "Clé refusée key=$fakeKey"
                 )
             }
         )
@@ -260,44 +359,17 @@ class AiWorkspaceResilienceTest {
         val state = vm.chatStreamState.value
         assertTrue("Expected Error state, got: $state", state is AiStreamState.Error)
         val msg = (state as AiStreamState.Error).message
-        assertTrue("Unexpected error message: $msg", msg.contains("APP_CHECK_DEBUG_TOKEN_UNREGISTERED"))
+        assertTrue("Unexpected error message: $msg", msg.contains("GEMINI_AUTH_ERROR"))
         assertFalse(msg.contains(fakeKey))
         assertTrue("Key was not masked in: $msg", msg.contains("[CLÉ_MASQUÉE]"))
-        assertEquals(
-            Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
-            AppCheckRuntimeState.getSnapshot().lastFailure?.cause
-        )
+        assertEquals(AiProxyErrorCode.GEMINI_AUTH_ERROR.code, AiProxyRuntimeState.getSnapshot().lastErrorCode)
     }
 
     @Test
-    fun http403PlayIntegrityRejectedOnReleaseSurfacesExactCode() {
-        val releaseDiag = AppCheckDiagnostics(
-            firebaseInitialized = true,
-            projectId = "gen-lang-client-0373461867",
-            packageName = "com.aistudio.yafatouai.x9k4mv",
-            expectedPackageNameMatch = true,
-            providerInstalled = "Play Integrity",
-            playServicesAvailable = true,
-            playServicesStatus = "Disponible et à jour",
-            isDebugBuild = false,
-            signingSha1Hex = "89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A",
-            signatureMatchesRegisteredDebug = true
-        )
-        val report = classifyFirebaseFailure(
-            error = makeUnknownException(IllegalStateException("HTTP 403 App attestation failed")),
-            diag = releaseDiag,
-            source = "Chat Gemini"
-        )
-        assertEquals(Http403Cause.APP_CHECK_PLAY_INTEGRITY_REJECTED, report.cause)
-        assertTrue(report.nextSteps.contains("Play Integrity"))
-        assertTrue(report.nextSteps.contains("SHA-256"))
-    }
-
-    @Test
-    fun networkDnsAndSslErrorsSurfaceClearFrenchMessagesWithoutConsumingQuota() = runTest {
+    fun networkDnsAndSslErrorsSurfaceClearFrenchMessages() = runTest {
         val repo = FakeUserDataRepository()
         val dnsVm = createViewModel(
-            aiService = FakeAiService(chatBehavior = { throw makeUnknownException(UnknownHostException("offline")) }),
+            aiService = FakeAiService(chatBehavior = { throw UnknownHostException("offline") }),
             repository = repo
         )
         var dnsSuccess = false
@@ -307,11 +379,10 @@ class AiWorkspaceResilienceTest {
         )
         advanceUntilIdle()
         assertFalse(dnsSuccess)
-        val dnsState = dnsVm.chatStreamState.value
-        assertTrue("Expected DNS error, got: $dnsState", (dnsState as AiStreamState.Error).message.contains("DNS", ignoreCase = true))
+        assertTrue((dnsVm.chatStreamState.value as AiStreamState.Error).message.contains("DNS", ignoreCase = true))
 
         val sslVm = createViewModel(
-            aiService = FakeAiService(chatBehavior = { throw makeUnknownException(SSLException("cert error")) }),
+            aiService = FakeAiService(chatBehavior = { throw SSLException("cert error") }),
             repository = repo
         )
         var sslSuccess = false
@@ -321,12 +392,11 @@ class AiWorkspaceResilienceTest {
         )
         advanceUntilIdle()
         assertFalse(sslSuccess)
-        val sslState = sslVm.chatStreamState.value
-        assertTrue("Expected SSL error, got: $sslState", (sslState as AiStreamState.Error).message.contains("SSL", ignoreCase = true))
+        assertTrue((sslVm.chatStreamState.value as AiStreamState.Error).message.contains("SSL", ignoreCase = true))
     }
 
     @Test
-    fun emptyGeminiReplyShowsExplicitErrorAndNeverConsumesQuotaOrSavesModelMessage() = runTest {
+    fun emptyGeminiReplyShowsExplicitErrorAndNeverSavesModelMessage() = runTest {
         val repo = FakeUserDataRepository()
         val vm = createViewModel(
             aiService = FakeAiService(chatBehavior = { "   " }),
@@ -342,75 +412,44 @@ class AiWorkspaceResilienceTest {
         assertFalse(successCalled)
         val blankState = vm.chatStreamState.value
         assertTrue("Expected blank reply error, got: $blankState", blankState is AiStreamState.Error)
-        assertTrue(
-            "Unexpected blank reply message: ${(blankState as AiStreamState.Error).message}",
-            blankState.message.contains("aucun texte", ignoreCase = true)
-        )
+        assertTrue((blankState as AiStreamState.Error).message.contains("aucun texte", ignoreCase = true))
         assertTrue(repo.savedMessages.none { it.first == "model" })
     }
 
     @Test
-    fun timeoutExceptionSurfacesTimeoutErrorAndNeverConsumesQuota() = runTest {
+    fun timeoutExceptionsSurfaceClearTimeoutMessages() = runTest {
         val repo = FakeUserDataRepository()
-        val vm = createViewModel(
-            aiService = FakeAiService(
-                chatBehavior = {
-                    withTimeout(1L) {
-                        throw makeUnknownException(SocketTimeoutException("Read timed out"))
-                    }
-                }
-            ),
+        val sockVm = createViewModel(
+            aiService = FakeAiService(chatBehavior = { throw SocketTimeoutException("Read timed out") }),
             repository = repo
         )
-        var successCalled = false
-        vm.sendChatTurn(
-            null, emptyList(), "Longue question", null, false, false, "fr", ReasoningMode.DEEP, {},
-            onSuccess = { successCalled = true }
-        )
+        sockVm.sendChatTurn(null, emptyList(), "Longue question", null, false, false, "fr", ReasoningMode.DEEP, {})
         advanceUntilIdle()
+        val sockMsg = (sockVm.chatStreamState.value as AiStreamState.Error).message
+        assertTrue(sockMsg.contains("expiré", ignoreCase = true) || sockMsg.contains("trop de temps", ignoreCase = true))
 
-        assertFalse(successCalled)
-        val state = vm.chatStreamState.value
-        assertTrue(state is AiStreamState.Error)
-        val msg = (state as AiStreamState.Error).message
-        assertTrue(
-            "Unexpected timeout message: $msg",
-            msg.contains("expiré", ignoreCase = true) || msg.contains("trop de temps", ignoreCase = true)
-        )
-    }
-
-    @Test
-    fun timeoutCancellationExceptionSpecificallySurfacesTimeoutMessage() = runTest {
-        val repo = FakeUserDataRepository()
         val timeoutErr = runCatching {
             withTimeout(0L) { kotlinx.coroutines.delay(50L) }
         }.exceptionOrNull() as TimeoutCancellationException
-
         val vm = createViewModel(
             aiService = FakeAiService(chatBehavior = { throw timeoutErr }),
             repository = repo
         )
-        var successCalled = false
-        vm.sendChatTurn(
-            null, emptyList(), "Timeout", null, false, false, "fr", ReasoningMode.BALANCED, {},
-            onSuccess = { successCalled = true }
-        )
+        vm.sendChatTurn(null, emptyList(), "Timeout", null, false, false, "fr", ReasoningMode.BALANCED, {})
         advanceUntilIdle()
-
-        assertFalse(successCalled)
-        val timeoutState = vm.chatStreamState.value
-        assertTrue("Unexpected timeout message: $timeoutState", (timeoutState as AiStreamState.Error).message.contains("trop de temps", ignoreCase = true))
+        val msg = (vm.chatStreamState.value as AiStreamState.Error).message
+        assertTrue(msg.contains("expiré", ignoreCase = true) || msg.contains("trop de temps", ignoreCase = true))
     }
 
     @Test
-    fun firestoreCreateAndAppendFailuresNeverBlockGeminiReply() = runTest {
+    fun localHistoryWriteFailuresNeverBlockGeminiReply() = runTest {
         val failingRepo = FakeUserDataRepository(
             failCreateConversation = true,
             failAppendMessage = true,
             failSearchHistory = true
         )
         val vm = createViewModel(
-            aiService = FakeAiService(chatBehavior = { "Bonjour ! Gemini a répondu malgré l'erreur Firestore." }),
+            aiService = FakeAiService(chatBehavior = { "Bonjour ! Réponse reçue malgré l'erreur locale." }),
             repository = failingRepo
         )
         var successCalled = false
@@ -421,53 +460,9 @@ class AiWorkspaceResilienceTest {
         advanceUntilIdle()
 
         val state = vm.chatStreamState.value
-        assertTrue("Expected success despite Firestore failure, got: $state", successCalled)
+        assertTrue("Expected success despite local failure, got: $state", successCalled)
         assertTrue("Expected Success state, got: $state", state is AiStreamState.Success)
-        assertEquals(
-            "Bonjour ! Gemini a répondu malgré l'erreur Firestore.",
-            (state as AiStreamState.Success).text
-        )
-        assertEquals("Chat Gemini", AppCheckRuntimeState.getSnapshot().lastSuccessSource)
-    }
-
-    @Test
-    fun firestoreAppendFailureWithExistingConversationStillDeliversGeminiReply() = runTest {
-        val failingAppendRepo = FakeUserDataRepository(
-            failCreateConversation = false,
-            failAppendMessage = true
-        )
-        val vm = createViewModel(
-            aiService = FakeAiService(chatBehavior = { "Réponse IA complète." }),
-            repository = failingAppendRepo
-        )
-        var successCalled = false
-        vm.sendChatTurn(
-            existingConversationId = "conv-existing",
-            history = emptyList(),
-            userInput = "Question",
-            attachment = null,
-            useWebSearch = false,
-            autoReadAloud = false,
-            language = "fr",
-            reasoningMode = ReasoningMode.FAST,
-            onConversationCreated = {},
-            onSuccess = { successCalled = true }
-        )
-        advanceUntilIdle()
-
-        val state = vm.chatStreamState.value
-        assertTrue("Expected success despite append failure, got: $state", successCalled)
-        assertEquals("Réponse IA complète.", (state as AiStreamState.Success).text)
-    }
-
-    @Test
-    fun guestUserHasDailyFreeQuotaWithoutSignInAndFailedTurnsDoNotDecrementIt() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val quota = FreeQuotaStore(context)
-        val before = quota.getSnapshot(QuotaFeature.CHAT)
-        assertTrue(quota.canUse(QuotaFeature.CHAT, isPremiumActive = false))
-        assertEquals(com.example.model.SubscriptionCatalog.FREE_DAILY_CHAT_LIMIT, before.limit)
-        // Only successful turns call recordUse — verify reading snapshot does not consume quota
-        assertEquals(before.used, quota.getSnapshot(QuotaFeature.CHAT).used)
+        assertEquals("Bonjour ! Réponse reçue malgré l'erreur locale.", (state as AiStreamState.Success).text)
+        assertEquals("Chat Gemini", AiProxyRuntimeState.getSnapshot().lastSuccessSource)
     }
 }

@@ -12,7 +12,6 @@ import com.example.model.Conversation
 import com.example.model.FavoriteItem
 import com.example.model.SearchHistoryEntry
 import com.example.model.UserProfile
-import com.google.firebase.Timestamp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -122,8 +121,8 @@ class LocalUserDataRepository(
                     lastPreview = row.lastPreview,
                     webSearchEnabled = row.webSearchEnabled,
                     messageCount = row.messageCount,
-                    createdAt = Timestamp(row.createdAtMs / 1000L, 0),
-                    updatedAt = Timestamp(row.updatedAtMs / 1000L, 0)
+                    createdAtMs = row.createdAtMs,
+                    updatedAtMs = row.updatedAtMs
                 )
             }
         }
@@ -141,7 +140,7 @@ class LocalUserDataRepository(
                     attachmentMime = row.attachmentMime,
                     webGrounded = row.webGrounded,
                     sourcesSummary = row.sourcesSummary,
-                    createdAt = Timestamp(row.createdAtMs / 1000L, 0)
+                    createdAtMs = row.createdAtMs
                 )
             }
         }
@@ -242,7 +241,7 @@ class LocalUserDataRepository(
                     content = row.content,
                     space = row.space,
                     tags = row.tagsCsv.split(',').map { it.trim() }.filter { it.isNotBlank() },
-                    createdAt = Timestamp(row.createdAtMs / 1000L, 0)
+                    createdAtMs = row.createdAtMs
                 )
             }
         }
@@ -289,7 +288,7 @@ class LocalUserDataRepository(
                     query = row.query,
                     summary = row.summary,
                     space = row.space,
-                    createdAt = Timestamp(row.createdAtMs / 1000L, 0)
+                    createdAtMs = row.createdAtMs
                 )
             }
         }
@@ -324,119 +323,4 @@ class LocalUserDataRepository(
     } catch (e: Exception) {
         Result.failure(e)
     }
-}
-
-class CloudUserDataRepository(
-    private val firestoreRepository: FirestoreRepository,
-    private val userId: String,
-    private val initialDisplayName: String?,
-    private val initialEmail: String?
-) : UserDataRepository {
-    override val isCloudBacked: Boolean = true
-
-    override fun observeUserProfile(): Flow<UserProfile?> =
-        firestoreRepository.observeUserProfile(userId)
-
-    override suspend fun ensureInitialized(): Result<Unit> =
-        firestoreRepository.ensureUserProfile(userId, initialDisplayName, initialEmail)
-
-    override suspend fun updateUserProfile(
-        displayName: String,
-        language: String,
-        schoolLevel: String,
-        themeMode: String,
-        webSearchDefault: Boolean,
-        autoReadAloud: Boolean,
-        reasoningMode: String
-    ): Result<Unit> = firestoreRepository.updateUserProfile(
-        userId = userId,
-        displayName = displayName,
-        language = language,
-        schoolLevel = schoolLevel,
-        themeMode = themeMode,
-        webSearchDefault = webSearchDefault,
-        autoReadAloud = autoReadAloud,
-        reasoningMode = reasoningMode
-    )
-
-    override fun observeConversations(): Flow<List<Conversation>> =
-        firestoreRepository.observeConversations(userId)
-
-    override fun observeMessages(conversationId: String): Flow<List<ChatMessage>> =
-        firestoreRepository.observeMessages(userId, conversationId)
-
-    override suspend fun createConversation(
-        title: String,
-        space: AiSpace,
-        lastPreview: String,
-        webSearchEnabled: Boolean
-    ): Result<String> = firestoreRepository.createConversation(
-        userId = userId,
-        title = title,
-        space = space,
-        lastPreview = lastPreview,
-        webSearchEnabled = webSearchEnabled
-    )
-
-    override suspend fun appendMessage(
-        conversationId: String,
-        role: String,
-        content: String,
-        space: AiSpace,
-        attachmentLabel: String?,
-        attachmentMime: String?,
-        webGrounded: Boolean,
-        sourcesSummary: String?,
-        newTitleIfFirst: String?
-    ): Result<String> = firestoreRepository.appendMessage(
-        userId = userId,
-        conversationId = conversationId,
-        role = role,
-        content = content,
-        space = space,
-        attachmentLabel = attachmentLabel,
-        attachmentMime = attachmentMime,
-        webGrounded = webGrounded,
-        sourcesSummary = sourcesSummary,
-        newTitleIfFirst = newTitleIfFirst
-    )
-
-    override suspend fun deleteConversation(conversationId: String): Result<Unit> =
-        firestoreRepository.deleteConversation(userId, conversationId)
-
-    override fun observeFavorites(): Flow<List<FavoriteItem>> =
-        firestoreRepository.observeFavorites(userId)
-
-    override suspend fun addFavorite(
-        title: String,
-        content: String,
-        space: AiSpace,
-        tags: List<String>
-    ): Result<String> = firestoreRepository.addFavorite(
-        userId = userId,
-        title = title,
-        content = content,
-        space = space,
-        tags = tags
-    )
-
-    override suspend fun deleteFavorite(favoriteId: String): Result<Unit> =
-        firestoreRepository.deleteFavorite(userId, favoriteId)
-
-    override fun observeSearchHistory(): Flow<List<SearchHistoryEntry>> =
-        firestoreRepository.observeSearchHistory(userId)
-
-    override suspend fun addSearchHistory(
-        query: String,
-        summary: String,
-        space: AiSpace
-    ): Result<String> = firestoreRepository.addSearchHistory(
-        userId = userId,
-        query = query,
-        summary = summary,
-        space = space
-    )
-
-    override suspend fun deleteSearchHistory(searchId: String): Result<Unit> =
-        firestoreRepository.deleteSearchHistory(userId, searchId)
 }

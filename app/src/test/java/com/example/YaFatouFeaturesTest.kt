@@ -7,13 +7,9 @@ import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.core.AppCheckRuntimeState
-import com.example.core.FreeQuotaStore
+import com.example.core.AiProxyRuntimeState
 import com.example.core.NetworkMonitor
-import com.example.core.QuotaFeature
 import com.example.core.ThemePreferencesStore
-import com.example.core.configureAppCheck
-import com.example.core.resetAppCheckProcessStateForTest
 import com.example.data.LocalUserDataRepository
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
@@ -31,9 +27,7 @@ import com.example.model.MediaAttachment
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
 import com.example.model.StudyMode
-import com.example.model.SubscriptionCatalog
 import com.example.viewmodel.AiWorkspaceViewModel
-import com.google.firebase.FirebaseApp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -71,12 +65,7 @@ class YaFatouFeaturesTest {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         context = ApplicationProvider.getApplicationContext()
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
-        }
-        resetAppCheckProcessStateForTest()
-        configureAppCheck(context, null)
-        AppCheckRuntimeState.clearLastFailure()
+        AiProxyRuntimeState.resetForTest()
         setOnline(true)
         localDb = Room.inMemoryDatabaseBuilder(context, YaFatouLocalDatabase::class.java)
             .allowMainThreadQueries()
@@ -90,7 +79,7 @@ class YaFatouFeaturesTest {
     fun tearDown() {
         localDb.close()
         Dispatchers.resetMain()
-        resetAppCheckProcessStateForTest()
+        AiProxyRuntimeState.resetForTest()
     }
 
     private fun setOnline(online: Boolean) {
@@ -172,7 +161,7 @@ class YaFatouFeaturesTest {
     )
 
     @Test
-    fun guestModeChatFrenchReplyAndLocalHistoryPersistWithoutGoogleSignIn() = runTest {
+    fun guestModeChatFrenchReplyAndLocalHistoryPersistWithoutAccountOrFirebase() = runTest {
         assertFalse(localRepo.isCloudBacked)
         val vm = createVm(FakeWorkspaceAiService())
         var createdId: String? = null
@@ -186,7 +175,7 @@ class YaFatouFeaturesTest {
             useWebSearch = false,
             autoReadAloud = false,
             language = "fr",
-            reasoningMode = ReasoningMode.BALANCED,
+            reasoningMode = ReasoningMode.DEEP,
             onConversationCreated = { createdId = it },
             onSuccess = { successCalled = true }
         )
@@ -265,7 +254,7 @@ class YaFatouFeaturesTest {
     }
 
     @Test
-    fun documentAnalysisAndImageGenerationConsumeQuotaOnlyOnSuccess() = runTest {
+    fun documentAnalysisAndImageGenerationWorkWithoutQuotaGates() = runTest {
         val okAi = FakeWorkspaceAiService()
         val okVm = createVm(okAi)
         val attachment = MediaAttachment(
@@ -311,26 +300,7 @@ class YaFatouFeaturesTest {
     }
 
     @Test
-    fun freeQuotasAllowDailyUsageForGuestsAndRespectPremiumBypass() {
-        val quotaStore = FreeQuotaStore(context)
-        assertEquals(SubscriptionCatalog.FREE_DAILY_CHAT_LIMIT, quotaStore.getSnapshot(QuotaFeature.CHAT).limit)
-        assertEquals(SubscriptionCatalog.FREE_DAILY_DOCS_LIMIT, quotaStore.getSnapshot(QuotaFeature.DOCS).limit)
-        assertEquals(SubscriptionCatalog.FREE_DAILY_IMAGE_LIMIT, quotaStore.getSnapshot(QuotaFeature.IMAGE).limit)
-
-        repeat(SubscriptionCatalog.FREE_DAILY_IMAGE_LIMIT) {
-            assertTrue(quotaStore.canUse(QuotaFeature.IMAGE, isPremiumActive = false))
-            quotaStore.recordUse(QuotaFeature.IMAGE, isPremiumActive = false)
-        }
-        assertFalse(quotaStore.canUse(QuotaFeature.IMAGE, isPremiumActive = false))
-        assertTrue(quotaStore.canUse(QuotaFeature.IMAGE, isPremiumActive = true))
-    }
-
-    @Test
-    fun debugBuildUsesIsolatedDebugProviderAndPreservesOfficialPackage() {
-        val diag = AppCheckRuntimeState.getSnapshot()
-        assertTrue(diag.isDebugBuild)
-        assertEquals("com.aistudio.yafatouai.x9k4mv", diag.packageName)
-        assertEquals("gen-lang-client-0373461867", diag.projectId)
-        assertFalse(diag.providerInstalled.contains("Play Integrity", ignoreCase = true))
+    fun officialPackageNameIsPreserved() {
+        assertEquals("com.aistudio.yafatouai.x9k4mv", context.packageName)
     }
 }

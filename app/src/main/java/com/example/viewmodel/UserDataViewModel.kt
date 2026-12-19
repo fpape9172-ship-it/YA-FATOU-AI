@@ -17,7 +17,6 @@ import com.example.model.SearchHistoryEntry
 import com.example.model.UiState
 import com.example.model.UserProfile
 import com.example.ui.theme.AppThemeMode
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -217,13 +216,9 @@ class UserDataViewModel(
 
     private fun <T> Flow<UiState<T>>.catchRepositoryErrors(label: String): Flow<UiState<T>> =
         catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val rootError = firestoreError ?: error
-            Log.w(TAG, "Error in $label", rootError)
-            emit(UiState.Error(rootError.message ?: "Erreur de chargement des données"))
+            if (error is CancellationException) throw error
+            Log.w(TAG, "Error in $label", error)
+            emit(UiState.Error(error.message ?: "Erreur de chargement des données locales"))
         }
 
     companion object {

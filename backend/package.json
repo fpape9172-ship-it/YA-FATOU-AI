@@ -1,15 +1,15 @@
 {
-  "name": "ya-fatou-ai-payment-backend",
-  "version": "1.0.0",
+  "name": "ya-fatou-ai-proxy",
+  "version": "2.0.0",
   "private": true,
-  "description": "Backend sécurisé de monétisation YA FATOU AI (Wave & Orange Money, vérification serveur & webhooks)",
+  "description": "Serveur intermédiaire sécurisé Gemini pour YA FATOU AI (sans Firebase, sans Premium).",
   "type": "module",
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/backend.test.js"
+    "test": "node --test test/proxy.test.js"
   },
   "dependencies": {}
 }

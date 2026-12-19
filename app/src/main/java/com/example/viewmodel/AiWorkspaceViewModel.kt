@@ -7,15 +7,15 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.core.AppCheckRuntimeState
+import com.example.core.AiProxyErrorCode
+import com.example.core.AiProxyException
+import com.example.core.AiProxyRuntimeState
 import com.example.core.NetworkMonitor
-import com.example.core.classifyFirebaseFailure
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchBundle
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
-import com.example.data.collectThrowableChain
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -26,18 +26,6 @@ import com.example.model.MediaAttachment
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
 import com.example.model.StudyMode
-import com.google.firebase.ai.type.APINotConfiguredException
-import com.google.firebase.ai.type.ContentBlockedException
-import com.google.firebase.ai.type.InvalidAPIKeyException
-import com.google.firebase.ai.type.PermissionMissingException
-import com.google.firebase.ai.type.PromptBlockedException
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.ResponseStoppedException
-import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
-import com.google.firebase.ai.type.ServiceDisabledException
-import com.google.firebase.ai.type.UnknownException
-import com.google.firebase.ai.type.UnsupportedUserLocationException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -178,7 +166,7 @@ class AiWorkspaceViewModel(
                         webSearchEnabled = useWebSearch
                     )
                     created.onFailure { err ->
-                        // Never let a Firestore/history write failure abort the Gemini call or masquerade as App Check 403.
+                        // Never let a local history write failure abort the AI request.
                         Log.e(TAG, "createConversation failed; continuing Gemini call without persistence", err)
                     }
                     val newId = created.getOrNull()
@@ -194,8 +182,8 @@ class AiWorkspaceViewModel(
                     it.role == "user" && it.content.trim() == cleanText
                 } == true
 
-                // Persist user turn concurrently with web search / Gemini call to avoid
-                // adding an extra Firestore round-trip before Time-To-First-Token.
+                // Persist user turn concurrently with web search / proxy AI call to avoid
+                // delaying Time-To-First-Token.
                 val persistUserJob = if (convId != null && !alreadyRecordedAsLastTurn) {
                     launch {
                         userDataRepository.appendMessage(
@@ -270,7 +258,7 @@ class AiWorkspaceViewModel(
                     }
                 }
 
-                AppCheckRuntimeState.recordSuccess("Chat Gemini")
+                AiProxyRuntimeState.recordSuccess("Chat Gemini")
                 onSuccess()
                 _chatStreamState.value = AiStreamState.Success(reply, webBundle?.sourcesSummary)
                 if (autoReadAloud) {
@@ -278,7 +266,10 @@ class AiWorkspaceViewModel(
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Chat timed out (convId=$resolvedConversationId)", e)
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Chat Gemini"))
+                AiProxyRuntimeState.recordError(
+                    AiProxyErrorCode.UPSTREAM_TIMEOUT.code,
+                    "Le serveur Gemini met trop de temps à répondre."
+                )
                 _chatStreamState.value = AiStreamState.Error(
                     "Le serveur Gemini met trop de temps à répondre. Réessayez ou activez le mode Rapide."
                 )
@@ -320,7 +311,7 @@ class AiWorkspaceViewModel(
                     _webSearchState.value = AiStreamState.Streaming(partial, bundle.sourcesSummary)
                 }
                 if (answer.isNotBlank()) {
-                    AppCheckRuntimeState.recordSuccess("Recherche Web")
+                    AiProxyRuntimeState.recordSuccess("Recherche Web")
                     _webSearchState.value = AiStreamState.Success(answer, bundle.sourcesSummary)
                     userDataRepository.addSearchHistory(clean, answer.take(2000), AiSpace.WEB)
                         .onFailure { err -> Log.w(TAG, "Failed to save web search history", err) }
@@ -329,7 +320,7 @@ class AiWorkspaceViewModel(
                     _webSearchState.value = AiStreamState.Error("Aucun résultat généré.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Recherche Web"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Recherche Web expirée.")
                 _webSearchState.value = AiStreamState.Error("Recherche Web expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -386,7 +377,7 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
-                    AppCheckRuntimeState.recordSuccess("Études")
+                    AiProxyRuntimeState.recordSuccess("Études")
                     _studyState.value = AiStreamState.Success(answer)
                     userDataRepository.addSearchHistory(
                         "[${level.label} · $subject] $clean",
@@ -398,7 +389,7 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Error("Réponse pédagogique vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Études"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Études).")
                 _studyState.value = AiStreamState.Error("Délai dépassé pour l'espace Études. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -445,7 +436,7 @@ class AiWorkspaceViewModel(
                     _codeState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
-                    AppCheckRuntimeState.recordSuccess("Code")
+                    AiProxyRuntimeState.recordSuccess("Code")
                     _codeState.value = AiStreamState.Success(answer)
                     userDataRepository.addSearchHistory(
                         "[${codeLanguage.label}] ${clean.take(120)}",
@@ -456,7 +447,7 @@ class AiWorkspaceViewModel(
                     _codeState.value = AiStreamState.Error("Réponse de code vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Code"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Code).")
                 _codeState.value = AiStreamState.Error("Délai dépassé. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -493,14 +484,14 @@ class AiWorkspaceViewModel(
                     _translateState.value = AiStreamState.Streaming(partial)
                 }
                 if (result.isNotBlank()) {
-                    AppCheckRuntimeState.recordSuccess("Traduction")
+                    AiProxyRuntimeState.recordSuccess("Traduction")
                     _translateState.value = AiStreamState.Success(result)
                     if (autoReadAloud) voiceManager.speak(result, targetLang)
                 } else {
                     _translateState.value = AiStreamState.Error("Traduction vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Traduction"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Traduction expirée.")
                 _translateState.value = AiStreamState.Error("Traduction expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -536,7 +527,7 @@ class AiWorkspaceViewModel(
                     _docAnalyzerState.value = AiStreamState.Streaming(partial)
                 }
                 if (result.isNotBlank()) {
-                    AppCheckRuntimeState.recordSuccess("Analyse Doc/Photo")
+                    AiProxyRuntimeState.recordSuccess("Analyse Doc/Photo")
                     onSuccess()
                     _docAnalyzerState.value = AiStreamState.Success(result)
                     userDataRepository.addSearchHistory(
@@ -549,7 +540,7 @@ class AiWorkspaceViewModel(
                     _docAnalyzerState.value = AiStreamState.Error("Analyse vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Analyse Doc/Photo"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Analyse expirée.")
                 _docAnalyzerState.value = AiStreamState.Error("L'analyse a expiré. Essayez un extrait plus court.")
             } catch (e: CancellationException) {
                 throw e
@@ -576,7 +567,7 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
-                    AppCheckRuntimeState.recordSuccess("Assistant Vocal")
+                    AiProxyRuntimeState.recordSuccess("Assistant Vocal")
                     _voiceAssistantState.value = AiStreamState.Success(answer)
                     if (readAloud) {
                         voiceManager.speak(answer, language)
@@ -585,7 +576,7 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Error("Réponse vocale vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Assistant Vocal"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Temps de réponse dépassé (Vocal).")
                 _voiceAssistantState.value = AiStreamState.Error("Temps de réponse dépassé.")
             } catch (e: CancellationException) {
                 throw e
@@ -612,18 +603,15 @@ class AiWorkspaceViewModel(
             try {
                 val bitmap = aiService.generateImage(clean, referenceBitmap)
                 if (bitmap != null) {
-                    AppCheckRuntimeState.recordSuccess("Image IA")
+                    AiProxyRuntimeState.recordSuccess("Image IA")
                     onSuccess()
                     _imageGenState.value = ImageGenUiState.Success(bitmap, clean)
                 } else {
-                    _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le modèle.")
+                    _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le serveur.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Image IA"))
+                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Génération d'image expirée.")
                 _imageGenState.value = ImageGenUiState.Error("Génération d'image expirée après 60 secondes.")
-            } catch (e: QuotaExceededException) {
-                AppCheckRuntimeState.recordFailure(classifyFirebaseFailure(e, source = "Image IA"))
-                _imageGenState.value = ImageGenUiState.Error("Quota dépassé (plan Firebase Blaze requis pour la génération d'images).")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -641,28 +629,18 @@ class AiWorkspaceViewModel(
     }
 
     internal fun recordAndFormatAiError(e: Throwable, fallback: String, source: String): String {
-        val report = classifyFirebaseFailure(e, source = source)
-        AppCheckRuntimeState.recordFailure(report)
-        Log.e(
-            TAG,
-            "AI failure [$source] cause=${report.cause.code} summary=${report.technicalSummary}",
-            e
-        )
-        return when (report.cause) {
-            com.example.core.Http403Cause.APP_CHECK_DEBUG_TOKEN_UNREGISTERED,
-            com.example.core.Http403Cause.APP_CHECK_PLAY_INTEGRITY_REJECTED,
-            com.example.core.Http403Cause.APP_CHECK_RECAPTCHA_REJECTED,
-            com.example.core.Http403Cause.SIGNATURE_MISMATCH,
-            com.example.core.Http403Cause.PERMISSION_MISSING_IAM,
-            com.example.core.Http403Cause.API_KEY_ANDROID_RESTRICTED,
-            com.example.core.Http403Cause.API_KEY_INVALID,
-            com.example.core.Http403Cause.AI_LOGIC_DISABLED,
-            com.example.core.Http403Cause.PLAY_SERVICES_UNAVAILABLE,
-            com.example.core.Http403Cause.AUTH_401 ->
-                "${report.title} [${report.cause.code}].\n${report.explanation}\nAction : ${report.nextSteps}\nDétail : ${report.technicalSummary}"
-
-            else -> formatAiError(e, fallback)
+        val code = when (e) {
+            is AiProxyException -> e.code
+            is TimeoutCancellationException, is SocketTimeoutException -> AiProxyErrorCode.UPSTREAM_TIMEOUT.code
+            is UnknownHostException -> AiProxyErrorCode.NETWORK_ERROR.code
+            is SSLException -> AiProxyErrorCode.SSL_ERROR.code
+            is IOException -> AiProxyErrorCode.NETWORK_ERROR.code
+            else -> AiProxyErrorCode.SERVER_ERROR.code
         }
+        val formatted = formatAiError(e, fallback)
+        AiProxyRuntimeState.recordError(code, formatted)
+        Log.e(TAG, "AI failure [$source] code=$code msg=$formatted", e)
+        return formatted
     }
 
     companion object {
@@ -672,118 +650,28 @@ class AiWorkspaceViewModel(
             SECRET_KEY_REDACTION_REGEX.replace(text, "[CLÉ_MASQUÉE]")
 
         internal fun formatAiError(e: Throwable, fallback: String): String {
-            val chain = collectThrowableChain(e)
-            val combinedLower = chain.joinToString(" | ") {
-                "${it::class.java.simpleName} ${it.message.orEmpty()}"
-            }.lowercase()
-
-            // Skip generic Firebase UnknownException wrapper message when looking for a useful detail.
-            val rootCause = chain.lastOrNull() ?: e
-            val usefulCause = chain.reversed().firstOrNull { item ->
-                val msg = item.message?.trim().orEmpty()
-                msg.isNotBlank() && !msg.equals("Something unexpected happened.", ignoreCase = true)
-            } ?: rootCause
-            val detail = usefulCause.localizedMessage?.trim()
-                ?.takeUnless { it.equals("Something unexpected happened.", ignoreCase = true) }
-                ?.let { redactSecrets(it) }
-                .orEmpty()
-
+            val message = redactSecrets(e.message.orEmpty().trim())
+            val lower = message.lowercase()
             return when {
-                chain.any { it is InvalidAPIKeyException } ||
-                    "api key not valid" in combinedLower ||
-                    "api_key_invalid" in combinedLower ->
-                    "Clé API Firebase invalide dans cet APK. Vérifiez app/google-services.json (projet gen-lang-client-0373461867) puis recompilez."
-
-                "api_key_android_app_blocked" in combinedLower ||
-                    "requests from this android client application are blocked" in combinedLower ||
-                    "api_key_http_referrer_blocked" in combinedLower ->
-                    "Clé API Firebase restreinte pour cet appareil (403). Dans Google Cloud Console, autorisez le package com.aistudio.yafatouai.x9k4mv et l'empreinte SHA-1 affichée dans Profil → Sécurité & Diagnostic IA."
-
-                chain.any { it is APINotConfiguredException || it is ServiceDisabledException } ||
-                    "has not been used in project" in combinedLower ||
-                    "is disabled" in combinedLower ->
-                    "L'API Firebase AI Logic n'est pas activée sur ce projet Firebase."
-
-                "billing" in combinedLower || "blaze" in combinedLower ->
-                    "Facturation Firebase requise (plan Blaze) pour ce modèle ou quota. Vérifiez la facturation du projet dans Firebase Console."
-
-                chain.any { it is PermissionMissingException } ||
-                    "app check" in combinedLower ||
-                    "app_check" in combinedLower ||
-                    "app attestation" in combinedLower ||
-                    "recaptcha" in combinedLower ||
-                    "403" in combinedLower ->
-                    "Vérification App Check ou autorisation Firebase refusée (403). Vérifiez la signature de l'APK, la date/heure du téléphone et Google Play Services, puis testez dans Profil → Sécurité & Diagnostic IA."
-
-                "401" in combinedLower || "unauthenticated" in combinedLower ->
-                    "Authentification Firebase refusée (401). Vérifiez la configuration Firebase de l'APK et réessayez."
-
-                chain.any { it is QuotaExceededException } ||
-                    "429" in combinedLower ||
-                    "quota" in combinedLower ||
-                    "resource_exhausted" in combinedLower ->
-                    "Limite de requêtes Gemini atteinte temporairement (429). Patientez quelques secondes puis réessayez."
-
-                chain.any { it is UnknownHostException } ||
-                    "unable to resolve host" in combinedLower ||
-                    "unresolved" in combinedLower ->
-                    "Serveur Gemini introuvable (DNS). Vérifiez votre connexion Wi-Fi/mobile ou désactivez un VPN."
-
-                chain.any { it is SSLException } ->
-                    "Erreur de certificat sécurisé (SSL). Vérifiez que l'heure et la date du téléphone sont exactes."
-
-                "404" in combinedLower ||
-                    "model not found" in combinedLower ||
-                    "model_not_found" in combinedLower ||
-                    "model is not supported" in combinedLower ->
-                    "Le modèle Gemini demandé est temporairement indisponible pour ce projet ou cette région (404)."
-
-                "503" in combinedLower ||
-                    "502" in combinedLower ||
-                    "overloaded" in combinedLower ||
-                    "high demand" in combinedLower ||
-                    "unavailable" in combinedLower ->
-                    "Le service Gemini est temporairement surchargé ou indisponible (503). Réessayez dans un instant ou activez le mode Rapide."
-
-                "400" in combinedLower || "invalid argument" in combinedLower ->
-                    "La requête a été refusée par Gemini (400). Essayez de reformuler ou d'ouvrir une nouvelle conversation."
-
-                chain.any { it is RequestTimeoutException || it is TimeoutCancellationException || it is SocketTimeoutException } ||
-                    "timeout" in combinedLower ||
-                    "timed out" in combinedLower ->
-                    "La connexion avec Gemini a expiré. Vérifiez votre réseau ou passez en mode Rapide."
-
-                chain.any { it is ContentBlockedException || it is PromptBlockedException } ->
-                    "Votre demande ou la réponse a été bloquée par les filtres de sécurité Gemini. Reformulez plus simplement."
-
-                chain.any { it is ResponseStoppedException } ->
-                    "La réponse a été interrompue avant la fin. Essayez de diviser la question."
-
-                chain.any { it is UnsupportedUserLocationException } ->
-                    "Le service Gemini n'est pas disponible dans la région détectée."
-
-                chain.any {
-                    it is ServiceConnectionHandshakeFailedException ||
-                        it is ConnectException ||
-                        it is EOFException ||
-                        it is IOException
-                } ->
-                    "Connexion réseau interrompue vers Firebase/Gemini. Touchez Réessayer."
-
-                e is UnknownException -> {
-                    val causeType = usefulCause::class.java.simpleName
-                    if (detail.isNotBlank()) {
-                        "Erreur inattendue ($causeType : $detail). Touchez Réessayer."
-                    } else {
-                        "$fallback ($causeType). Vérifiez votre connexion Internet et réessayez."
-                    }
+                e is AiProxyException -> {
+                    val statusSuffix = if (e.httpStatus > 0) " (HTTP ${e.httpStatus})" else ""
+                    "${redactSecrets(e.message)} [${e.code}]$statusSuffix"
                 }
 
-                detail.isNotBlank() ->
-                    "$detail [${usefulCause::class.java.simpleName}]"
+                e is TimeoutCancellationException || e is SocketTimeoutException || "timeout" in lower || "timed out" in lower ->
+                    "La connexion avec le serveur Gemini a expiré. Vérifiez votre réseau ou passez en mode Rapide."
 
-                else ->
-                    "$fallback [${e::class.java.simpleName}]"
+                e is UnknownHostException || "unable to resolve host" in lower || "dns" in lower ->
+                    "Serveur IA introuvable (DNS). Vérifiez votre connexion Internet et l'URL du serveur dans Profil & Paramètres."
+
+                e is SSLException || "ssl" in lower ->
+                    "Erreur de certificat sécurisé (SSL). Vérifiez la date et l'heure du téléphone ainsi que l'URL HTTPS du serveur."
+
+                e is ConnectException || e is EOFException || e is IOException ->
+                    "Connexion réseau interrompue vers le serveur IA. Touchez Réessayer."
+
+                message.isNotBlank() -> message
+                else -> fallback
             }
         }
 

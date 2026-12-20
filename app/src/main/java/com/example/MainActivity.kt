@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -18,7 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.NetworkMonitor
 import com.example.core.ThemePreferencesStore
-import com.example.core.GeminiKeyStore
+import com.example.core.configureAppCheck
 import com.example.data.LocalUserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
@@ -36,8 +37,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Refresh non-secret presence/mask of the user's encrypted local Gemini API key.
-        GeminiKeyStore.refreshRuntimeState(applicationContext)
+        // STEP 1: Configure Firebase App Check with launch intent before any UI or Firebase calls.
+        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
 
@@ -70,9 +71,7 @@ fun YaFatouRootApp() {
                 )
             }
             val aiService = remember(appContext) {
-                YaFatouAiService(
-                    apiKeyProvider = { GeminiKeyStore.loadPersonalApiKey(appContext) }
-                )
+                YaFatouAiService()
             }
 
             val userDataViewModel: UserDataViewModel = viewModel(

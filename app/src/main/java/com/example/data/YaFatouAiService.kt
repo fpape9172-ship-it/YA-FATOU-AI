@@ -2,13 +2,11 @@ package com.example.data
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.util.Base64
 import android.util.Log
 import com.example.core.GeminiApiException
 import com.example.core.GeminiDirectDefaults
 import com.example.core.GeminiErrorCode
 import com.example.core.GeminiHealthResult
-import com.example.core.GeminiKeyStore
 import com.example.core.GeminiRuntimeState
 import com.example.core.redactSecrets
 import com.example.model.AiSpace
@@ -16,24 +14,49 @@ import com.example.model.AttachmentKind
 import com.example.model.ChatMessage
 import com.example.model.MediaAttachment
 import com.example.model.ReasoningMode
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.ImagePart
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.SocketTimeoutException
-import java.net.URLEncoder
 import java.net.UnknownHostException
-import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 private const val TAG = "YaFatouAiService"
-private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val IMAGE_TIMEOUT_MS = 60_000L
+private const val HEALTH_CHECK_TIMEOUT_MS = 20_000L
+private const val MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded"
+)
 
 private val DEFAULT_SYSTEM_INSTRUCTION = listOf(
     "Tu es YA FATOU AI, un assistant fiable, précis et pédagogique.",
@@ -54,9 +77,6 @@ private val ALLOWED_INLINE_MIMES = setOf(
     "video/webm",
     "text/plain"
 )
-
-private fun isValidModelId(name: String): Boolean =
-    Regex("^[a-zA-Z0-9._-]{3,100}$").matches(name)
 
 /**
  * Guarantees alternating user -> model history with trailing user turn(s) stripped.
@@ -97,349 +117,304 @@ internal fun sanitizeChatHistoryPairs(
     return bounded
 }
 
-open class YaFatouAiService(
-    private val apiKeyProvider: () -> String = { "" },
-    private val baseUrl: String = GeminiDirectDefaults.BASE_URL,
-    private val primaryModel: String = GeminiDirectDefaults.PRIMARY_MODEL,
-    private val fallbackModel: String = GeminiDirectDefaults.FALLBACK_MODEL,
-    private val imageModel: String = GeminiDirectDefaults.IMAGE_MODEL,
-    private val client: OkHttpClient = defaultHttpClient()
-) {
-
-    private fun requireApiKey(): String {
-        val key = apiKeyProvider().trim()
-        if (key.isEmpty()) {
-            throw GeminiApiException(
-                code = GeminiErrorCode.API_KEY_MISSING.code,
-                message = "Aucune clé Gemini personnelle configurée. " +
-                    "Créez-la gratuitement sur Google AI Studio puis enregistrez-la dans Profil & Paramètres."
-            )
-        }
-        if (!GeminiKeyStore.isValidGeminiApiKeyFormat(key)) {
-            throw GeminiApiException(
-                code = GeminiErrorCode.API_KEY_INVALID.code,
-                message = "La clé Gemini enregistrée est invalide. Vérifiez-la dans Profil & Paramètres."
-            )
-        }
-        return key
+/**
+ * Determines whether a Firebase AI Logic exception warrants transient model failover.
+ * App Check / HTTP 400 / 401 / 403 / CancellationException must never fail over.
+ */
+internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
+    if (e is RequestTimeoutException || e is QuotaExceededException) {
+        return true
     }
-
-    private fun buildAttachmentParts(attachment: MediaAttachment?): JSONArray {
-        val parts = JSONArray()
-        if (attachment == null) return parts
-        val displayName = attachment.displayName.take(160)
-        val mimeType = attachment.mimeType.trim().lowercase()
-
-        if (attachment.kind == AttachmentKind.CODE_OR_TEXT) {
-            val extracted = attachment.extractedText.orEmpty().take(200_000)
-            if (extracted.isNotBlank()) {
-                parts.put(
-                    JSONObject().put(
-                        "text",
-                        "=== FICHIER JOINT : $displayName (${mimeType.ifBlank { "text/plain" }}) ===\n$extracted\n=== FIN DU FICHIER ===\n"
-                    )
-                )
-            }
-            return parts
-        }
-
-        val bytes = attachment.inlineBytes
-        if (bytes != null && bytes.isNotEmpty()) {
-            if (mimeType !in ALLOWED_INLINE_MIMES) {
-                throw GeminiApiException(
-                    code = GeminiErrorCode.UNSUPPORTED_MIME.code,
-                    httpStatus = 400,
-                    message = "Type de fichier non pris en charge par Gemini : ${mimeType.ifBlank { "inconnu" }}."
-                )
-            }
-            parts.put(
-                JSONObject().put(
-                    "inlineData",
-                    JSONObject()
-                        .put("mimeType", mimeType)
-                        .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                )
-            )
-        }
-        return parts
+    if (e is GeminiApiException) {
+        return e.code == GeminiErrorCode.QUOTA_EXCEEDED.code ||
+            e.code == GeminiErrorCode.UPSTREAM_TIMEOUT.code ||
+            e.httpStatus == 429 || e.httpStatus == 503 || e.httpStatus == 504
     }
-
-    private fun thinkingConfigFor(modelName: String, reasoningMode: ReasoningMode): JSONObject? =
-        when {
-            modelName.contains("flash-lite") -> JSONObject().put("thinkingLevel", "MINIMAL")
-            modelName.contains("gemini-3.8-flash") || modelName.contains("gemini-4-hydrogen") ->
-                JSONObject().put("thinkingLevel", if (reasoningMode == ReasoningMode.DEEP) "MEDIUM" else "LOW")
-            else -> null
+    if (e is ServerException) {
+        val message = e.message.orEmpty().lowercase()
+        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+            return false
         }
+        return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+            TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+    }
+    return false
+}
 
-    private fun pickModels(reasoningMode: ReasoningMode): List<String> =
-        if (reasoningMode == ReasoningMode.FAST) {
-            listOf(fallbackModel, primaryModel)
-        } else {
-            listOf(primaryModel, fallbackModel)
-        }.filter { it.isNotBlank() }.distinct()
-
-    private fun mapHttpError(status: Int, rawMessage: String): GeminiApiException {
-        val safeMsg = redactSecrets(rawMessage).trim().take(280)
-        return when (status) {
-            401, 403 -> GeminiApiException(
-                code = GeminiErrorCode.PERMISSION_DENIED.code,
-                httpStatus = status,
-                message = "Clé Gemini refusée par Google (HTTP $status). Vérifiez que votre clé personnelle est active et autorisée pour l'API Gemini."
+internal fun mapFirebaseAiException(e: Throwable): GeminiApiException {
+    if (e is GeminiApiException) return e
+    val raw = redactSecrets(e.message.orEmpty().trim())
+    val lower = raw.lowercase()
+    return when {
+        e is UnknownHostException || "unable to resolve host" in lower || "dns" in lower ->
+            GeminiApiException(
+                code = GeminiErrorCode.NETWORK_ERROR.code,
+                message = "Service Firebase AI Logic introuvable (DNS). Vérifiez votre connexion Internet.",
+                cause = e
             )
-            404 -> GeminiApiException(
-                code = GeminiErrorCode.MODEL_NOT_FOUND.code,
-                httpStatus = 404,
-                message = "Modèle Gemini introuvable ou non disponible pour votre clé.${if (safeMsg.isNotBlank()) " ($safeMsg)" else ""}"
+        e is SSLException || "ssl" in lower ->
+            GeminiApiException(
+                code = GeminiErrorCode.SSL_ERROR.code,
+                message = "Connexion sécurisée HTTPS (SSL) impossible. Vérifiez la date et l'heure du téléphone.",
+                cause = e
             )
-            429 -> GeminiApiException(
+        e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ->
+            GeminiApiException(
+                code = GeminiErrorCode.UPSTREAM_TIMEOUT.code,
+                message = "Le modèle Gemini a mis trop de temps à répondre. Réessayez.",
+                cause = e
+            )
+        "app check" in lower || "appcheck" in lower || "attestation" in lower ->
+            GeminiApiException(
+                code = GeminiErrorCode.APP_CHECK_ERROR.code,
+                httpStatus = 403,
+                message = "Vérification Firebase App Check refusée (HTTP 403). Vérifiez le jeton de débogage ou la clé reCAPTCHA Enterprise.",
+                cause = e
+            )
+        e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower ->
+            GeminiApiException(
                 code = GeminiErrorCode.QUOTA_EXCEEDED.code,
                 httpStatus = 429,
-                message = "Quota temporaire Gemini atteint pour votre clé. Patientez quelques instants et réessayez."
-            )
-            400 -> {
-                val lower = safeMsg.lowercase()
-                if ("api key" in lower || "api_key" in lower) {
-                    GeminiApiException(
-                        code = GeminiErrorCode.API_KEY_INVALID.code,
-                        httpStatus = 400,
-                        message = "Clé Gemini invalide (HTTP 400). Vérifiez votre clé dans Profil & Paramètres."
-                    )
-                } else {
-                    GeminiApiException(
-                        code = GeminiErrorCode.BAD_REQUEST.code,
-                        httpStatus = 400,
-                        message = safeMsg.ifBlank { "Requête refusée par l'API Gemini (HTTP 400)." }
-                    )
-                }
-            }
-            in 500..599 -> GeminiApiException(
-                code = GeminiErrorCode.SERVER_ERROR.code,
-                httpStatus = status,
-                message = "Le service Google Gemini est temporairement indisponible (HTTP $status)."
-            )
-            else -> GeminiApiException(
-                code = GeminiErrorCode.SERVER_ERROR.code,
-                httpStatus = status,
-                message = "Erreur inattendue de l'API Gemini (HTTP $status)."
-            )
-        }
-    }
-
-    private fun isFailoverEligible(err: GeminiApiException): Boolean =
-        err.httpStatus == 404 || err.httpStatus == 429 || err.httpStatus >= 500
-
-    private suspend fun executeJsonRequest(request: Request): JSONObject = withContext(Dispatchers.IO) {
-        try {
-            client.newCall(request).execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                val json = runCatching {
-                    if (rawBody.isNotBlank()) JSONObject(rawBody) else JSONObject()
-                }.getOrElse { JSONObject() }
-
-                if (!response.isSuccessful) {
-                    val errorMsg = json.optJSONObject("error")?.optString("message")
-                        ?.takeIf { it.isNotBlank() }
-                        ?: rawBody.take(240)
-                    throw mapHttpError(response.code, errorMsg)
-                }
-                json
-            }
-        } catch (e: GeminiApiException) {
-            throw e
-        } catch (e: SocketTimeoutException) {
-            throw GeminiApiException(
-                code = GeminiErrorCode.UPSTREAM_TIMEOUT.code,
-                message = "L'API Google Gemini a mis trop de temps à répondre. Réessayez.",
+                message = "Quota temporaire Gemini atteint. Patientez quelques instants et réessayez.",
                 cause = e
             )
-        } catch (e: UnknownHostException) {
-            throw GeminiApiException(
-                code = GeminiErrorCode.NETWORK_ERROR.code,
-                message = "Serveur Google Gemini introuvable (DNS). Vérifiez votre connexion Internet.",
+        "403" in lower || "permission_denied" in lower || "forbidden" in lower ->
+            GeminiApiException(
+                code = GeminiErrorCode.PERMISSION_DENIED.code,
+                httpStatus = 403,
+                message = "Accès refusé par Firebase AI Logic (HTTP 403). Vérifiez l'activation AI Logic et App Check sur ${GeminiDirectDefaults.FIREBASE_PROJECT_ID}.",
                 cause = e
             )
-        } catch (e: SSLException) {
-            throw GeminiApiException(
-                code = GeminiErrorCode.SSL_ERROR.code,
-                message = "Connexion sécurisée HTTPS (SSL) impossible vers Google Gemini. Vérifiez la date/heure du téléphone.",
-                cause = e
-            )
-        } catch (e: IOException) {
-            throw GeminiApiException(
-                code = GeminiErrorCode.NETWORK_ERROR.code,
-                message = "Impossible de joindre Google Gemini (${redactSecrets(e.message ?: "erreur réseau")}).",
-                cause = e
-            )
-        }
-    }
-
-    private suspend fun invokeGenerateContent(
-        apiKey: String,
-        modelName: String,
-        contents: JSONArray,
-        systemInstruction: String?,
-        reasoningMode: ReasoningMode,
-        isImage: Boolean = false
-    ): JSONObject {
-        if (!isValidModelId(modelName)) {
-            throw GeminiApiException(
+        "404" in lower || "not found" in lower ->
+            GeminiApiException(
                 code = GeminiErrorCode.MODEL_NOT_FOUND.code,
+                httpStatus = 404,
+                message = "Modèle Gemini indisponible via Firebase AI Logic : $raw",
+                cause = e
+            )
+        "400" in lower || "invalid argument" in lower ->
+            GeminiApiException(
+                code = GeminiErrorCode.BAD_REQUEST.code,
                 httpStatus = 400,
-                message = "Nom de modèle Gemini invalide."
+                message = raw.ifBlank { "Requête refusée par Firebase AI Logic (HTTP 400)." },
+                cause = e
             )
-        }
-        val payload = JSONObject().put("contents", contents)
-        if (!systemInstruction.isNullOrBlank()) {
-            payload.put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
+        e is IOException ->
+            GeminiApiException(
+                code = GeminiErrorCode.NETWORK_ERROR.code,
+                message = "Erreur réseau vers Firebase AI Logic : ${raw.ifBlank { "connexion interrompue" }}.",
+                cause = e
             )
-        }
-        val genConfig = JSONObject()
-        if (isImage) {
-            genConfig.put("responseModalities", JSONArray().put("IMAGE"))
-        } else {
-            thinkingConfigFor(modelName, reasoningMode)?.let { genConfig.put("thinkingConfig", it) }
-        }
-        if (genConfig.length() > 0) {
-            payload.put("generationConfig", genConfig)
-        }
+        else ->
+            GeminiApiException(
+                code = GeminiErrorCode.SERVER_ERROR.code,
+                message = raw.ifBlank { "Erreur Firebase AI Logic inattendue." },
+                cause = e
+            )
+    }
+}
 
-        val cleanBase = baseUrl.trimEnd('/')
-        val encodedModel = URLEncoder.encode(modelName, "UTF-8")
-        val request = Request.Builder()
-            .url("$cleanBase/v1beta/models/$encodedModel:generateContent")
-            .header("Content-Type", "application/json")
-            .header("x-goog-api-key", apiKey)
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-
-        Log.i(TAG, "POST /v1beta/models/$modelName:generateContent image=$isImage mode=${reasoningMode.name}")
-        return executeJsonRequest(request)
+open class YaFatouAiService(
+    private val primaryModelName: String = GeminiDirectDefaults.PRIMARY_MODEL,
+    private val fallbackModelName: String = GeminiDirectDefaults.FALLBACK_MODEL,
+    private val imageModelName: String = GeminiDirectDefaults.IMAGE_MODEL
+) {
+    private val systemContent: Content by lazy {
+        content { text(DEFAULT_SYSTEM_INSTRUCTION) }
     }
 
-    private fun extractCandidateText(data: JSONObject): Pair<String, String> {
-        val candidates = data.optJSONArray("candidates")
-        if (candidates == null || candidates.length() == 0) {
-            val blockReason = data.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
-            return "" to blockReason
-        }
-        val first = candidates.optJSONObject(0) ?: return "" to ""
-        val finishReason = first.optString("finishReason")
-        val parts = first.optJSONObject("content")?.optJSONArray("parts") ?: return "" to finishReason
-        val sb = StringBuilder()
-        for (i in 0 until parts.length()) {
-            val part = parts.optJSONObject(i) ?: continue
-            if (part.optBoolean("thought", false)) continue
-            val text = part.optString("text")
-            if (text.isNotEmpty()) sb.append(text)
-        }
-        return sb.toString().trim() to finishReason
-    }
-
-    private suspend fun runTextWithFailover(
-        contents: JSONArray,
-        systemInstruction: String?,
-        reasoningMode: ReasoningMode,
-        sourceLabel: String
-    ): String {
-        val apiKey = requireApiKey()
-        val candidates = pickModels(reasoningMode)
-        var lastErr: GeminiApiException? = null
-
-        for (index in candidates.indices) {
-            val model = candidates[index]
-            try {
-                val json = invokeGenerateContent(
-                    apiKey = apiKey,
-                    modelName = model,
-                    contents = contents,
-                    systemInstruction = systemInstruction,
-                    reasoningMode = reasoningMode,
-                    isImage = false
-                )
-                val (text, finishReason) = extractCandidateText(json)
-                if (text.isNotBlank()) {
-                    GeminiRuntimeState.recordSuccess(sourceLabel, model)
-                    return text
+    private fun createTextModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
                 }
-                lastErr = GeminiApiException(
-                    code = GeminiErrorCode.EMPTY_RESPONSE.code,
-                    message = if (finishReason.isNotBlank()) {
-                        "Réponse vide ou interrompue par Gemini (raison : $finishReason)."
-                    } else {
-                        "Réponse vide reçue du modèle Gemini."
+            },
+            systemInstruction = systemContent
+        )
+
+    // Lazy initialization ensures Firebase.ai is only evaluated after App Check is configured.
+    private val primaryLowModel by lazy {
+        // gemini-4-hydrogen rejects ThinkingLevel.MINIMAL with HTTP 400; LOW minimizes latency safely.
+        createTextModel(modelName = primaryModelName, level = ThinkingLevel.LOW)
+    }
+
+    private val primaryMediumModel by lazy {
+        createTextModel(modelName = primaryModelName, level = ThinkingLevel.MEDIUM)
+    }
+
+    private val fallbackLiteModel by lazy {
+        createTextModel(modelName = fallbackModelName, level = ThinkingLevel.MINIMAL)
+    }
+
+    private val imageGenModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = imageModelName,
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.IMAGE)
+            }
+        )
+    }
+
+    private fun buildUserContent(
+        promptText: String,
+        attachment: MediaAttachment?
+    ): Content = content("user") {
+        if (attachment != null) {
+            val displayName = attachment.displayName.take(160)
+            val mimeType = attachment.mimeType.trim().lowercase()
+            if (attachment.kind == AttachmentKind.CODE_OR_TEXT) {
+                val extracted = attachment.extractedText.orEmpty().take(200_000)
+                if (extracted.isNotBlank()) {
+                    text("=== FICHIER JOINT : $displayName (${mimeType.ifBlank { "text/plain" }}) ===\n$extracted\n=== FIN DU FICHIER ===\n")
+                }
+            } else {
+                val bytes = attachment.inlineBytes
+                if (bytes != null && bytes.isNotEmpty()) {
+                    if (mimeType !in ALLOWED_INLINE_MIMES) {
+                        throw GeminiApiException(
+                            code = GeminiErrorCode.UNSUPPORTED_MIME.code,
+                            httpStatus = 400,
+                            message = "Type de fichier non pris en charge par Gemini : ${mimeType.ifBlank { "inconnu" }}."
+                        )
                     }
-                )
-            } catch (e: GeminiApiException) {
-                lastErr = e
-                if (index == candidates.lastIndex || !isFailoverEligible(e)) {
-                    throw e
+                    if (bytes.size > MAX_INLINE_MEDIA_BYTES) {
+                        throw GeminiApiException(
+                            code = GeminiErrorCode.BAD_REQUEST.code,
+                            httpStatus = 413,
+                            message = "Fichier trop volumineux (${bytes.size / (1024 * 1024)} Mo). Limite maximale : 20 Mo."
+                        )
+                    }
+                    if (mimeType.startsWith("image/")) {
+                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        if (decoded != null) {
+                            image(decoded)
+                        } else {
+                            inlineData(bytes, mimeType)
+                        }
+                    } else {
+                        inlineData(bytes, mimeType)
+                    }
                 }
             }
         }
-        throw lastErr ?: GeminiApiException(
-            code = GeminiErrorCode.EMPTY_RESPONSE.code,
-            message = "Aucune réponse générée par Gemini."
+        text(promptText)
+    }
+
+    private suspend fun runWithFallback(
+        reasoningMode: ReasoningMode,
+        sourceLabel: String,
+        block: suspend (model: GenerativeModel, modelName: String) -> String
+    ): String {
+        val attempts: List<Pair<() -> GenerativeModel, Pair<String, Long>>> =
+            if (reasoningMode == ReasoningMode.FAST) {
+                listOf(
+                    { fallbackLiteModel } to (fallbackModelName to PRIMARY_TIMEOUT_MS),
+                    { primaryLowModel } to (primaryModelName to FALLBACK_TIMEOUT_MS)
+                )
+            } else {
+                val primaryGetter: () -> GenerativeModel =
+                    if (reasoningMode == ReasoningMode.DEEP) ({ primaryMediumModel }) else ({ primaryLowModel })
+                listOf(
+                    primaryGetter to (primaryModelName to PRIMARY_TIMEOUT_MS),
+                    { fallbackLiteModel } to (fallbackModelName to FALLBACK_TIMEOUT_MS)
+                )
+            }
+
+        var lastError: Exception? = null
+        for (index in attempts.indices) {
+            val (modelGetter, meta) = attempts[index]
+            val (modelName, timeoutMs) = meta
+            try {
+                val result = withTimeout(timeoutMs) {
+                    block(modelGetter(), modelName)
+                }
+                if (result.isNotBlank()) {
+                    GeminiRuntimeState.recordSuccess(sourceLabel, modelName)
+                    return result
+                }
+                throw GeminiApiException(
+                    code = GeminiErrorCode.EMPTY_RESPONSE.code,
+                    message = "Réponse vide reçue du modèle Gemini ($modelName)."
+                )
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Firebase AI model $modelName timed out after ${timeoutMs}ms", e)
+                lastError = e
+                if (index == attempts.lastIndex) {
+                    throw mapFirebaseAiException(e)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Firebase AI model $modelName failed [${e::class.java.simpleName}]", e)
+                if (index == attempts.lastIndex || !isTransientFirebaseAiFailure(e)) {
+                    throw mapFirebaseAiException(e)
+                }
+                lastError = e
+            }
+        }
+        throw mapFirebaseAiException(
+            lastError ?: IllegalStateException("Aucune réponse générée par Firebase AI Logic.")
         )
     }
 
     open suspend fun checkConnection(): GeminiHealthResult {
-        val apiKey = try {
-            requireApiKey()
-        } catch (e: GeminiApiException) {
-            GeminiRuntimeState.recordConnectionCheck(
-                reachable = false,
-                primaryModel = primaryModel,
-                fallbackModel = fallbackModel,
-                imageModel = imageModel,
-                errorCode = e.code,
-                errorMessage = e.message
-            )
-            return GeminiHealthResult.NotReady(e.code, e.message)
-        }
-
         return try {
-            val cleanBase = baseUrl.trimEnd('/')
-            val request = Request.Builder()
-                .url("$cleanBase/v1beta/models?pageSize=100")
-                .header("x-goog-api-key", apiKey)
-                .get()
-                .build()
-            val json = executeJsonRequest(request)
-            val modelsArr = json.optJSONArray("models") ?: JSONArray()
-            val names = buildSet {
-                for (i in 0 until modelsArr.length()) {
-                    val rawName = modelsArr.optJSONObject(i)?.optString("name").orEmpty()
-                    val normalized = rawName.removePrefix("models/").trim()
-                    if (normalized.isNotEmpty()) add(normalized)
-                }
+            val responseText = withTimeout(HEALTH_CHECK_TIMEOUT_MS) {
+                fallbackLiteModel.generateContent("Réponds uniquement : OK").text.orEmpty().trim()
             }
-            GeminiRuntimeState.recordConnectionCheck(
-                reachable = true,
-                primaryModel = primaryModel,
-                fallbackModel = fallbackModel,
-                imageModel = imageModel
-            )
-            GeminiHealthResult.Ready(
-                primaryModel = primaryModel,
-                fallbackModel = fallbackModel,
-                imageModel = imageModel,
-                primaryAvailable = primaryModel in names,
-                fallbackAvailable = fallbackModel in names,
-                imageAvailable = imageModel in names
-            )
-        } catch (e: GeminiApiException) {
+            if (responseText.isBlank()) {
+                val errMsg = "Réponse vide reçue lors du test Firebase AI Logic."
+                GeminiRuntimeState.recordConnectionCheck(
+                    reachable = false,
+                    primaryModel = primaryModelName,
+                    fallbackModel = fallbackModelName,
+                    imageModel = imageModelName,
+                    errorCode = GeminiErrorCode.EMPTY_RESPONSE.code,
+                    errorMessage = errMsg
+                )
+                GeminiHealthResult.NotReady(GeminiErrorCode.EMPTY_RESPONSE.code, errMsg)
+            } else {
+                GeminiRuntimeState.recordConnectionCheck(
+                    reachable = true,
+                    primaryModel = primaryModelName,
+                    fallbackModel = fallbackModelName,
+                    imageModel = imageModelName
+                )
+                GeminiHealthResult.Ready(
+                    primaryModel = primaryModelName,
+                    fallbackModel = fallbackModelName,
+                    imageModel = imageModelName
+                )
+            }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) {
+                val mapped = mapFirebaseAiException(e)
+                GeminiRuntimeState.recordConnectionCheck(
+                    reachable = false,
+                    primaryModel = primaryModelName,
+                    fallbackModel = fallbackModelName,
+                    imageModel = imageModelName,
+                    errorCode = mapped.code,
+                    errorMessage = mapped.message
+                )
+                return GeminiHealthResult.NotReady(mapped.code, mapped.message)
+            }
+            throw e
+        } catch (e: Exception) {
+            val mapped = mapFirebaseAiException(e)
+            Log.e(TAG, "Firebase AI health check failed code=${mapped.code}", e)
             GeminiRuntimeState.recordConnectionCheck(
                 reachable = false,
-                primaryModel = primaryModel,
-                fallbackModel = fallbackModel,
-                imageModel = imageModel,
-                errorCode = e.code,
-                errorMessage = e.message
+                primaryModel = primaryModelName,
+                fallbackModel = fallbackModelName,
+                imageModel = imageModelName,
+                errorCode = mapped.code,
+                errorMessage = mapped.message
             )
-            GeminiHealthResult.NotReady(e.code, e.message)
+            GeminiHealthResult.NotReady(mapped.code, mapped.message)
         }
     }
 
@@ -453,16 +428,9 @@ open class YaFatouAiService(
         reasoningMode: ReasoningMode,
         onStreamChunk: (String) -> Unit
     ): String {
-        val contents = JSONArray()
-        sanitizeChatHistoryPairs(historyMessages).forEach { (role, text) ->
-            contents.put(
-                JSONObject()
-                    .put("role", role)
-                    .put("parts", JSONArray().put(JSONObject().put("text", text)))
-            )
+        val historyContents = sanitizeChatHistoryPairs(historyMessages).map { (role, text) ->
+            content(role) { text(text) }
         }
-
-        val userParts = buildAttachmentParts(attachment)
         val promptLines = buildList {
             add("[Espace: ${space.name} | Langue: $language]")
             if (!webContext.isNullOrBlank()) {
@@ -471,17 +439,23 @@ open class YaFatouAiService(
             }
             add(userText)
         }
-        userParts.put(JSONObject().put("text", promptLines.joinToString("\n")))
-        contents.put(JSONObject().put("role", "user").put("parts", userParts))
+        val userContent = buildUserContent(promptLines.joinToString("\n"), attachment)
 
-        val reply = runTextWithFailover(
-            contents = contents,
-            systemInstruction = DEFAULT_SYSTEM_INSTRUCTION,
+        return runWithFallback(
             reasoningMode = reasoningMode,
             sourceLabel = "Chat Gemini"
-        )
-        onStreamChunk(reply)
-        return reply
+        ) { model, _ ->
+            val chat = model.startChat(history = historyContents)
+            val accumulated = StringBuilder()
+            chat.sendMessageStream(userContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    accumulated.append(delta)
+                    onStreamChunk(accumulated.toString())
+                }
+            }
+            accumulated.toString().trim()
+        }
     }
 
     open suspend fun streamSinglePrompt(
@@ -490,75 +464,55 @@ open class YaFatouAiService(
         reasoningMode: ReasoningMode = ReasoningMode.BALANCED,
         onStreamChunk: (String) -> Unit
     ): String {
-        val parts = buildAttachmentParts(attachment)
-        parts.put(JSONObject().put("text", promptText))
-        val contents = JSONArray().put(JSONObject().put("role", "user").put("parts", parts))
-
-        val reply = runTextWithFailover(
-            contents = contents,
-            systemInstruction = DEFAULT_SYSTEM_INSTRUCTION,
+        val userContent = buildUserContent(promptText, attachment)
+        return runWithFallback(
             reasoningMode = reasoningMode,
             sourceLabel = "Génération IA"
-        )
-        onStreamChunk(reply)
-        return reply
+        ) { model, _ ->
+            val accumulated = StringBuilder()
+            model.generateContentStream(userContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    accumulated.append(delta)
+                    onStreamChunk(accumulated.toString())
+                }
+            }
+            accumulated.toString().trim()
+        }
     }
 
     open suspend fun generateImage(
         prompt: String,
         referenceBitmap: Bitmap? = null
     ): Bitmap? {
-        val apiKey = requireApiKey()
-        val parts = JSONArray()
-        if (referenceBitmap != null) {
-            val out = ByteArrayOutputStream()
-            referenceBitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            parts.put(
-                JSONObject().put(
-                    "inlineData",
-                    JSONObject()
-                        .put("mimeType", "image/jpeg")
-                        .put("data", Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
-                )
-            )
-        }
-        parts.put(JSONObject().put("text", prompt))
-        val contents = JSONArray().put(JSONObject().put("role", "user").put("parts", parts))
-
-        val json = invokeGenerateContent(
-            apiKey = apiKey,
-            modelName = imageModel,
-            contents = contents,
-            systemInstruction = null,
-            reasoningMode = ReasoningMode.BALANCED,
-            isImage = true
-        )
-
-        val candidates = json.optJSONArray("candidates") ?: return null
-        val respParts = candidates.optJSONObject(0)
-            ?.optJSONObject("content")
-            ?.optJSONArray("parts") ?: return null
-        for (i in 0 until respParts.length()) {
-            val base64Image = respParts.optJSONObject(i)
-                ?.optJSONObject("inlineData")
-                ?.optString("data")
-                ?.trim()
-                .orEmpty()
-            if (base64Image.isNotBlank()) {
-                val bytes = Base64.decode(base64Image, Base64.DEFAULT)
-                return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.also {
-                    GeminiRuntimeState.recordSuccess("Image IA", imageModel)
+        return try {
+            val bitmap = withTimeout(IMAGE_TIMEOUT_MS) {
+                val response = if (referenceBitmap != null) {
+                    imageGenModel.generateContent(
+                        content {
+                            image(referenceBitmap)
+                            text(prompt)
+                        }
+                    )
+                } else {
+                    imageGenModel.generateContent(prompt)
                 }
+                response.candidates.firstOrNull()
+                    ?.content?.parts?.filterIsInstance<ImagePart>()
+                    ?.firstOrNull()?.image
             }
+            if (bitmap != null) {
+                GeminiRuntimeState.recordSuccess("Image IA", imageModelName)
+            }
+            bitmap
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) {
+                throw mapFirebaseAiException(e)
+            }
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI image generation failed [${e::class.java.simpleName}]", e)
+            throw mapFirebaseAiException(e)
         }
-        return null
-    }
-
-    companion object {
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build()
     }
 }

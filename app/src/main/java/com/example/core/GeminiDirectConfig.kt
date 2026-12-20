@@ -5,15 +5,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object GeminiDirectDefaults {
-    const val BASE_URL = "https://generativelanguage.googleapis.com"
-    const val PRIMARY_MODEL = "gemini-3.8-flash"
+    const val FIREBASE_PROJECT_ID = "gen-lang-client-0373461867"
+    const val PRIMARY_MODEL = "gemini-4-hydrogen"
     const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
     const val IMAGE_MODEL = "gemini-nano-banana-2.1"
+    const val BACKEND_LABEL = "Firebase AI Logic · App Check"
 }
 
 enum class GeminiErrorCode(val code: String) {
-    API_KEY_MISSING("API_KEY_MISSING"),
-    API_KEY_INVALID("API_KEY_INVALID"),
+    APP_CHECK_ERROR("APP_CHECK_ERROR"),
     PERMISSION_DENIED("PERMISSION_DENIED"),
     MODEL_NOT_FOUND("MODEL_NOT_FOUND"),
     QUOTA_EXCEEDED("QUOTA_EXCEEDED"),
@@ -28,8 +28,8 @@ enum class GeminiErrorCode(val code: String) {
 }
 
 data class GeminiRuntimeSnapshot(
-    val hasApiKey: Boolean = false,
-    val maskedKeyHint: String = "",
+    val backendLabel: String = GeminiDirectDefaults.BACKEND_LABEL,
+    val firebaseProjectId: String = GeminiDirectDefaults.FIREBASE_PROJECT_ID,
     val primaryModel: String = GeminiDirectDefaults.PRIMARY_MODEL,
     val fallbackModel: String = GeminiDirectDefaults.FALLBACK_MODEL,
     val imageModel: String = GeminiDirectDefaults.IMAGE_MODEL,
@@ -45,16 +45,6 @@ object GeminiRuntimeState {
     val stateFlow: StateFlow<GeminiRuntimeSnapshot> = _stateFlow.asStateFlow()
 
     fun getSnapshot(): GeminiRuntimeSnapshot = _stateFlow.value
-
-    fun updateKeyPresence(hasKey: Boolean, maskedHint: String = "") {
-        _stateFlow.value = _stateFlow.value.copy(
-            hasApiKey = hasKey,
-            maskedKeyHint = if (hasKey) maskedHint else "",
-            apiReachable = if (hasKey) _stateFlow.value.apiReachable else null,
-            lastErrorCode = if (hasKey) _stateFlow.value.lastErrorCode else null,
-            lastErrorMessage = if (hasKey) _stateFlow.value.lastErrorMessage else null
-        )
-    }
 
     fun recordConnectionCheck(
         reachable: Boolean,
@@ -88,6 +78,7 @@ object GeminiRuntimeState {
 
     fun recordError(code: String, message: String) {
         _stateFlow.value = _stateFlow.value.copy(
+            apiReachable = if (code == GeminiErrorCode.APP_CHECK_ERROR.code || code == GeminiErrorCode.PERMISSION_DENIED.code) false else _stateFlow.value.apiReachable,
             lastErrorCode = code,
             lastErrorMessage = redactSecrets(message),
             lastCheckedAtMs = System.currentTimeMillis()
@@ -104,9 +95,9 @@ sealed interface GeminiHealthResult {
         val primaryModel: String,
         val fallbackModel: String,
         val imageModel: String,
-        val primaryAvailable: Boolean,
-        val fallbackAvailable: Boolean,
-        val imageAvailable: Boolean
+        val primaryAvailable: Boolean = true,
+        val fallbackAvailable: Boolean = true,
+        val imageAvailable: Boolean = true
     ) : GeminiHealthResult
 
     data class NotReady(
@@ -124,6 +115,7 @@ class GeminiApiException(
 
 fun redactSecrets(text: String): String = text
     .replace(Regex("AIza[0-9A-Za-z_-]{20,}"), "[CLÉ_MASQUÉE]")
+    .replace(Regex("AQ\\.[0-9A-Za-z_.-]{20,}"), "[CLÉ_MASQUÉE]")
     .replace(Regex("(x-goog-api-key[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")
     .replace(Regex("(GEMINI_API_KEY\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")
     .replace(Regex("([?&]key=)[^&\\s\"']+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")

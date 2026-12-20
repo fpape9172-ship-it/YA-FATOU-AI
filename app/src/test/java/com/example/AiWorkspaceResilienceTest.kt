@@ -7,14 +7,16 @@ import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.GeminiApiException
+import com.example.core.GeminiDirectDefaults
 import com.example.core.GeminiErrorCode
-import com.example.core.GeminiHealthResult
 import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.isTransientFirebaseAiFailure
+import com.example.data.mapFirebaseAiException
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -25,6 +27,9 @@ import com.example.model.ReasoningMode
 import com.example.model.SearchHistoryEntry
 import com.example.model.UserProfile
 import com.example.viewmodel.AiWorkspaceViewModel
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
@@ -36,11 +41,6 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,10 +54,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
-import java.io.ByteArrayOutputStream
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.util.Base64
 import javax.net.ssl.SSLException
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -66,7 +64,6 @@ import javax.net.ssl.SSLException
 class AiWorkspaceResilienceTest {
 
     private val testDispatcher = StandardTestDispatcher()
-    private val validTestKey = "AIzaSyResilienceTestKey1234567890abcdef"
 
     @Before
     fun setUp() {
@@ -99,21 +96,6 @@ class AiWorkspaceResilienceTest {
         Dispatchers.resetMain()
         GeminiRuntimeState.resetForTest()
     }
-
-    private fun mockHttpClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =
-        OkHttpClient.Builder()
-            .addInterceptor { chain ->
-                val req = chain.request()
-                val (code, body) = handler(req)
-                Response.Builder()
-                    .request(req)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(code)
-                    .message(if (code in 200..299) "OK" else "ERR")
-                    .body(body.toResponseBody("application/json".toMediaType()))
-                    .build()
-            }
-            .build()
 
     private fun createViewModel(
         aiService: YaFatouAiService,
@@ -236,106 +218,73 @@ class AiWorkspaceResilienceTest {
     }
 
     @Test
-    fun directGeminiClientSendsHeaderNotQueryParamFailsOverAndGeneratesImage() = runTest {
-        val sampleBmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
-        val out = ByteArrayOutputStream()
-        sampleBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-        val pngB64 = Base64.getEncoder().encodeToString(out.toByteArray())
-        sampleBmp.recycle()
+    fun firebaseAiLogicUsesSupportedModelsAndProjectId() {
+        assertEquals("gen-lang-client-0373461867", GeminiDirectDefaults.FIREBASE_PROJECT_ID)
+        assertEquals("gemini-4-hydrogen", GeminiDirectDefaults.PRIMARY_MODEL)
+        assertEquals("gemini-3.5-flash-lite", GeminiDirectDefaults.FALLBACK_MODEL)
+        assertEquals("gemini-nano-banana-2.1", GeminiDirectDefaults.IMAGE_MODEL)
+    }
 
-        val seenUrls = mutableListOf<String>()
-        val client = mockHttpClient { req ->
-            val url = req.url.toString()
-            seenUrls += url
-            assertEquals(validTestKey, req.header("x-goog-api-key"))
-            assertFalse("API key must never be sent in query string", url.contains("AIza"))
-            when {
-                url.contains("/v1beta/models?") ->
-                    200 to """{"models":[{"name":"models/gemini-3.8-flash"},{"name":"models/gemini-3.5-flash-lite"},{"name":"models/gemini-nano-banana-2.1"}]}"""
-                url.contains("gemini-3.8-flash:generateContent") ->
-                    503 to """{"error":{"message":"Overloaded"}}"""
-                url.contains("gemini-3.5-flash-lite:generateContent") ->
-                    200 to """{"candidates":[{"content":{"parts":[{"text":"Réponse de secours directe !"}]},"finishReason":"STOP"}]}"""
-                url.contains("gemini-nano-banana-2.1:generateContent") ->
-                    200 to """{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"$pngB64"}}]}}]}"""
-                else -> 404 to """{"error":{"message":"Not found"}}"""
-            }
-        }
-        val service = YaFatouAiService(apiKeyProvider = { validTestKey }, client = client)
-
-        val health = service.checkConnection()
-        assertTrue(health is GeminiHealthResult.Ready)
-        assertTrue((health as GeminiHealthResult.Ready).primaryAvailable)
-        assertTrue(health.fallbackAvailable)
-        assertTrue(health.imageAvailable)
-
-        val reply = service.streamChatTurn(
-            historyMessages = emptyList(),
-            userText = "Salut",
-            attachment = null,
-            webContext = null,
-            space = AiSpace.CHAT,
-            language = "fr",
-            reasoningMode = ReasoningMode.BALANCED,
-            onStreamChunk = {}
+    private fun newRequestTimeout(message: String): RequestTimeoutException {
+        val ctor = RequestTimeoutException::class.java.getDeclaredConstructor(
+            String::class.java,
+            Throwable::class.java,
+            List::class.java
         )
-        assertEquals("Réponse de secours directe !", reply)
-        assertTrue(seenUrls.any { it.contains("gemini-3.8-flash") })
-        assertTrue(seenUrls.any { it.contains("gemini-3.5-flash-lite") })
+        ctor.isAccessible = true
+        return ctor.newInstance(message, null, emptyList<Any>())
+    }
 
-        val img = service.generateImage("Coucher de soleil à Dakar")
-        assertTrue(img != null)
-        img?.recycle()
+    private fun newQuotaExceeded(message: String): QuotaExceededException {
+        val ctor = QuotaExceededException::class.java.getDeclaredConstructor(
+            String::class.java,
+            Throwable::class.java
+        )
+        ctor.isAccessible = true
+        return ctor.newInstance(message, null)
+    }
+
+    private fun newServerException(message: String): ServerException {
+        val ctor = ServerException::class.java.getDeclaredConstructor(
+            String::class.java,
+            Throwable::class.java
+        )
+        ctor.isAccessible = true
+        return ctor.newInstance(message, null)
     }
 
     @Test
-    fun directGeminiClientMaps400_401_403_404_429_503AndEmptyResponses() = runTest {
-        val cases = listOf(
-            (400 to """{"error":{"message":"API key not valid"}}""") to GeminiErrorCode.API_KEY_INVALID.code,
-            (401 to """{"error":{"message":"Unauthorized"}}""") to GeminiErrorCode.PERMISSION_DENIED.code,
-            (403 to """{"error":{"message":"Forbidden"}}""") to GeminiErrorCode.PERMISSION_DENIED.code,
-            (404 to """{"error":{"message":"Model missing"}}""") to GeminiErrorCode.MODEL_NOT_FOUND.code,
-            (429 to """{"error":{"message":"Quota exceeded"}}""") to GeminiErrorCode.QUOTA_EXCEEDED.code,
-            (503 to """{"error":{"message":"Unavailable"}}""") to GeminiErrorCode.SERVER_ERROR.code
-        )
-        for ((statusAndBody, expectedCode) in cases) {
-            val (status, body) = statusAndBody
-            val svc = YaFatouAiService(
-                apiKeyProvider = { validTestKey },
-                client = mockHttpClient { status to body }
-            )
-            val err = runCatching {
-                svc.streamChatTurn(emptyList(), "Test", null, null, AiSpace.CHAT, "fr", ReasoningMode.FAST) {}
-            }.exceptionOrNull()
-            assertTrue("Expected GeminiApiException for HTTP $status", err is GeminiApiException)
-            assertEquals(expectedCode, (err as GeminiApiException).code)
-            assertEquals(status, err.httpStatus)
-        }
+    fun transientFailoverRulesNeverFailOverOnAppCheckOr403() {
+        assertTrue(isTransientFirebaseAiFailure(newRequestTimeout("Timeout")))
+        assertTrue(isTransientFirebaseAiFailure(newQuotaExceeded("Quota exceeded")))
+        assertTrue(isTransientFirebaseAiFailure(newServerException("HTTP 503 overloaded")))
+        assertTrue(isTransientFirebaseAiFailure(newServerException("HTTP 429 rate limit exceeded")))
 
-        val emptySvc = YaFatouAiService(
-            apiKeyProvider = { validTestKey },
-            client = mockHttpClient {
-                200 to """{"candidates":[{"content":{"parts":[{"text":"   "}]},"finishReason":"STOP"}]}"""
-            }
-        )
-        val emptyErr = runCatching {
-            emptySvc.streamChatTurn(emptyList(), "Test", null, null, AiSpace.CHAT, "fr", ReasoningMode.FAST) {}
-        }.exceptionOrNull()
-        assertTrue(emptyErr is GeminiApiException)
-        assertEquals(GeminiErrorCode.EMPTY_RESPONSE.code, (emptyErr as GeminiApiException).code)
+        assertFalse(isTransientFirebaseAiFailure(newServerException("HTTP 403 App Check token invalid")))
+        assertFalse(isTransientFirebaseAiFailure(newServerException("HTTP 400 invalid thinking level")))
+        assertFalse(isTransientFirebaseAiFailure(newServerException("HTTP 401 unauthorized")))
+        assertFalse(isTransientFirebaseAiFailure(IllegalArgumentException("bad input")))
     }
 
     @Test
-    fun missingOrInvalidApiKeyReturnsExplicitErrorBeforeNetworkCall() = runTest {
-        val missingSvc = YaFatouAiService(apiKeyProvider = { "" })
-        val missing = missingSvc.checkConnection()
-        assertTrue(missing is GeminiHealthResult.NotReady)
-        assertEquals(GeminiErrorCode.API_KEY_MISSING.code, (missing as GeminiHealthResult.NotReady).code)
+    fun mapFirebaseAiExceptionDistinguishesAppCheckQuotaAndNetworkErrors() {
+        val appCheck = mapFirebaseAiException(newServerException("App Check attestation failed (403)"))
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, appCheck.code)
+        assertEquals(403, appCheck.httpStatus)
 
-        val invalidSvc = YaFatouAiService(apiKeyProvider = { "bad-key" })
-        val invalid = invalidSvc.checkConnection()
-        assertTrue(invalid is GeminiHealthResult.NotReady)
-        assertEquals(GeminiErrorCode.API_KEY_INVALID.code, (invalid as GeminiHealthResult.NotReady).code)
+        val quota = mapFirebaseAiException(newQuotaExceeded("Resource exhausted"))
+        assertEquals(GeminiErrorCode.QUOTA_EXCEEDED.code, quota.code)
+        assertEquals(429, quota.httpStatus)
+
+        val dns = mapFirebaseAiException(UnknownHostException("offline"))
+        assertEquals(GeminiErrorCode.NETWORK_ERROR.code, dns.code)
+
+        val ssl = mapFirebaseAiException(SSLException("cert invalid"))
+        assertEquals(GeminiErrorCode.SSL_ERROR.code, ssl.code)
+
+        val notFound = mapFirebaseAiException(newServerException("HTTP 404 model not found"))
+        assertEquals(GeminiErrorCode.MODEL_NOT_FOUND.code, notFound.code)
+        assertEquals(404, notFound.httpStatus)
     }
 
     @Test
@@ -347,7 +296,7 @@ class AiWorkspaceResilienceTest {
                 throw GeminiApiException(
                     code = GeminiErrorCode.PERMISSION_DENIED.code,
                     httpStatus = 403,
-                    message = "Clé refusée key=$fakeKey"
+                    message = "Accès refusé key=$fakeKey"
                 )
             }
         )
@@ -462,7 +411,7 @@ class AiWorkspaceResilienceTest {
             failSearchHistory = true
         )
         val vm = createViewModel(
-            aiService = FakeAiService(chatBehavior = { "Bonjour ! Réponse reçue malgré l'erreur locale." }),
+            aiService = FakeAiService(chatBehavior = { "Bonjour ! Réponse reçue via Firebase AI Logic." }),
             repository = failingRepo
         )
         var successCalled = false
@@ -475,7 +424,7 @@ class AiWorkspaceResilienceTest {
         val state = vm.chatStreamState.value
         assertTrue("Expected success despite local failure, got: $state", successCalled)
         assertTrue("Expected Success state, got: $state", state is AiStreamState.Success)
-        assertEquals("Bonjour ! Réponse reçue malgré l'erreur locale.", (state as AiStreamState.Success).text)
+        assertEquals("Bonjour ! Réponse reçue via Firebase AI Logic.", (state as AiStreamState.Success).text)
         assertEquals("Chat Gemini", GeminiRuntimeState.getSnapshot().lastSuccessSource)
     }
 }

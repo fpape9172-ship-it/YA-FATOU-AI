@@ -644,10 +644,8 @@ class AiWorkspaceViewModel(
     }
 
     companion object {
-        private val SECRET_KEY_REDACTION_REGEX = Regex("AIza[0-9A-Za-z_-]{20,}")
-
         internal fun redactSecrets(text: String): String =
-            SECRET_KEY_REDACTION_REGEX.replace(text, "[CLÉ_MASQUÉE]")
+            com.example.core.redactSecrets(text)
 
         internal fun formatAiError(e: Throwable, fallback: String): String {
             val message = redactSecrets(e.message.orEmpty().trim())

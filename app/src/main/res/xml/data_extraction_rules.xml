@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
-    <!-- Backup Room local history database and DataStore user preferences only. -->
+    <!-- Backup Room local history database and DataStore user preferences only.
+         Encrypted personal Gemini API key (yafatou_gemini_key_prefs) is intentionally excluded. -->
     <cloud-backup>
         <include domain="database" path="." />
         <include domain="file" path="datastore/" />

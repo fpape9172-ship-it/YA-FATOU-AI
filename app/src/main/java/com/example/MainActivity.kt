@@ -18,7 +18,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.core.NetworkMonitor
 import com.example.core.ThemePreferencesStore
-import com.example.core.loadAiProxyUrl
+import com.example.core.GeminiKeyStore
 import com.example.data.LocalUserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
@@ -36,8 +36,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Load public proxy server URL (never an API key) before launching the UI.
-        loadAiProxyUrl(applicationContext)
+        // Refresh non-secret presence/mask of the user's encrypted local Gemini API key.
+        GeminiKeyStore.refreshRuntimeState(applicationContext)
 
         enableEdgeToEdge()
 
@@ -70,7 +70,9 @@ fun YaFatouRootApp() {
                 )
             }
             val aiService = remember(appContext) {
-                YaFatouAiService()
+                YaFatouAiService(
+                    apiKeyProvider = { GeminiKeyStore.loadPersonalApiKey(appContext) }
+                )
             }
 
             val userDataViewModel: UserDataViewModel = viewModel(

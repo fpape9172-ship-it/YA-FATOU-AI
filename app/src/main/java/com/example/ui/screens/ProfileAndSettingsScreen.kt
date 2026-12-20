@@ -16,7 +16,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Smartphone
@@ -41,12 +42,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
-import com.example.core.AiProxyHealthResult
-import com.example.core.AiProxyRuntimeState
-import com.example.core.saveAiProxyUrl
+import com.example.core.GeminiHealthResult
+import com.example.core.GeminiKeyStore
+import com.example.core.GeminiRuntimeState
 import com.example.data.YaFatouAiService
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
@@ -89,10 +91,10 @@ fun ProfileAndSettingsScreen(
     var autoReadAloud by remember(profile.autoReadAloud) { mutableStateOf(profile.autoReadAloud) }
     var reasoningMode by remember(profile.reasoningMode) { mutableStateOf(profile.reasoningMode) }
 
-    val proxySnapshot by AiProxyRuntimeState.stateFlow.collectAsStateWithLifecycle()
-    var proxyUrlInput by remember(proxySnapshot.serverUrl) { mutableStateOf(proxySnapshot.serverUrl) }
-    var proxyUrlFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-    var isTestingServer by remember { mutableStateOf(false) }
+    val geminiSnapshot by GeminiRuntimeState.stateFlow.collectAsStateWithLifecycle()
+    var apiKeyInput by remember { mutableStateOf("") }
+    var keyFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var isTestingGemini by remember { mutableStateOf(false) }
     var healthTestStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     val languageOptions = listOf(
@@ -139,6 +141,260 @@ fun ProfileAndSettingsScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+        }
+
+        NeonGlowCard(highlighted = geminiSnapshot.hasApiKey) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Key, contentDescription = null, tint = glow.neonAccent)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Clé Gemini personnelle & Diagnostic", style = MaterialTheme.typography.titleMedium)
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = if (isOnline && geminiSnapshot.hasApiKey) Icons.Default.CheckCircle else Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = if (isOnline && geminiSnapshot.hasApiKey) glow.neonAccent else MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = when {
+                        !isOnline -> "Hors ligne · Vérifiez votre connexion Internet"
+                        geminiSnapshot.hasApiKey -> "Réseau connecté · Clé enregistrée (${geminiSnapshot.maskedKeyHint})"
+                        else -> "Aucune clé Gemini enregistrée sur cet appareil"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Créez gratuitement votre clé personnelle sur Google AI Studio (aistudio.google.com/apikey) et collez-la ci-dessous. Elle est chiffrée localement via Android Keystore, exclue des sauvegardes et envoyée uniquement en HTTPS à l'API officielle Google Gemini (sans Firebase ni serveur intermédiaire).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedTextField(
+                value = apiKeyInput,
+                onValueChange = {
+                    apiKeyInput = it
+                    if (keyFeedback != null) keyFeedback = null
+                },
+                label = { Text("Clé API Gemini personnelle (masquée)") },
+                placeholder = { Text("AIza...") },
+                visualTransformation = PasswordVisualTransformation(),
+                singleLine = true,
+                supportingText = {
+                    Text("Stockée chiffrée sur cet appareil uniquement (jamais affichée ni journalisée).")
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gemini_api_key_input")
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    GeminiKeyStore.savePersonalApiKey(context, apiKeyInput)
+                        .onSuccess { maskedHint ->
+                            apiKeyInput = ""
+                            keyFeedback = true to "Clé Gemini enregistrée et chiffrée localement ($maskedHint). Appuyez sur « Tester Gemini » pour vérifier la connexion."
+                            healthTestStatus = null
+                        }
+                        .onFailure { err ->
+                            keyFeedback = false to (err.message ?: "Impossible d'enregistrer la clé Gemini.")
+                        }
+                },
+                enabled = apiKeyInput.isNotBlank(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("save_gemini_api_key_button")
+            ) {
+                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Enregistrer ma clé Gemini")
+            }
+
+            if (geminiSnapshot.hasApiKey) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        val cleared = GeminiKeyStore.clearPersonalApiKey(context)
+                        apiKeyInput = ""
+                        healthTestStatus = null
+                        keyFeedback = if (cleared) {
+                            true to "Clé Gemini supprimée de cet appareil."
+                        } else {
+                            false to "Impossible de supprimer la clé locale."
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("delete_gemini_api_key_button")
+                ) {
+                    Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Supprimer ma clé")
+                }
+            }
+
+            keyFeedback?.let { (ok, msg) ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_key_feedback")
+                ) {
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            val diagSummary = buildString {
+                appendLine("Mode : Direct API Gemini (BYOK) · Sans Firebase")
+                appendLine("Package APK : ${context.packageName}")
+                appendLine("Build : ${if (BuildConfig.DEBUG) "Debug" else "Release"}")
+                appendLine(
+                    "Clé personnelle : " + if (geminiSnapshot.hasApiKey) {
+                        "Enregistrée chiffrée (${geminiSnapshot.maskedKeyHint})"
+                    } else {
+                        "Non configurée"
+                    }
+                )
+                appendLine(
+                    "Connexion Gemini : " + when (geminiSnapshot.apiReachable) {
+                        true -> "Validée"
+                        false -> "Échec"
+                        null -> "Non testée"
+                    }
+                )
+                appendLine("Modèle principal : ${geminiSnapshot.primaryModel}")
+                appendLine("Modèle secours : ${geminiSnapshot.fallbackModel}")
+                appendLine("Modèle image : ${geminiSnapshot.imageModel}")
+                if (!geminiSnapshot.lastErrorCode.isNullOrBlank()) {
+                    append("Dernière erreur : ${geminiSnapshot.lastErrorCode}")
+                } else {
+                    append("Dernière erreur : Aucune")
+                }
+            }
+
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, glow.cardBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("gemini_diagnostic_card")
+            ) {
+                Text(
+                    text = diagSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+
+            geminiSnapshot.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = errMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            healthTestStatus?.let { (ok, message) ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gemini_health_banner")
+                ) {
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        isTestingGemini = true
+                        healthTestStatus = null
+                        scope.launch {
+                            healthTestStatus = when (val res = aiService.checkConnection()) {
+                                is GeminiHealthResult.Ready -> {
+                                    val models = listOf(
+                                        "${res.primaryModel} (${if (res.primaryAvailable) "OK" else "indisponible"})",
+                                        "${res.fallbackModel} (${if (res.fallbackAvailable) "OK" else "indisponible"})",
+                                        "${res.imageModel} (${if (res.imageAvailable) "OK" else "indisponible"})"
+                                    ).joinToString(", ")
+                                    true to "Connexion Gemini validée. Modèles : $models."
+                                }
+                                is GeminiHealthResult.NotReady ->
+                                    false to "${res.code} : ${res.message}"
+                            }
+                            isTestingGemini = false
+                        }
+                    },
+                    enabled = !isTestingGemini,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("verify_ai_connection_button")
+                ) {
+                    if (isTestingGemini) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text("Tester Gemini")
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        val fullReport = buildString {
+                            appendLine(diagSummary)
+                            geminiSnapshot.lastErrorMessage?.let { appendLine("Détail : $it") }
+                            healthTestStatus?.let { appendLine("Test Gemini : ${it.second}") }
+                        }
+                        copyTextToClipboard(context, "Diagnostic YA FATOU AI", fullReport)
+                    },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("copy_diagnostics_button")
+                ) {
+                    Text("Copier")
+                }
+            }
         }
 
         NeonGlowCard {
@@ -288,273 +544,10 @@ fun ProfileAndSettingsScreen(
             }
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Vos conversations, favoris et recherches sont stockés directement sur cet appareil. Aucun compte ni paiement n'est requis, et aucune clé API Gemini n'est enregistrée dans l'application.",
+                text = "Vos conversations, favoris et recherches sont stockés directement sur cet appareil. Aucune clé développeur n'est intégrée dans l'APK : seule votre clé personnelle chiffrée via Android Keystore est utilisée.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-        }
-
-        NeonGlowCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Cloud, contentDescription = null, tint = glow.neonAccent)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Serveur IA & Diagnostic", style = MaterialTheme.typography.titleMedium)
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = if (isOnline && proxySnapshot.isConfigured) Icons.Default.CheckCircle else Icons.Default.Warning,
-                    contentDescription = null,
-                    tint = if (isOnline && proxySnapshot.isConfigured) glow.neonAccent else MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = when {
-                        !isOnline -> "Hors ligne · Vérifiez votre connexion Internet"
-                        proxySnapshot.isConfigured -> "Réseau connecté · Serveur intermédiaire configuré"
-                        else -> "Réseau connecté · URL du serveur IA non configurée"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            OutlinedTextField(
-                value = proxyUrlInput,
-                onValueChange = {
-                    proxyUrlInput = it
-                    if (proxyUrlFeedback != null) proxyUrlFeedback = null
-                },
-                label = { Text("URL publique du serveur IA") },
-                placeholder = { Text("https://votre-serveur-yafatou.run.app") },
-                singleLine = true,
-                supportingText = {
-                    Text(
-                        if (BuildConfig.DEBUG) {
-                            "Adresse publique du serveur intermédiaire (pas une clé API). HTTPS requis (HTTP autorisé uniquement pour 10.0.2.2 / localhost en Debug)."
-                        } else {
-                            "Adresse HTTPS publique du serveur intermédiaire (pas une clé API secrète)."
-                        }
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("ai_proxy_url_input")
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Button(
-                onClick = {
-                    saveAiProxyUrl(context, proxyUrlInput)
-                        .onSuccess { savedUrl ->
-                            proxyUrlInput = savedUrl
-                            val msg = if (savedUrl.isNotEmpty()) {
-                                "URL du serveur IA enregistrée : $savedUrl"
-                            } else {
-                                "URL personnalisée effacée."
-                            }
-                            proxyUrlFeedback = true to msg
-                            healthTestStatus = null
-                        }
-                        .onFailure { err ->
-                            proxyUrlFeedback = false to (err.message ?: "URL du serveur IA invalide.")
-                        }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("save_ai_proxy_url_button")
-            ) {
-                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Enregistrer l'URL du serveur")
-            }
-
-            proxyUrlFeedback?.let { (ok, msg) ->
-                Spacer(modifier = Modifier.height(8.dp))
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("ai_proxy_url_feedback")
-                ) {
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            val diagSummary = buildString {
-                appendLine("Mode : Local sans compte · 100% gratuit")
-                appendLine("Package APK : ${context.packageName}")
-                appendLine("Build : ${if (BuildConfig.DEBUG) "Debug" else "Release"}")
-                appendLine("Serveur IA : ${if (proxySnapshot.isConfigured) "Configuré" else "Non configuré"}")
-                if (proxySnapshot.serverUrl.isNotBlank()) {
-                    appendLine("URL serveur : ${proxySnapshot.serverUrl}")
-                }
-                appendLine(
-                    "Joignabilité : " + when (proxySnapshot.serverReachable) {
-                        true -> "Serveur joint"
-                        false -> "Injoignable"
-                        null -> "Non testé"
-                    }
-                )
-                appendLine(
-                    "Clé Gemini (serveur) : " + when (proxySnapshot.geminiConfiguredOnServer) {
-                        true -> "Configurée côté serveur"
-                        false -> "Absente côté serveur"
-                        null -> "Inconnue"
-                    }
-                )
-                if (proxySnapshot.primaryModel.isNotBlank()) {
-                    appendLine("Modèle principal : ${proxySnapshot.primaryModel}")
-                }
-                if (proxySnapshot.fallbackModel.isNotBlank()) {
-                    appendLine("Modèle secours : ${proxySnapshot.fallbackModel}")
-                }
-                if (proxySnapshot.imageModel.isNotBlank()) {
-                    appendLine("Modèle image : ${proxySnapshot.imageModel}")
-                }
-                if (!proxySnapshot.lastErrorCode.isNullOrBlank()) {
-                    append("Dernière erreur : ${proxySnapshot.lastErrorCode}")
-                } else {
-                    append("Dernière erreur : Aucune")
-                }
-            }
-
-            Surface(
-                shape = MaterialTheme.shapes.small,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, glow.cardBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("ai_proxy_diagnostic_card")
-            ) {
-                Text(
-                    text = diagSummary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(10.dp)
-                )
-            }
-
-            proxySnapshot.lastErrorMessage?.takeIf { it.isNotBlank() }?.let { errMsg ->
-                Spacer(modifier = Modifier.height(8.dp))
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = errMsg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            healthTestStatus?.let { (ok, message) ->
-                Spacer(modifier = Modifier.height(8.dp))
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = if (ok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
-                    border = BorderStroke(1.dp, if (ok) glow.neonAccent else MaterialTheme.colorScheme.error),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("ai_proxy_health_banner")
-                ) {
-                    Text(
-                        text = message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (ok) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = {
-                        isTestingServer = true
-                        healthTestStatus = null
-                        scope.launch {
-                            healthTestStatus = when (val res = aiService.checkServerHealth()) {
-                                is AiProxyHealthResult.Ready -> {
-                                    val modelInfo = buildList {
-                                        if (res.primaryModel.isNotBlank()) {
-                                            val st = when (res.primaryAvailable) {
-                                                true -> "OK"
-                                                false -> "indisponible"
-                                                null -> "non vérifié"
-                                            }
-                                            add("${res.primaryModel} ($st)")
-                                        }
-                                        if (res.fallbackModel.isNotBlank()) {
-                                            val st = when (res.fallbackAvailable) {
-                                                true -> "OK"
-                                                false -> "indisponible"
-                                                null -> "non vérifié"
-                                            }
-                                            add("${res.fallbackModel} ($st)")
-                                        }
-                                        if (res.imageModel.isNotBlank()) {
-                                            val st = when (res.imageAvailable) {
-                                                true -> "OK"
-                                                false -> "indisponible"
-                                                null -> "non vérifié"
-                                            }
-                                            add("${res.imageModel} ($st)")
-                                        }
-                                    }.joinToString(", ")
-                                    true to "Serveur IA prêt. Modèles : ${modelInfo.ifBlank { "configurés" }}."
-                                }
-                                is AiProxyHealthResult.NotReady ->
-                                    false to "${res.code} : ${res.message}"
-                            }
-                            isTestingServer = false
-                        }
-                    },
-                    enabled = !isTestingServer,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("verify_ai_connection_button")
-                ) {
-                    if (isTestingServer) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text("Tester le serveur IA")
-                    }
-                }
-                OutlinedButton(
-                    onClick = {
-                        val fullReport = buildString {
-                            appendLine(diagSummary)
-                            proxySnapshot.lastErrorMessage?.let { appendLine("Détail : $it") }
-                            healthTestStatus?.let { appendLine("Test serveur : ${it.second}") }
-                        }
-                        copyTextToClipboard(context, "Diagnostic YA FATOU AI", fullReport)
-                    },
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("copy_diagnostics_button")
-                ) {
-                    Text("Copier")
-                }
-            }
         }
     }
 }

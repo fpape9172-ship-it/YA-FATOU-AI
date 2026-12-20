@@ -7,9 +7,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.core.AiProxyErrorCode
-import com.example.core.AiProxyException
-import com.example.core.AiProxyRuntimeState
+import com.example.core.GeminiApiException
+import com.example.core.GeminiErrorCode
+import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
@@ -182,7 +182,7 @@ class AiWorkspaceViewModel(
                     it.role == "user" && it.content.trim() == cleanText
                 } == true
 
-                // Persist user turn concurrently with web search / proxy AI call to avoid
+                // Persist user turn concurrently with web search / direct Gemini call to avoid
                 // delaying Time-To-First-Token.
                 val persistUserJob = if (convId != null && !alreadyRecordedAsLastTurn) {
                     launch {
@@ -258,7 +258,7 @@ class AiWorkspaceViewModel(
                     }
                 }
 
-                AiProxyRuntimeState.recordSuccess("Chat Gemini")
+                GeminiRuntimeState.recordSuccess("Chat Gemini")
                 onSuccess()
                 _chatStreamState.value = AiStreamState.Success(reply, webBundle?.sourcesSummary)
                 if (autoReadAloud) {
@@ -266,8 +266,8 @@ class AiWorkspaceViewModel(
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Chat timed out (convId=$resolvedConversationId)", e)
-                AiProxyRuntimeState.recordError(
-                    AiProxyErrorCode.UPSTREAM_TIMEOUT.code,
+                GeminiRuntimeState.recordError(
+                    GeminiErrorCode.UPSTREAM_TIMEOUT.code,
                     "Le serveur Gemini met trop de temps à répondre."
                 )
                 _chatStreamState.value = AiStreamState.Error(
@@ -311,7 +311,7 @@ class AiWorkspaceViewModel(
                     _webSearchState.value = AiStreamState.Streaming(partial, bundle.sourcesSummary)
                 }
                 if (answer.isNotBlank()) {
-                    AiProxyRuntimeState.recordSuccess("Recherche Web")
+                    GeminiRuntimeState.recordSuccess("Recherche Web")
                     _webSearchState.value = AiStreamState.Success(answer, bundle.sourcesSummary)
                     userDataRepository.addSearchHistory(clean, answer.take(2000), AiSpace.WEB)
                         .onFailure { err -> Log.w(TAG, "Failed to save web search history", err) }
@@ -320,7 +320,7 @@ class AiWorkspaceViewModel(
                     _webSearchState.value = AiStreamState.Error("Aucun résultat généré.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Recherche Web expirée.")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Recherche Web expirée.")
                 _webSearchState.value = AiStreamState.Error("Recherche Web expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -377,7 +377,7 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
-                    AiProxyRuntimeState.recordSuccess("Études")
+                    GeminiRuntimeState.recordSuccess("Études")
                     _studyState.value = AiStreamState.Success(answer)
                     userDataRepository.addSearchHistory(
                         "[${level.label} · $subject] $clean",
@@ -389,7 +389,7 @@ class AiWorkspaceViewModel(
                     _studyState.value = AiStreamState.Error("Réponse pédagogique vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Études).")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Études).")
                 _studyState.value = AiStreamState.Error("Délai dépassé pour l'espace Études. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -436,7 +436,7 @@ class AiWorkspaceViewModel(
                     _codeState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
-                    AiProxyRuntimeState.recordSuccess("Code")
+                    GeminiRuntimeState.recordSuccess("Code")
                     _codeState.value = AiStreamState.Success(answer)
                     userDataRepository.addSearchHistory(
                         "[${codeLanguage.label}] ${clean.take(120)}",
@@ -447,7 +447,7 @@ class AiWorkspaceViewModel(
                     _codeState.value = AiStreamState.Error("Réponse de code vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Code).")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Code).")
                 _codeState.value = AiStreamState.Error("Délai dépassé. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -484,14 +484,14 @@ class AiWorkspaceViewModel(
                     _translateState.value = AiStreamState.Streaming(partial)
                 }
                 if (result.isNotBlank()) {
-                    AiProxyRuntimeState.recordSuccess("Traduction")
+                    GeminiRuntimeState.recordSuccess("Traduction")
                     _translateState.value = AiStreamState.Success(result)
                     if (autoReadAloud) voiceManager.speak(result, targetLang)
                 } else {
                     _translateState.value = AiStreamState.Error("Traduction vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Traduction expirée.")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Traduction expirée.")
                 _translateState.value = AiStreamState.Error("Traduction expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
@@ -527,7 +527,7 @@ class AiWorkspaceViewModel(
                     _docAnalyzerState.value = AiStreamState.Streaming(partial)
                 }
                 if (result.isNotBlank()) {
-                    AiProxyRuntimeState.recordSuccess("Analyse Doc/Photo")
+                    GeminiRuntimeState.recordSuccess("Analyse Doc/Photo")
                     onSuccess()
                     _docAnalyzerState.value = AiStreamState.Success(result)
                     userDataRepository.addSearchHistory(
@@ -540,7 +540,7 @@ class AiWorkspaceViewModel(
                     _docAnalyzerState.value = AiStreamState.Error("Analyse vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Analyse expirée.")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Analyse expirée.")
                 _docAnalyzerState.value = AiStreamState.Error("L'analyse a expiré. Essayez un extrait plus court.")
             } catch (e: CancellationException) {
                 throw e
@@ -567,7 +567,7 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Streaming(partial)
                 }
                 if (answer.isNotBlank()) {
-                    AiProxyRuntimeState.recordSuccess("Assistant Vocal")
+                    GeminiRuntimeState.recordSuccess("Assistant Vocal")
                     _voiceAssistantState.value = AiStreamState.Success(answer)
                     if (readAloud) {
                         voiceManager.speak(answer, language)
@@ -576,7 +576,7 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Error("Réponse vocale vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Temps de réponse dépassé (Vocal).")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Temps de réponse dépassé (Vocal).")
                 _voiceAssistantState.value = AiStreamState.Error("Temps de réponse dépassé.")
             } catch (e: CancellationException) {
                 throw e
@@ -603,14 +603,14 @@ class AiWorkspaceViewModel(
             try {
                 val bitmap = aiService.generateImage(clean, referenceBitmap)
                 if (bitmap != null) {
-                    AiProxyRuntimeState.recordSuccess("Image IA")
+                    GeminiRuntimeState.recordSuccess("Image IA")
                     onSuccess()
                     _imageGenState.value = ImageGenUiState.Success(bitmap, clean)
                 } else {
                     _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le serveur.")
                 }
             } catch (e: TimeoutCancellationException) {
-                AiProxyRuntimeState.recordError(AiProxyErrorCode.UPSTREAM_TIMEOUT.code, "Génération d'image expirée.")
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Génération d'image expirée.")
                 _imageGenState.value = ImageGenUiState.Error("Génération d'image expirée après 60 secondes.")
             } catch (e: CancellationException) {
                 throw e
@@ -630,15 +630,15 @@ class AiWorkspaceViewModel(
 
     internal fun recordAndFormatAiError(e: Throwable, fallback: String, source: String): String {
         val code = when (e) {
-            is AiProxyException -> e.code
-            is TimeoutCancellationException, is SocketTimeoutException -> AiProxyErrorCode.UPSTREAM_TIMEOUT.code
-            is UnknownHostException -> AiProxyErrorCode.NETWORK_ERROR.code
-            is SSLException -> AiProxyErrorCode.SSL_ERROR.code
-            is IOException -> AiProxyErrorCode.NETWORK_ERROR.code
-            else -> AiProxyErrorCode.SERVER_ERROR.code
+            is GeminiApiException -> e.code
+            is TimeoutCancellationException, is SocketTimeoutException -> GeminiErrorCode.UPSTREAM_TIMEOUT.code
+            is UnknownHostException -> GeminiErrorCode.NETWORK_ERROR.code
+            is SSLException -> GeminiErrorCode.SSL_ERROR.code
+            is IOException -> GeminiErrorCode.NETWORK_ERROR.code
+            else -> GeminiErrorCode.SERVER_ERROR.code
         }
         val formatted = formatAiError(e, fallback)
-        AiProxyRuntimeState.recordError(code, formatted)
+        GeminiRuntimeState.recordError(code, formatted)
         Log.e(TAG, "AI failure [$source] code=$code msg=$formatted", e)
         return formatted
     }
@@ -653,22 +653,22 @@ class AiWorkspaceViewModel(
             val message = redactSecrets(e.message.orEmpty().trim())
             val lower = message.lowercase()
             return when {
-                e is AiProxyException -> {
+                e is GeminiApiException -> {
                     val statusSuffix = if (e.httpStatus > 0) " (HTTP ${e.httpStatus})" else ""
                     "${redactSecrets(e.message)} [${e.code}]$statusSuffix"
                 }
 
                 e is TimeoutCancellationException || e is SocketTimeoutException || "timeout" in lower || "timed out" in lower ->
-                    "La connexion avec le serveur Gemini a expiré. Vérifiez votre réseau ou passez en mode Rapide."
+                    "La connexion avec Google Gemini a expiré. Vérifiez votre réseau ou passez en mode Rapide."
 
                 e is UnknownHostException || "unable to resolve host" in lower || "dns" in lower ->
-                    "Serveur IA introuvable (DNS). Vérifiez votre connexion Internet et l'URL du serveur dans Profil & Paramètres."
+                    "Serveur Google Gemini introuvable (DNS). Vérifiez votre connexion Internet."
 
                 e is SSLException || "ssl" in lower ->
-                    "Erreur de certificat sécurisé (SSL). Vérifiez la date et l'heure du téléphone ainsi que l'URL HTTPS du serveur."
+                    "Erreur de certificat sécurisé (SSL). Vérifiez la date et l'heure du téléphone."
 
                 e is ConnectException || e is EOFException || e is IOException ->
-                    "Connexion réseau interrompue vers le serveur IA. Touchez Réessayer."
+                    "Connexion réseau interrompue vers Google Gemini. Touchez Réessayer."
 
                 message.isNotBlank() -> message
                 else -> fallback

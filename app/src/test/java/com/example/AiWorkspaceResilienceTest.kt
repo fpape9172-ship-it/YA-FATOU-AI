@@ -6,10 +6,10 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import androidx.test.core.app.ApplicationProvider
-import com.example.core.AiProxyErrorCode
-import com.example.core.AiProxyException
-import com.example.core.AiProxyHealthResult
-import com.example.core.AiProxyRuntimeState
+import com.example.core.GeminiApiException
+import com.example.core.GeminiErrorCode
+import com.example.core.GeminiHealthResult
+import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
@@ -66,11 +66,12 @@ import javax.net.ssl.SSLException
 class AiWorkspaceResilienceTest {
 
     private val testDispatcher = StandardTestDispatcher()
+    private val validTestKey = "AIzaSyResilienceTestKey1234567890abcdef"
 
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
-        AiProxyRuntimeState.resetForTest()
+        GeminiRuntimeState.resetForTest()
         val context = ApplicationProvider.getApplicationContext<Context>()
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val shadowCm = Shadows.shadowOf(cm)
@@ -96,7 +97,7 @@ class AiWorkspaceResilienceTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
-        AiProxyRuntimeState.resetForTest()
+        GeminiRuntimeState.resetForTest()
     }
 
     private fun mockHttpClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =
@@ -235,30 +236,40 @@ class AiWorkspaceResilienceTest {
     }
 
     @Test
-    fun proxyServiceHandlesChatGenerateImageAndHealthRoundTrips() = runTest {
+    fun directGeminiClientSendsHeaderNotQueryParamFailsOverAndGeneratesImage() = runTest {
         val sampleBmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         val out = ByteArrayOutputStream()
         sampleBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
         val pngB64 = Base64.getEncoder().encodeToString(out.toByteArray())
         sampleBmp.recycle()
 
+        val seenUrls = mutableListOf<String>()
         val client = mockHttpClient { req ->
-            when (req.url.encodedPath) {
-                "/health" -> 200 to """{"ok":true,"geminiConfigured":true,"primaryModel":"gemini-3.8-flash","fallbackModel":"gemini-3.5-flash-lite","imageModel":"gemini-nano-banana-2.1"}"""
-                "/api/ai/models" -> 200 to """{"primaryAvailable":true,"fallbackAvailable":true,"imageAvailable":true}"""
-                "/api/ai/chat" -> 200 to """{"text":"Bonjour depuis le proxy !","model":"gemini-3.8-flash"}"""
-                "/api/ai/generate" -> 200 to """{"text":"Résumé généré","model":"gemini-3.8-flash"}"""
-                "/api/ai/image" -> 200 to """{"imageBase64":"$pngB64","mimeType":"image/png","model":"gemini-nano-banana-2.1"}"""
-                else -> 404 to """{"error":"NOT_FOUND","message":"Route absente"}"""
+            val url = req.url.toString()
+            seenUrls += url
+            assertEquals(validTestKey, req.header("x-goog-api-key"))
+            assertFalse("API key must never be sent in query string", url.contains("AIza"))
+            when {
+                url.contains("/v1beta/models?") ->
+                    200 to """{"models":[{"name":"models/gemini-3.8-flash"},{"name":"models/gemini-3.5-flash-lite"},{"name":"models/gemini-nano-banana-2.1"}]}"""
+                url.contains("gemini-3.8-flash:generateContent") ->
+                    503 to """{"error":{"message":"Overloaded"}}"""
+                url.contains("gemini-3.5-flash-lite:generateContent") ->
+                    200 to """{"candidates":[{"content":{"parts":[{"text":"Réponse de secours directe !"}]},"finishReason":"STOP"}]}"""
+                url.contains("gemini-nano-banana-2.1:generateContent") ->
+                    200 to """{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"$pngB64"}}]}}]}"""
+                else -> 404 to """{"error":{"message":"Not found"}}"""
             }
         }
-        val service = YaFatouAiService(baseUrlProvider = { "https://proxy.example.com" }, client = client)
+        val service = YaFatouAiService(apiKeyProvider = { validTestKey }, client = client)
 
-        val health = service.checkServerHealth()
-        assertTrue(health is AiProxyHealthResult.Ready)
-        assertEquals("gemini-3.8-flash", (health as AiProxyHealthResult.Ready).primaryModel)
+        val health = service.checkConnection()
+        assertTrue(health is GeminiHealthResult.Ready)
+        assertTrue((health as GeminiHealthResult.Ready).primaryAvailable)
+        assertTrue(health.fallbackAvailable)
+        assertTrue(health.imageAvailable)
 
-        val chatReply = service.streamChatTurn(
+        val reply = service.streamChatTurn(
             historyMessages = emptyList(),
             userText = "Salut",
             attachment = null,
@@ -268,71 +279,73 @@ class AiWorkspaceResilienceTest {
             reasoningMode = ReasoningMode.BALANCED,
             onStreamChunk = {}
         )
-        assertEquals("Bonjour depuis le proxy !", chatReply)
+        assertEquals("Réponse de secours directe !", reply)
+        assertTrue(seenUrls.any { it.contains("gemini-3.8-flash") })
+        assertTrue(seenUrls.any { it.contains("gemini-3.5-flash-lite") })
 
-        val genReply = service.streamSinglePrompt("Résume", null, ReasoningMode.FAST) {}
-        assertEquals("Résumé généré", genReply)
-
-        val img = service.generateImage("Soleil à Dakar")
+        val img = service.generateImage("Coucher de soleil à Dakar")
         assertTrue(img != null)
         img?.recycle()
     }
 
     @Test
-    fun proxyServiceMaps503_403_404_429_504AndEmptyResponsesClearly() = runTest {
+    fun directGeminiClientMaps400_401_403_404_429_503AndEmptyResponses() = runTest {
         val cases = listOf(
-            503 to """{"error":"GEMINI_NOT_CONFIGURED","message":"Clé serveur absente"}""" to AiProxyErrorCode.GEMINI_NOT_CONFIGURED.code,
-            403 to """{"error":"GEMINI_AUTH_ERROR","message":"Clé refusée"}""" to AiProxyErrorCode.GEMINI_AUTH_ERROR.code,
-            404 to """{"error":"MODEL_NOT_FOUND","message":"Modèle introuvable"}""" to AiProxyErrorCode.MODEL_NOT_FOUND.code,
-            429 to """{"error":"RATE_LIMITED","message":"Trop de requêtes"}""" to AiProxyErrorCode.RATE_LIMITED.code,
-            504 to """{"error":"UPSTREAM_TIMEOUT","message":"Délai dépassé"}""" to AiProxyErrorCode.UPSTREAM_TIMEOUT.code
+            (400 to """{"error":{"message":"API key not valid"}}""") to GeminiErrorCode.API_KEY_INVALID.code,
+            (401 to """{"error":{"message":"Unauthorized"}}""") to GeminiErrorCode.PERMISSION_DENIED.code,
+            (403 to """{"error":{"message":"Forbidden"}}""") to GeminiErrorCode.PERMISSION_DENIED.code,
+            (404 to """{"error":{"message":"Model missing"}}""") to GeminiErrorCode.MODEL_NOT_FOUND.code,
+            (429 to """{"error":{"message":"Quota exceeded"}}""") to GeminiErrorCode.QUOTA_EXCEEDED.code,
+            (503 to """{"error":{"message":"Unavailable"}}""") to GeminiErrorCode.SERVER_ERROR.code
         )
         for ((statusAndBody, expectedCode) in cases) {
             val (status, body) = statusAndBody
             val svc = YaFatouAiService(
-                baseUrlProvider = { "https://proxy.example.com" },
+                apiKeyProvider = { validTestKey },
                 client = mockHttpClient { status to body }
             )
             val err = runCatching {
                 svc.streamChatTurn(emptyList(), "Test", null, null, AiSpace.CHAT, "fr", ReasoningMode.FAST) {}
             }.exceptionOrNull()
-            assertTrue("Expected AiProxyException for HTTP $status", err is AiProxyException)
-            assertEquals(expectedCode, (err as AiProxyException).code)
+            assertTrue("Expected GeminiApiException for HTTP $status", err is GeminiApiException)
+            assertEquals(expectedCode, (err as GeminiApiException).code)
             assertEquals(status, err.httpStatus)
         }
 
         val emptySvc = YaFatouAiService(
-            baseUrlProvider = { "https://proxy.example.com" },
-            client = mockHttpClient { 200 to """{"text":"   ","model":"gemini-3.8-flash"}""" }
+            apiKeyProvider = { validTestKey },
+            client = mockHttpClient {
+                200 to """{"candidates":[{"content":{"parts":[{"text":"   "}]},"finishReason":"STOP"}]}"""
+            }
         )
         val emptyErr = runCatching {
             emptySvc.streamChatTurn(emptyList(), "Test", null, null, AiSpace.CHAT, "fr", ReasoningMode.FAST) {}
         }.exceptionOrNull()
-        assertTrue(emptyErr is AiProxyException)
-        assertEquals(AiProxyErrorCode.EMPTY_RESPONSE.code, (emptyErr as AiProxyException).code)
+        assertTrue(emptyErr is GeminiApiException)
+        assertEquals(GeminiErrorCode.EMPTY_RESPONSE.code, (emptyErr as GeminiApiException).code)
     }
 
     @Test
-    fun proxyHealthReportsGeminiNotConfiguredOnServer() = runTest {
-        val svc = YaFatouAiService(
-            baseUrlProvider = { "https://proxy.example.com" },
-            client = mockHttpClient {
-                200 to """{"ok":true,"geminiConfigured":false,"primaryModel":"gemini-3.8-flash"}"""
-            }
-        )
-        val res = svc.checkServerHealth()
-        assertTrue(res is AiProxyHealthResult.NotReady)
-        assertEquals(AiProxyErrorCode.GEMINI_NOT_CONFIGURED.code, (res as AiProxyHealthResult.NotReady).code)
+    fun missingOrInvalidApiKeyReturnsExplicitErrorBeforeNetworkCall() = runTest {
+        val missingSvc = YaFatouAiService(apiKeyProvider = { "" })
+        val missing = missingSvc.checkConnection()
+        assertTrue(missing is GeminiHealthResult.NotReady)
+        assertEquals(GeminiErrorCode.API_KEY_MISSING.code, (missing as GeminiHealthResult.NotReady).code)
+
+        val invalidSvc = YaFatouAiService(apiKeyProvider = { "bad-key" })
+        val invalid = invalidSvc.checkConnection()
+        assertTrue(invalid is GeminiHealthResult.NotReady)
+        assertEquals(GeminiErrorCode.API_KEY_INVALID.code, (invalid as GeminiHealthResult.NotReady).code)
     }
 
     @Test
-    fun proxyErrorRedactsSecretsAndUpdatesRuntimeState() = runTest {
+    fun apiErrorRedactsSecretsAndUpdatesRuntimeState() = runTest {
         val fakeKey = "AIza" + "M".repeat(35)
         val repo = FakeUserDataRepository()
         val ai = FakeAiService(
             chatBehavior = {
-                throw AiProxyException(
-                    code = AiProxyErrorCode.GEMINI_AUTH_ERROR.code,
+                throw GeminiApiException(
+                    code = GeminiErrorCode.PERMISSION_DENIED.code,
                     httpStatus = 403,
                     message = "Clé refusée key=$fakeKey"
                 )
@@ -359,10 +372,10 @@ class AiWorkspaceResilienceTest {
         val state = vm.chatStreamState.value
         assertTrue("Expected Error state, got: $state", state is AiStreamState.Error)
         val msg = (state as AiStreamState.Error).message
-        assertTrue("Unexpected error message: $msg", msg.contains("GEMINI_AUTH_ERROR"))
+        assertTrue("Unexpected error message: $msg", msg.contains("PERMISSION_DENIED"))
         assertFalse(msg.contains(fakeKey))
         assertTrue("Key was not masked in: $msg", msg.contains("[CLÉ_MASQUÉE]"))
-        assertEquals(AiProxyErrorCode.GEMINI_AUTH_ERROR.code, AiProxyRuntimeState.getSnapshot().lastErrorCode)
+        assertEquals(GeminiErrorCode.PERMISSION_DENIED.code, GeminiRuntimeState.getSnapshot().lastErrorCode)
     }
 
     @Test
@@ -463,6 +476,6 @@ class AiWorkspaceResilienceTest {
         assertTrue("Expected success despite local failure, got: $state", successCalled)
         assertTrue("Expected Success state, got: $state", state is AiStreamState.Success)
         assertEquals("Bonjour ! Réponse reçue malgré l'erreur locale.", (state as AiStreamState.Success).text)
-        assertEquals("Chat Gemini", AiProxyRuntimeState.getSnapshot().lastSuccessSource)
+        assertEquals("Chat Gemini", GeminiRuntimeState.getSnapshot().lastSuccessSource)
     }
 }

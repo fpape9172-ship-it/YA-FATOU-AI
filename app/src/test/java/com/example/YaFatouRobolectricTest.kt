@@ -11,20 +11,19 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.core.AiProxyErrorCode
-import com.example.core.AiProxyException
-import com.example.core.AiProxyHealthResult
-import com.example.core.AiProxyRuntimeState
+import com.example.core.GeminiApiException
+import com.example.core.GeminiDirectDefaults
+import com.example.core.GeminiErrorCode
+import com.example.core.GeminiHealthResult
+import com.example.core.GeminiKeyStore
+import com.example.core.GeminiRuntimeState
+import com.example.core.LocalKeyCipher
 import com.example.core.ThemePreferencesStore
 import com.example.core.createCameraPhotoUri
-import com.example.core.isValidProxyUrl
-import com.example.core.loadAiProxyUrl
 import com.example.core.redactSecrets
-import com.example.core.saveAiProxyUrl
 import com.example.data.AttachmentProcessor
 import com.example.data.LocalUserDataRepository
 import com.example.data.YaFatouAiService
@@ -58,6 +57,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -69,6 +69,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.SecureRandom
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.SSLException
 
 @RunWith(RobolectricTestRunner::class)
@@ -78,11 +82,42 @@ class YaFatouRobolectricTest {
     @get:Rule
     val composeTestRule = createComposeRule()
 
+    private val originalCipher = GeminiKeyStore.cipherProvider
+
+    /**
+     * Real AES-256-GCM in-memory cipher for Robolectric JVM tests (where AndroidKeyStore provider is unavailable).
+     */
+    private val testAesGcmCipher = object : LocalKeyCipher {
+        private val secretKey = KeyGenerator.getInstance("AES").apply { init(256, SecureRandom()) }.generateKey()
+
+        override fun encrypt(plainBytes: ByteArray): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+            val iv = cipher.iv
+            val enc = cipher.doFinal(plainBytes)
+            return iv + enc
+        }
+
+        override fun decrypt(payload: ByteArray): ByteArray {
+            val iv = payload.copyOfRange(0, 12)
+            val enc = payload.copyOfRange(12, payload.size)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, iv))
+            return cipher.doFinal(enc)
+        }
+    }
+
     @Before
-    fun resetProxyState() {
-        AiProxyRuntimeState.resetForTest()
+    fun setUp() {
+        GeminiRuntimeState.resetForTest()
+        GeminiKeyStore.cipherProvider = testAesGcmCipher
         val context = ApplicationProvider.getApplicationContext<Context>()
-        saveAiProxyUrl(context, "")
+        GeminiKeyStore.clearPersonalApiKey(context)
+    }
+
+    @After
+    fun tearDown() {
+        GeminiKeyStore.cipherProvider = originalCipher
     }
 
     private fun mockJsonClient(handler: (okhttp3.Request) -> Pair<Int, String>): OkHttpClient =
@@ -101,33 +136,44 @@ class YaFatouRobolectricTest {
             .build()
 
     @Test
-    fun verifyAppResourcesAndNoEmbeddedApiKey() {
+    fun verifyAppResourcesAndNoEmbeddedApiKeyOrFirebase() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("YA FATOU AI", context.getString(R.string.app_name))
         assertEquals("com.aistudio.yafatouai.x9k4mv", context.packageName)
-        assertFalse(BuildConfig.AI_PROXY_URL.contains("AIza"))
+        assertEquals("https://generativelanguage.googleapis.com", GeminiDirectDefaults.BASE_URL)
+        assertEquals("gemini-nano-banana-2.1", GeminiDirectDefaults.IMAGE_MODEL)
     }
 
     @Test
-    fun aiProxyConfigValidatesUrlsPersistsAndRedactsSecrets() {
+    fun geminiKeyStoreEncryptsPersistsMasksClearsAndValidatesFormat() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val sampleKey = "AIzaSyTestPersonalKey1234567890abcdef12"
 
-        assertTrue(isValidProxyUrl("https://ya-fatou-proxy.run.app", allowCleartextLocal = false))
-        assertFalse(isValidProxyUrl("http://ya-fatou-proxy.run.app", allowCleartextLocal = false))
-        assertFalse(isValidProxyUrl("http://ya-fatou-proxy.run.app", allowCleartextLocal = true))
-        assertFalse(isValidProxyUrl("http://10.0.2.2:8080", allowCleartextLocal = false))
-        assertTrue(isValidProxyUrl("http://10.0.2.2:8080", allowCleartextLocal = true))
-        assertTrue(isValidProxyUrl("http://localhost:8080", allowCleartextLocal = true))
-        assertFalse(isValidProxyUrl("ftp://example.com", allowCleartextLocal = true))
+        assertFalse(GeminiKeyStore.isValidGeminiApiKeyFormat(""))
+        assertFalse(GeminiKeyStore.isValidGeminiApiKeyFormat("not-a-gemini-key"))
+        assertFalse(GeminiKeyStore.isValidGeminiApiKeyFormat("AIzaPlaceholderKey123456789012345678"))
+        assertTrue(GeminiKeyStore.isValidGeminiApiKeyFormat(sampleKey))
 
-        assertTrue(saveAiProxyUrl(context, "http://insecure.example.com").isFailure)
-        val saved = saveAiProxyUrl(context, "https://proxy.example.com/").getOrThrow()
-        assertEquals("https://proxy.example.com", saved)
-        assertEquals("https://proxy.example.com", loadAiProxyUrl(context))
+        assertTrue(GeminiKeyStore.savePersonalApiKey(context, "bad").isFailure)
+        val masked = GeminiKeyStore.savePersonalApiKey(context, "  $sampleKey  ").getOrThrow()
+        assertEquals("AIza••••ef12", masked)
+        assertFalse(masked.contains(sampleKey))
+        assertTrue(GeminiKeyStore.hasPersonalApiKey(context))
+        assertEquals(sampleKey, GeminiKeyStore.loadPersonalApiKey(context))
 
-        val fakeKey = "AIza" + "K".repeat(35)
-        val redacted = redactSecrets("Erreur près de $fakeKey")
-        assertFalse(redacted.contains(fakeKey))
+        // Raw key must never be stored in plaintext inside SharedPreferences
+        val rawPrefs = context.getSharedPreferences("yafatou_gemini_key_prefs", Context.MODE_PRIVATE)
+        val storedValue = rawPrefs.getString("enc_personal_gemini_key", "").orEmpty()
+        assertTrue(storedValue.isNotBlank())
+        assertFalse(storedValue.contains(sampleKey))
+        assertFalse(storedValue.contains("AIza"))
+
+        assertTrue(GeminiKeyStore.clearPersonalApiKey(context))
+        assertFalse(GeminiKeyStore.hasPersonalApiKey(context))
+        assertEquals("", GeminiKeyStore.loadPersonalApiKey(context))
+
+        val redacted = redactSecrets("key=$sampleKey x-goog-api-key: $sampleKey")
+        assertFalse(redacted.contains(sampleKey))
         assertTrue(redacted.contains("[CLÉ_MASQUÉE]"))
     }
 
@@ -279,16 +325,19 @@ class YaFatouRobolectricTest {
     }
 
     @Test
-    fun profileScreenShowsProxySettingsSavesUrlAndTestsServerWithoutFirebaseOrPremium() {
+    fun profileScreenSavesPersonalKeyTestsGeminiAndAllowsDeletion() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sampleKey = "AIzaSyProfileTestKey1234567890abcdef99"
         var savedTheme: AppThemeMode? = null
         val client = mockJsonClient { req ->
-            when (req.url.encodedPath) {
-                "/health" -> 200 to """{"ok":true,"geminiConfigured":true,"primaryModel":"gemini-3.8-flash","fallbackModel":"gemini-3.5-flash-lite","imageModel":"gemini-nano-banana-2.1"}"""
-                "/api/ai/models" -> 200 to """{"primaryAvailable":true,"fallbackAvailable":true,"imageAvailable":true}"""
-                else -> 404 to """{"error":"NOT_FOUND","message":"Route inconnue"}"""
-            }
+            assertEquals(sampleKey, req.header("x-goog-api-key"))
+            assertFalse(req.url.toString().contains("AIza"))
+            200 to """{"models":[{"name":"models/gemini-3.8-flash"},{"name":"models/gemini-3.5-flash-lite"},{"name":"models/gemini-nano-banana-2.1"}]}"""
         }
-        val service = YaFatouAiService(client = client)
+        val service = YaFatouAiService(
+            apiKeyProvider = { GeminiKeyStore.loadPersonalApiKey(context) },
+            client = client
+        )
 
         composeTestRule.setContent {
             YaFatouAiTheme {
@@ -306,28 +355,32 @@ class YaFatouRobolectricTest {
 
         composeTestRule.onNodeWithTag("optional_google_sign_in_button").assertDoesNotExist()
         composeTestRule.onNodeWithTag("open_premium_screen_button").assertDoesNotExist()
-        composeTestRule.onNodeWithTag("debug_appcheck_token_input").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ai_proxy_url_input").assertDoesNotExist()
 
-        composeTestRule.onNodeWithTag("ai_proxy_url_input").performScrollTo().performTextClearance()
-        composeTestRule.onNodeWithTag("ai_proxy_url_input").performTextInput("https://proxy.yafatou.example")
-        composeTestRule.onNodeWithTag("save_ai_proxy_url_button").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("gemini_api_key_input").performScrollTo().performTextInput(sampleKey)
+        composeTestRule.onNodeWithTag("save_gemini_api_key_button").performScrollTo().performClick()
         composeTestRule.waitForIdle()
-        assertEquals("https://proxy.yafatou.example", AiProxyRuntimeState.getSnapshot().serverUrl)
-        composeTestRule.onNodeWithTag("ai_proxy_url_feedback").performScrollTo().assertIsDisplayed()
+        assertTrue(GeminiKeyStore.hasPersonalApiKey(context))
+        assertEquals("AIza••••ef99", GeminiRuntimeState.getSnapshot().maskedKeyHint)
+        composeTestRule.onNodeWithTag("gemini_key_feedback").performScrollTo().assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("verify_ai_connection_button").performScrollTo().performClick()
         composeTestRule.waitUntil(timeoutMillis = 5000) {
-            AiProxyRuntimeState.getSnapshot().serverReachable == true
+            GeminiRuntimeState.getSnapshot().apiReachable == true
         }
         composeTestRule.onNodeWithTag("copy_diagnostics_button").performScrollTo().assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("delete_gemini_api_key_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertFalse(GeminiKeyStore.hasPersonalApiKey(context))
     }
 
     @Test
-    fun profileScreenShowsNotConfiguredErrorWhenTestingWithoutProxyUrl() = runBlocking {
-        val service = YaFatouAiService(baseUrlProvider = { "" })
-        val result = service.checkServerHealth()
-        assertTrue(result is AiProxyHealthResult.NotReady)
-        assertEquals(AiProxyErrorCode.PROXY_NOT_CONFIGURED.code, (result as AiProxyHealthResult.NotReady).code)
+    fun checkConnectionReturnsApiKeyMissingWhenNoKeyStored() = runBlocking {
+        val service = YaFatouAiService(apiKeyProvider = { "" })
+        val result = service.checkConnection()
+        assertTrue(result is GeminiHealthResult.NotReady)
+        assertEquals(GeminiErrorCode.API_KEY_MISSING.code, (result as GeminiHealthResult.NotReady).code)
     }
 
     @Test
@@ -339,7 +392,7 @@ class YaFatouRobolectricTest {
                     profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
                     activeConversationId = "conv-1",
                     messagesState = UiState.Success(emptyList()),
-                    streamState = AiStreamState.Error("Serveur intermédiaire non configuré [PROXY_NOT_CONFIGURED]"),
+                    streamState = AiStreamState.Error("Aucune clé Gemini configurée [API_KEY_MISSING]"),
                     isListening = false,
                     isSpeaking = false,
                     onSendTurn = { _, _, _, _, _ -> },
@@ -358,7 +411,7 @@ class YaFatouRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("chat_error_banner").assertIsDisplayed()
         composeTestRule.onNodeWithText("Erreur YA FATOU AI").assertIsDisplayed()
-        composeTestRule.onNodeWithText("PROXY_NOT_CONFIGURED", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("API_KEY_MISSING", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithTag("chat_retry_button").assertIsDisplayed().performClick()
         assertTrue(retried)
     }
@@ -488,28 +541,28 @@ class YaFatouRobolectricTest {
     }
 
     @Test
-    fun formatAiErrorHandlesProxyCodesNetworkDnsSslTimeoutAndRedactsSecrets() {
+    fun formatAiErrorHandlesDirectGeminiCodesNetworkDnsSslTimeoutAndRedactsSecrets() {
         val fakeKey = "AIza" + "x".repeat(35)
 
         val timeoutMsg = AiWorkspaceViewModel.formatAiError(SocketTimeoutException("Read timed out"), "Fallback")
         assertTrue(timeoutMsg.contains("expiré", ignoreCase = true))
 
-        val dnsMsg = AiWorkspaceViewModel.formatAiError(UnknownHostException("proxy.yafatou.app"), "Fallback")
+        val dnsMsg = AiWorkspaceViewModel.formatAiError(UnknownHostException("generativelanguage.googleapis.com"), "Fallback")
         assertTrue(dnsMsg.contains("DNS", ignoreCase = true))
 
         val sslMsg = AiWorkspaceViewModel.formatAiError(SSLException("Trust anchor not found"), "Fallback")
         assertTrue(sslMsg.contains("SSL", ignoreCase = true))
 
-        val proxyErr = AiProxyException(
-            code = AiProxyErrorCode.GEMINI_AUTH_ERROR.code,
+        val apiErr = GeminiApiException(
+            code = GeminiErrorCode.PERMISSION_DENIED.code,
             httpStatus = 403,
             message = "Clé refusée key=$fakeKey"
         )
-        val formattedProxy = AiWorkspaceViewModel.formatAiError(proxyErr, "Fallback")
-        assertTrue(formattedProxy.contains("GEMINI_AUTH_ERROR"))
-        assertTrue(formattedProxy.contains("403"))
-        assertFalse(formattedProxy.contains(fakeKey))
-        assertTrue(formattedProxy.contains("[CLÉ_MASQUÉE]"))
+        val formattedErr = AiWorkspaceViewModel.formatAiError(apiErr, "Fallback")
+        assertTrue(formattedErr.contains("PERMISSION_DENIED"))
+        assertTrue(formattedErr.contains("403"))
+        assertFalse(formattedErr.contains(fakeKey))
+        assertTrue(formattedErr.contains("[CLÉ_MASQUÉE]"))
     }
 
     @Test

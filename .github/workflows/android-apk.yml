@@ -221,8 +221,6 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace --info
 
       - name: Verify Release compilation and lint checks
-        env:
-          AI_PROXY_URL: ${{ secrets.AI_PROXY_URL }}
         run: ./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon --stacktrace --info
 
       - name: Assemble installable Debug APK
@@ -297,7 +295,6 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          AI_PROXY_URL: ${{ secrets.AI_PROXY_URL }}
         run: |
           set -euo pipefail
           if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"; then

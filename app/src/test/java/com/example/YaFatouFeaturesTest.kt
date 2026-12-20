@@ -7,7 +7,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import com.example.core.AiProxyRuntimeState
+import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
 import com.example.core.ThemePreferencesStore
 import com.example.data.LocalUserDataRepository
@@ -65,7 +65,7 @@ class YaFatouFeaturesTest {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         context = ApplicationProvider.getApplicationContext()
-        AiProxyRuntimeState.resetForTest()
+        GeminiRuntimeState.resetForTest()
         setOnline(true)
         localDb = Room.inMemoryDatabaseBuilder(context, YaFatouLocalDatabase::class.java)
             .allowMainThreadQueries()
@@ -79,7 +79,7 @@ class YaFatouFeaturesTest {
     fun tearDown() {
         localDb.close()
         Dispatchers.resetMain()
-        AiProxyRuntimeState.resetForTest()
+        GeminiRuntimeState.resetForTest()
     }
 
     private fun setOnline(online: Boolean) {

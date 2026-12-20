@@ -27,14 +27,6 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-    val rawAiProxyUrl = System.getenv("AI_PROXY_URL")?.trim()
-      ?: rootProject.file(".env").takeIf { it.exists() }?.readLines()
-        ?.firstOrNull { it.trimStart().startsWith("AI_PROXY_URL=") }
-        ?.substringAfter("=")?.trim()?.trim('"')
-      ?: ""
-    val escapedAiProxyUrl = rawAiProxyUrl.replace("\\", "\\\\").replace("\"", "\\\"")
-    buildConfigField("String", "AI_PROXY_URL", "\"$escapedAiProxyUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

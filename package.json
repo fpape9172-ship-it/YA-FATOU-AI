@@ -1,0 +1,15 @@
+{
+  "name": "ya-fatou-ai-proxy",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Serveur intermédiaire sécurisé Gemini pour YA FATOU AI (sans Firebase, sans Premium).",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/proxy.test.js"
+  },
+  "dependencies": {}
+}

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
-import { loadConfig } from "../src/config.js";
+import { fileURLToPath } from "node:url";
+import { isValidModelId, loadConfig, redactSecrets } from "../src/config.js";
 import { createGeminiProxyClient, sanitizeHistory } from "../src/geminiProxy.js";
 import { createAiProxyServer } from "../src/server.js";
 
@@ -207,3 +210,70 @@ test("sanitizeHistory enforces user->model alternation", () => {
     { role: "model", text: "m1" },
   ]);
 });
+
+test("loadConfig validates ports, rate limits, URLs, freezes config, and hides geminiApiKey from serialization", () => {
+  const cfg = loadConfig({
+    PORT: "99999",
+    RATE_LIMIT_PER_MINUTE: "-10",
+    GEMINI_API_BASE_URL: "https://generativelanguage.googleapis.com///",
+    ALLOWED_ORIGINS: " https://a.example , , https://b.example ",
+    GEMINI_API_KEY: "  AIzaTestHiddenConfigKey1234567890  ",
+  });
+  assert.equal(cfg.port, 8080);
+  assert.equal(cfg.rateLimitPerMinute, 30);
+  assert.equal(cfg.geminiBaseUrl, "https://generativelanguage.googleapis.com");
+  assert.deepEqual(cfg.allowedOrigins, ["https://a.example", "https://b.example"]);
+  assert.ok(Object.isFrozen(cfg));
+  assert.ok(Object.isFrozen(cfg.allowedOrigins));
+  assert.equal(cfg.geminiApiKey, "AIzaTestHiddenConfigKey1234567890");
+  assert.ok(!JSON.stringify(cfg).includes("AIzaTestHiddenConfigKey1234567890"));
+  assert.ok(!Object.keys(cfg).includes("geminiApiKey"));
+
+  const nullEnvCfg = loadConfig(null);
+  assert.equal(nullEnvCfg.port, 8080);
+  assert.equal(nullEnvCfg.geminiApiKey, "");
+
+  const badPortCfg = loadConfig({ PORT: "8080abc", GEMINI_API_BASE_URL: "ftp://evil.example" });
+  assert.equal(badPortCfg.port, 8080);
+  assert.equal(badPortCfg.geminiBaseUrl, "https://generativelanguage.googleapis.com");
+});
+
+test("config.js default models match backend/.env.example exactly", () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const envExample = fs.readFileSync(path.join(testDir, "..", ".env.example"), "utf8");
+  const envMap = Object.fromEntries(
+    envExample
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#") && line.includes("="))
+      .map((line) => {
+        const idx = line.indexOf("=");
+        return [line.slice(0, idx).trim(), line.slice(idx + 1).trim()];
+      })
+  );
+  const cfg = loadConfig({});
+  assert.equal(cfg.primaryModel, envMap.GEMINI_PRIMARY_MODEL);
+  assert.equal(cfg.fallbackModel, envMap.GEMINI_FALLBACK_MODEL);
+  assert.equal(cfg.imageModel, envMap.GEMINI_IMAGE_MODEL);
+  assert.equal(cfg.geminiBaseUrl, envMap.GEMINI_API_BASE_URL);
+  assert.equal(isValidModelId(cfg.primaryModel), true);
+  assert.equal(isValidModelId(cfg.fallbackModel), true);
+  assert.equal(isValidModelId(cfg.imageModel), true);
+  assert.equal(isValidModelId("../evil"), false);
+});
+
+test("redactSecrets masks API keys, headers, env assignments, and query parameters", () => {
+  const sampleKey = "AIzaSyTestSecretKeyValue1234567890";
+  assert.equal(redactSecrets(null), "");
+  assert.equal(redactSecrets(undefined), "");
+  assert.equal(redactSecrets(123), "");
+  assert.ok(!redactSecrets(`Denied ${sampleKey}`).includes(sampleKey));
+  assert.equal(redactSecrets(`Denied ${sampleKey}`), "Denied [CLÉ_MASQUÉE]");
+  assert.equal(redactSecrets('{"x-goog-api-key":"abc123secret"}'), '{"x-goog-api-key":"[CLÉ_MASQUÉE]"}');
+  assert.equal(redactSecrets("GEMINI_API_KEY=my-secret-val"), "GEMINI_API_KEY=[CLÉ_MASQUÉE]");
+  assert.equal(
+    redactSecrets("https://example.com/v1beta/models?key=secretToken123&alt=json"),
+    "https://example.com/v1beta/models?key=[CLÉ_MASQUÉE]&alt=json"
+  );
+});
+

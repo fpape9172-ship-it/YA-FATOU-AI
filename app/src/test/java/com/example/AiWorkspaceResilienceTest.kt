@@ -6,17 +6,27 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
 import androidx.test.core.app.ApplicationProvider
+import android.content.ClipboardManager
+import com.example.core.AppCheckDiagnosticSnapshot
+import com.example.core.AppCheckDiagnosticState
 import com.example.core.GeminiApiException
 import com.example.core.GeminiDirectDefaults
 import com.example.core.GeminiErrorCode
+import com.example.core.GeminiHealthResult
 import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
+import com.example.core.copySensitiveTokenToClipboard
+import com.example.core.maskDebugTokenForDisplay
+import com.example.core.readLocalDebugAppCheckToken
+import com.example.core.redactSecrets
+import com.google.firebase.FirebaseApp
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
 import com.example.data.isTransientFirebaseAiFailure
 import com.example.data.mapFirebaseAiException
+import com.example.data.shouldTryNextFallbackModel
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -69,6 +79,7 @@ class AiWorkspaceResilienceTest {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         GeminiRuntimeState.resetForTest()
+        AppCheckDiagnosticState.resetForTest()
         val context = ApplicationProvider.getApplicationContext<Context>()
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val shadowCm = Shadows.shadowOf(cm)
@@ -95,6 +106,7 @@ class AiWorkspaceResilienceTest {
     fun tearDown() {
         Dispatchers.resetMain()
         GeminiRuntimeState.resetForTest()
+        AppCheckDiagnosticState.resetForTest()
     }
 
     private fun createViewModel(
@@ -426,5 +438,211 @@ class AiWorkspaceResilienceTest {
         assertTrue("Expected Success state, got: $state", state is AiStreamState.Success)
         assertEquals("Bonjour ! Réponse reçue via Firebase AI Logic.", (state as AiStreamState.Success).text)
         assertEquals("Chat Gemini", GeminiRuntimeState.getSnapshot().lastSuccessSource)
+    }
+
+    @Test
+    fun appCheckErrorPreservesSanitizedDetailAndContextualDebugVsReleaseGuidance() {
+        val fakeJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePart123"
+        val debugNoIntent = AppCheckDiagnosticSnapshot(
+            providerName = "DebugAppCheckProvider",
+            isDebugBuild = true,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = false,
+            initialized = true
+        )
+        val debugErr = mapFirebaseAiException(
+            newServerException("App Check attestation rejected (403) token=$fakeJwt debug_token=secret-uuid-1234"),
+            debugNoIntent
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, debugErr.code)
+        assertEquals(403, debugErr.httpStatus)
+        assertTrue("Expected DebugAppCheckProvider hint in: ${debugErr.message}", debugErr.message.contains("DebugAppCheckProvider"))
+        assertTrue("Expected exception class in: ${debugErr.message}", debugErr.message.contains("[ServerException]"))
+        assertFalse("JWT must be redacted", debugErr.message.contains(fakeJwt))
+        assertFalse("Debug secret must be redacted", debugErr.message.contains("secret-uuid-1234"))
+        assertTrue("Redaction placeholder missing", debugErr.message.contains("[JETON_MASQUÉ]"))
+
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true
+        )
+        val releaseErr = mapFirebaseAiException(
+            newServerException("App Check verification failed (403)"),
+            releaseState
+        )
+        assertTrue("Expected reCAPTCHA Enterprise hint in: ${releaseErr.message}", releaseErr.message.contains("reCAPTCHA Enterprise"))
+        assertTrue("Expected package name hint in: ${releaseErr.message}", releaseErr.message.contains("com.aistudio.yafatouai.x9k4mv"))
+        assertTrue(redactSecrets("jwt=$fakeJwt").contains("[JETON_MASQUÉ]"))
+    }
+
+    @Test
+    fun checkConnectionSeparatesAppCheckPreFlightFailureFromModelHealth() = runTest {
+        AppCheckDiagnosticState.resetForTest(
+            AppCheckDiagnosticSnapshot(
+                providerName = "DebugAppCheckProvider",
+                isDebugBuild = true,
+                debugTokenFromIntent = false,
+                recaptchaKeyPresent = false,
+                initialized = true
+            )
+        )
+        var modelPinged = false
+        val failingProbeService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> =
+                Result.failure(IllegalStateException("403 Too many attempts or invalid debug token"))
+
+            override suspend fun pingHealthModel(): String {
+                modelPinged = true
+                return "OK"
+            }
+        }
+        val failureRes = failingProbeService.checkConnection()
+        assertFalse("Model must not be called when App Check probe fails", modelPinged)
+        assertTrue(failureRes is GeminiHealthResult.NotReady)
+        val notReady = failureRes as GeminiHealthResult.NotReady
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, notReady.code)
+        assertTrue(notReady.message.contains("DebugAppCheckProvider"))
+        assertTrue(notReady.message.contains("[IllegalStateException]"))
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, GeminiRuntimeState.getSnapshot().lastErrorCode)
+
+        val healthyService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingHealthModel(): String = "OK"
+        }
+        val readyRes = healthyService.checkConnection()
+        assertTrue(readyRes is GeminiHealthResult.Ready)
+        assertEquals(true, GeminiRuntimeState.getSnapshot().apiReachable)
+    }
+
+    @Test
+    fun checkConnectionReportsBackendPermissionDeniedSeparatelyAfterValidTokenProbe() = runTest {
+        val backend403Service = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingHealthModel(): String {
+                throw newServerException("HTTP 403 PERMISSION_DENIED: Firebase AI Logic API disabled")
+            }
+        }
+        val res = backend403Service.checkConnection()
+        assertTrue(res is GeminiHealthResult.NotReady)
+        val notReady = res as GeminiHealthResult.NotReady
+        assertEquals(GeminiErrorCode.PERMISSION_DENIED.code, notReady.code)
+        assertTrue(notReady.message.contains("[ServerException]"))
+        assertTrue(notReady.message.contains("PERMISSION_DENIED"))
+    }
+
+    @Test
+    fun debugAppCheckTokenHelpersMaskAndReadLocalSecretSafely() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fakeToken = "11111111-2222-3333-4444-555555555555"
+        val masked = maskDebugTokenForDisplay(fakeToken)
+        assertFalse(masked.contains("11111111"))
+        assertFalse(masked.contains("555555555555"))
+        assertTrue(masked.contains("•"))
+        assertEquals("", maskDebugTokenForDisplay("   "))
+
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
+        val persistenceKey = FirebaseApp.getInstance().persistenceKey
+        val prefs = context.getSharedPreferences(
+            "com.google.firebase.appcheck.debug.store.$persistenceKey",
+            Context.MODE_PRIVATE
+        )
+        prefs.edit().putString("com.google.firebase.appcheck.debug.DEBUG_SECRET", fakeToken).commit()
+        try {
+            assertEquals(fakeToken, readLocalDebugAppCheckToken(context))
+            assertTrue(copySensitiveTokenToClipboard(context, fakeToken))
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            assertEquals(fakeToken, cm.primaryClip?.getItemAt(0)?.text?.toString())
+        } finally {
+            prefs.edit().remove("com.google.firebase.appcheck.debug.DEBUG_SECRET").commit()
+        }
+    }
+
+    @Test
+    fun http404And500ErrorsAreAccuratelyClassifiedWithoutSilentFailoverLoops() = runTest {
+        val genAi404 = mapFirebaseAiException(
+            newServerException("HTTP 404 Firebase AI Logic genai config not found for project gen-lang-client-0373461867")
+        )
+        assertEquals(GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code, genAi404.code)
+        assertEquals(404, genAi404.httpStatus)
+        assertFalse("Project-level genai config 404 must stop immediately", shouldTryNextFallbackModel(genAi404))
+
+        val model404 = mapFirebaseAiException(
+            newServerException("HTTP 404 model models/gemini-3.5-flash-lite not found"),
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.MODEL_NOT_FOUND.code, model404.code)
+        assertEquals(404, model404.httpStatus)
+        assertTrue(model404.message.contains("gemini-3.5-flash-lite"))
+        assertTrue("Model-only 404 may try next distinct supported model", shouldTryNextFallbackModel(model404))
+
+        val server500 = mapFirebaseAiException(newServerException("HTTP 500 internal server error"))
+        assertEquals(GeminiErrorCode.SERVER_ERROR.code, server500.code)
+        assertEquals(500, server500.httpStatus)
+
+        val quota429 = mapFirebaseAiException(newServerException("HTTP 429 too many requests"))
+        assertEquals(GeminiErrorCode.QUOTA_EXCEEDED.code, quota429.code)
+        assertEquals(429, quota429.httpStatus)
+
+        val appCheck403 = mapFirebaseAiException(newServerException("HTTP 403 App Check token rejected"))
+        assertFalse(shouldTryNextFallbackModel(appCheck403))
+
+        assertEquals("gemini-3.8-flash", GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL)
+        assertEquals("https://firebasevertexai.googleapis.com", GeminiDirectDefaults.AI_ENDPOINT_URL)
+    }
+
+    @Test
+    fun checkConnectionFallsBackOnModelOnly404AndStopsOnProjectConfig404() = runTest {
+        val triedOnModel404 = mutableListOf<String>()
+        val fallbackOn404Service = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String {
+                triedOnModel404 += modelName
+                if (modelName == GeminiDirectDefaults.FALLBACK_MODEL) {
+                    throw newServerException("HTTP 404 model $modelName not found")
+                }
+                return "OK"
+            }
+        }
+        val ready = fallbackOn404Service.checkConnection()
+        assertTrue("Expected Ready via fallback model, got $ready", ready is GeminiHealthResult.Ready)
+        assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, (ready as GeminiHealthResult.Ready).activeModel)
+        assertEquals(
+            listOf(GeminiDirectDefaults.FALLBACK_MODEL, GeminiDirectDefaults.PRIMARY_MODEL),
+            triedOnModel404
+        )
+        assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, GeminiRuntimeState.getSnapshot().activeModel)
+
+        val triedOnProject404 = mutableListOf<String>()
+        val projectConfig404Service = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String {
+                triedOnProject404 += modelName
+                throw newServerException("HTTP 404 Firebase AI Logic genai config not found")
+            }
+        }
+        val notReadyProject = projectConfig404Service.checkConnection()
+        assertTrue(notReadyProject is GeminiHealthResult.NotReady)
+        val nr = notReadyProject as GeminiHealthResult.NotReady
+        assertEquals(GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code, nr.code)
+        assertEquals(404, nr.httpStatus)
+        assertEquals("Must stop on first attempt for project-level 404", 1, triedOnProject404.size)
+
+        val triedOn500 = mutableListOf<String>()
+        val all500Service = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String {
+                triedOn500 += modelName
+                throw newServerException("HTTP 500 internal error on $modelName")
+            }
+        }
+        val all500Res = all500Service.checkConnection()
+        assertTrue(all500Res is GeminiHealthResult.NotReady)
+        assertEquals(500, (all500Res as GeminiHealthResult.NotReady).httpStatus)
+        assertEquals(1, triedOn500.size)
     }
 }

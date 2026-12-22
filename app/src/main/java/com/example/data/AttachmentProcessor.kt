@@ -179,17 +179,22 @@ object AttachmentProcessor {
     }
 
     private fun resolveFileName(context: Context, uri: Uri): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val name = cursor.getString(idx)
-                        if (!name.isNullOrBlank()) return name
+        val queried = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            cursor.getString(idx)?.takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
                     }
                 }
-            }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "document"
+        }.getOrNull()
+        return queried ?: uri.lastPathSegment?.substringAfterLast('/') ?: "document"
     }
 
     private fun inferMimeFromName(name: String): String {
@@ -197,8 +202,10 @@ object AttachmentProcessor {
         return when {
             ext == "pdf" -> "application/pdf"
             ext in textExtensions -> "text/plain"
-            ext in setOf("png", "jpg", "jpeg", "webp") -> "image/$ext"
-            ext in setOf("mp4", "webm", "mov") -> "video/$ext"
+            ext == "jpg" || ext == "jpeg" -> "image/jpeg"
+            ext in setOf("png", "webp", "gif") -> "image/$ext"
+            ext == "mov" -> "video/quicktime"
+            ext in setOf("mp4", "webm") -> "video/$ext"
             else -> "application/octet-stream"
         }
     }

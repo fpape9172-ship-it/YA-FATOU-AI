@@ -159,13 +159,28 @@ class VoiceAssistantManager(context: Context) {
         }
         val locale = when (languageCode.lowercase()) {
             "en" -> Locale.US
-            "es" -> Locale("es", "ES")
+            "es" -> Locale.forLanguageTag("es-ES")
             "de" -> Locale.GERMAN
-            "ar" -> Locale("ar")
+            "ar" -> Locale.forLanguageTag("ar")
             else -> Locale.FRENCH
         }
-        tts?.setLanguage(locale)
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "yafatou_${System.currentTimeMillis()}")
+        val langResult = runCatching { tts?.setLanguage(locale) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+            val fallbackResult = runCatching { tts?.setLanguage(Locale.FRENCH) }
+                .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (fallbackResult == TextToSpeech.LANG_MISSING_DATA || fallbackResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                runCatching { tts?.setLanguage(Locale.getDefault()) }
+            }
+            if (locale != Locale.FRENCH) {
+                _voiceError.value = "Voix '${languageCode.uppercase()}' absente sur l'appareil : lecture en français utilisée."
+            }
+        }
+        runCatching {
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "yafatou_${System.currentTimeMillis()}")
+        }.onFailure {
+            _voiceError.value = "Impossible de lancer la synthèse vocale sur cet appareil."
+        }
     }
 
     fun stopSpeaking() {
@@ -195,6 +210,10 @@ class VoiceAssistantManager(context: Context) {
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Erreur réseau pour la dictée vocale."
         SpeechRecognizer.ERROR_NO_MATCH -> "Aucune parole reconnue. Réessayez."
         SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Aucune voix détectée."
+        SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "Service vocal interrompu par le système."
+        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "Trop de requêtes vocales. Patientez quelques secondes."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Langue de dictée non disponible sur cet appareil."
         else -> "Reconnaissance vocale interrompue (code $code)."
     }
 }

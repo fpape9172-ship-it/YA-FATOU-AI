@@ -8,13 +8,18 @@ object GeminiDirectDefaults {
     const val FIREBASE_PROJECT_ID = "gen-lang-client-0373461867"
     const val PRIMARY_MODEL = "gemini-4-hydrogen"
     const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+    const val SECONDARY_FALLBACK_MODEL = "gemini-3.8-flash"
     const val IMAGE_MODEL = "gemini-nano-banana-2.1"
     const val BACKEND_LABEL = "Firebase AI Logic · App Check"
+    const val AI_PROVIDER_LABEL = "Google AI (Gemini Developer API)"
+    const val AI_ENDPOINT_URL = "https://firebasevertexai.googleapis.com"
+    const val AI_SDK_VERSION = "firebase-ai 18.1.0 (BoM 35.1.0)"
 }
 
 enum class GeminiErrorCode(val code: String) {
     APP_CHECK_ERROR("APP_CHECK_ERROR"),
     PERMISSION_DENIED("PERMISSION_DENIED"),
+    GENAI_CONFIG_NOT_FOUND("GENAI_CONFIG_NOT_FOUND"),
     MODEL_NOT_FOUND("MODEL_NOT_FOUND"),
     QUOTA_EXCEEDED("QUOTA_EXCEEDED"),
     UNSUPPORTED_MIME("UNSUPPORTED_MIME"),
@@ -32,11 +37,14 @@ data class GeminiRuntimeSnapshot(
     val firebaseProjectId: String = GeminiDirectDefaults.FIREBASE_PROJECT_ID,
     val primaryModel: String = GeminiDirectDefaults.PRIMARY_MODEL,
     val fallbackModel: String = GeminiDirectDefaults.FALLBACK_MODEL,
+    val secondaryFallbackModel: String = GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL,
     val imageModel: String = GeminiDirectDefaults.IMAGE_MODEL,
+    val activeModel: String? = null,
     val apiReachable: Boolean? = null,
     val lastSuccessSource: String? = null,
     val lastErrorCode: String? = null,
     val lastErrorMessage: String? = null,
+    val lastHttpStatus: Int = 0,
     val lastCheckedAtMs: Long = 0L
 )
 
@@ -52,15 +60,19 @@ object GeminiRuntimeState {
         fallbackModel: String = GeminiDirectDefaults.FALLBACK_MODEL,
         imageModel: String = GeminiDirectDefaults.IMAGE_MODEL,
         errorCode: String? = null,
-        errorMessage: String? = null
+        errorMessage: String? = null,
+        activeModel: String? = null,
+        httpStatus: Int = 0
     ) {
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = reachable,
             primaryModel = primaryModel.ifBlank { _stateFlow.value.primaryModel },
             fallbackModel = fallbackModel.ifBlank { _stateFlow.value.fallbackModel },
             imageModel = imageModel.ifBlank { _stateFlow.value.imageModel },
+            activeModel = if (reachable) activeModel?.ifBlank { fallbackModel } else _stateFlow.value.activeModel,
             lastErrorCode = if (reachable) null else errorCode,
             lastErrorMessage = if (reachable) null else errorMessage?.let(::redactSecrets),
+            lastHttpStatus = if (reachable) 200 else httpStatus,
             lastCheckedAtMs = System.currentTimeMillis()
         )
     }
@@ -69,18 +81,24 @@ object GeminiRuntimeState {
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = true,
             lastSuccessSource = source,
-            primaryModel = model.ifBlank { _stateFlow.value.primaryModel },
+            activeModel = model.ifBlank { _stateFlow.value.activeModel },
+            primaryModel = _stateFlow.value.primaryModel,
             lastErrorCode = null,
             lastErrorMessage = null,
+            lastHttpStatus = 200,
             lastCheckedAtMs = System.currentTimeMillis()
         )
     }
 
-    fun recordError(code: String, message: String) {
+    fun recordError(code: String, message: String, httpStatus: Int = 0) {
+        val blocksReachability = code == GeminiErrorCode.APP_CHECK_ERROR.code ||
+            code == GeminiErrorCode.PERMISSION_DENIED.code ||
+            code == GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code
         _stateFlow.value = _stateFlow.value.copy(
-            apiReachable = if (code == GeminiErrorCode.APP_CHECK_ERROR.code || code == GeminiErrorCode.PERMISSION_DENIED.code) false else _stateFlow.value.apiReachable,
+            apiReachable = if (blocksReachability) false else _stateFlow.value.apiReachable,
             lastErrorCode = code,
             lastErrorMessage = redactSecrets(message),
+            lastHttpStatus = httpStatus,
             lastCheckedAtMs = System.currentTimeMillis()
         )
     }
@@ -97,12 +115,14 @@ sealed interface GeminiHealthResult {
         val imageModel: String,
         val primaryAvailable: Boolean = true,
         val fallbackAvailable: Boolean = true,
-        val imageAvailable: Boolean = true
+        val imageAvailable: Boolean = true,
+        val activeModel: String = fallbackModel
     ) : GeminiHealthResult
 
     data class NotReady(
         val code: String,
-        val message: String
+        val message: String,
+        val httpStatus: Int = 0
     ) : GeminiHealthResult
 }
 
@@ -116,6 +136,8 @@ class GeminiApiException(
 fun redactSecrets(text: String): String = text
     .replace(Regex("AIza[0-9A-Za-z_-]{20,}"), "[CLÉ_MASQUÉE]")
     .replace(Regex("AQ\\.[0-9A-Za-z_.-]{20,}"), "[CLÉ_MASQUÉE]")
+    .replace(Regex("eyJ[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{10,}"), "[JETON_MASQUÉ]")
+    .replace(Regex("((?:debug[_ -]?token|debug[_ -]?secret|appcheck[_ -]?token)[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[JETON_MASQUÉ]")
     .replace(Regex("(x-goog-api-key[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")
     .replace(Regex("(GEMINI_API_KEY\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")
     .replace(Regex("([?&]key=)[^&\\s\"']+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")

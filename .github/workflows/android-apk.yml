@@ -220,6 +220,27 @@ jobs:
       - name: Verify Firebase AI Logic and CI file parity
         run: |
           set -euo pipefail
+          REPO_ROOT="${GITHUB_WORKSPACE:-$PWD}"
+          cd "$REPO_ROOT"
+
+          echo "=== REPOSITORY CHECKOUT DIAGNOSTICS ==="
+          echo "repository=${GITHUB_REPOSITORY:-<local>}"
+          echo "event=${GITHUB_EVENT_NAME:-<local>}"
+          echo "ref=${GITHUB_REF:-<local>}"
+          echo "sha=${GITHUB_SHA:-<local>}"
+          echo "pwd=$(pwd)"
+          echo "--- Root entries ---"
+          ls -la
+          if [ -d "app" ]; then
+            echo "--- app/ entries ---"
+            ls -la app
+          else
+            echo "--- app/ directory does NOT exist at repo root! ---"
+          fi
+          echo "--- Firebase config candidates in checkout (max depth 5) ---"
+          find . -maxdepth 5 -not -path './.git/*' \( -iname '*google-services*' -o -iname '*firebase_applet_config*' \) -printf '%p (%s bytes)\n' | sort || true
+          echo "========================================"
+
           REQUIRED_FILES=(
             "build.gradle.kts"
             "app/build.gradle.kts"
@@ -236,15 +257,30 @@ jobs:
           )
           MISSING=0
           for f in "${REQUIRED_FILES[@]}"; do
-            if [ ! -s "$f" ]; then
-              echo "::error::Fichier requis absent ou vide sur GitHub : $f"
+            if [ ! -e "$f" ]; then
+              BASE_NAME="$(basename "$f")"
+              ALT_MATCHES=$(find . -maxdepth 6 -not -path './.git/*' -iname "$BASE_NAME" -printf '%p (%s bytes); ' 2>/dev/null || true)
+              if [ -n "$ALT_MATCHES" ]; then
+                echo "::error::Fichier requis introuvable au chemin exact '$f' (casse Linux sensible). Autre(s) emplacement(s) trouvé(s) : $ALT_MATCHES"
+              else
+                echo "::error::Fichier requis absent sur la branche '${GITHUB_REF:-<local>}' (commit ${GITHUB_SHA:-<local>}) : $f"
+              fi
               MISSING=1
+            elif [ ! -f "$f" ]; then
+              echo "::error::Le chemin '$f' existe mais n'est pas un fichier régulier."
+              MISSING=1
+            elif [ ! -s "$f" ]; then
+              echo "::error::Le fichier '$f' existe mais est vide (0 octet)."
+              MISSING=1
+            else
+              echo "OK: $f ($(wc -c < "$f") bytes)"
             fi
           done
           if [ "$MISSING" -ne 0 ]; then
-            echo "::error::Synchronisez tous les fichiers listés ci-dessus depuis votre projet avant de relancer le workflow."
+            echo "::error::Vérifiez le chemin exact (sensible à la casse, sans dossier parent imbriqué) et la branche exécutée (${GITHUB_REF:-<local>}) avant de relancer le workflow."
             exit 1
           fi
+
           OBSOLETE_FILES=(
             "app/src/main/java/com/example/core/GeminiKeyStore.kt"
             "app/src/test/java/com/example/GeminiLiveConnectionTest.kt"
@@ -259,9 +295,21 @@ jobs:
           if [ "$OBSOLETE_FOUND" -ne 0 ]; then
             exit 1
           fi
+
           python3 - <<'PY'
           import json, sys, xml.etree.ElementTree as ET
-          gs = json.load(open("app/google-services.json", encoding="utf-8"))
+
+          try:
+              with open("app/google-services.json", encoding="utf-8-sig") as fh:
+                  raw_gs = fh.read()
+              if not raw_gs.strip():
+                  print("::error::app/google-services.json ne contient que des espaces.", file=sys.stderr)
+                  sys.exit(1)
+              gs = json.loads(raw_gs)
+          except Exception as exc:
+              print(f"::error::app/google-services.json est invalide (JSON illisible) : {exc}", file=sys.stderr)
+              sys.exit(1)
+
           project_id = gs.get("project_info", {}).get("project_id", "")
           matched = False
           sha_ok = False
@@ -279,12 +327,23 @@ jobs:
           if not sha_ok:
               print("::error::app/google-services.json ne contient pas le SHA-1 officiel 895efe57cbf715131bd67bcdb87548de11f16d9a pour com.aistudio.yafatouai.x9k4mv", file=sys.stderr)
               sys.exit(1)
-          tree = ET.parse("app/src/main/res/values/firebase_applet_config.xml")
-          res_names = {el.attrib.get("name"): (el.text or "").strip() for el in tree.getroot().findall("string")}
+
+          try:
+              with open("app/src/main/res/values/firebase_applet_config.xml", encoding="utf-8-sig") as fh:
+                  raw_xml = fh.read()
+              if not raw_xml.strip():
+                  print("::error::firebase_applet_config.xml ne contient que des espaces.", file=sys.stderr)
+                  sys.exit(1)
+              tree = ET.fromstring(raw_xml)
+          except Exception as exc:
+              print(f"::error::firebase_applet_config.xml est invalide (XML illisible) : {exc}", file=sys.stderr)
+              sys.exit(1)
+
+          res_names = {el.attrib.get("name"): (el.text or "").strip() for el in tree.findall("string")}
           if not res_names.get("recaptcha_site_key"):
               print("::error::firebase_applet_config.xml doit définir recaptcha_site_key (non vide)", file=sys.stderr)
               sys.exit(1)
-          print(f"Verified google-services.json (project_id={project_id}, package=com.aistudio.yafatouai.x9k4mv, SHA-1 OK) and firebase_applet_config.xml (recaptcha_site_key present).")
+          print(f"Verified app/google-services.json (project_id={project_id}, package=com.aistudio.yafatouai.x9k4mv, SHA-1 OK) and app/src/main/res/values/firebase_applet_config.xml (recaptcha_site_key present).")
           PY
           grep -q 'libs.plugins.google.services' build.gradle.kts || { echo "::error::build.gradle.kts ne déclare pas libs.plugins.google.services"; exit 1; }
           grep -q 'libs.plugins.google.services' app/build.gradle.kts || { echo "::error::app/build.gradle.kts n'applique pas libs.plugins.google.services"; exit 1; }

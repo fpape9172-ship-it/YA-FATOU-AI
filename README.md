@@ -1,22 +1,32 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# YA FATOU AI (Android — Kotlin / Jetpack Compose)
 
-# Run and deploy your AI Studio app
+Application mobile Android **YA FATOU AI**, propulsée par **Firebase AI Logic** (`com.google.firebase:firebase-ai`) avec attestation **Firebase App Check**, mode invité local (Room) et compilation automatisée via GitHub Actions.
 
-This contains everything you need to run your app locally.
+## Identité du projet
+- **Package Android (`applicationId`)** : `com.aistudio.yafatouai.x9k4mv`
+- **Namespace** : `com.example`
+- **Projet Firebase** : `gen-lang-client-0373461867`
+- **Empreinte debug officielle (SHA-1)** : `89:5E:FE:57:CB:F7:15:13:1B:D6:7B:CD:B8:75:48:DE:11:F1:6D:9A`
+- **Empreinte debug officielle (SHA-256)** : `7C:BC:E1:6F:1E:9F:C7:1C:0B:14:A5:87:0D:22:A5:E1:40:0F:02:E1:E1:DE:28:3F:1A:1C:39:CB:5D:B2:84:42`
 
-View your app in AI Studio: https://ai.studio/apps/2ba93bfb-d59c-4720-95c2-f7e628385941
+## Configuration requise
+- **Aucune clé `GEMINI_API_KEY` personnelle n'est requise** : les appels Gemini passent par **Firebase AI Logic** protégé par **Firebase App Check**.
+- **`app/google-services.json`** doit rester directement dans `app/`.
+- **`app/src/main/res/values/firebase_applet_config.xml`** fournit `recaptcha_site_key` (App Check release) et `firestore_database_id`.
+- **Ne modifiez pas** `signingConfigs` ni les assignations `signingConfig` dans `app/build.gradle.kts`.
+- **Ne commitez jamais** `debug.keystore` en binaire (exclu par `.gitignore`). Le workflow GitHub Actions restaure et vérifie automatiquement `debug.keystore` à partir de `debug.keystore.base64` (ou du secret `DEBUG_KEYSTORE_BASE64`).
 
-## Run Locally
+## Fichiers obsolètes à supprimer sur GitHub s'ils existent encore
+- `app/src/main/java/com/example/core/GeminiKeyStore.kt`
+- `app/src/test/java/com/example/GeminiLiveConnectionTest.kt`
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
+## Compilation et tests
+```bash
+node --test backend/test/proxy.test.js
+./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+./gradlew :app:compileReleaseKotlin :app:lintVitalAnalyzeRelease --no-daemon
+./gradlew :app:assembleDebug --no-daemon
+```
 
-
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+## GitHub Actions (`.github/workflows/android-apk.yml`)
+Le workflow vérifie la clé officielle, la parité des fichiers Firebase AI Logic / tests, exécute les tests proxy Node.js et les 36 tests unitaires/Robolectric, compile et vérifie la signature/le package de l'APK Debug (`ya-fatou-ai-debug-apk`), et génère un APK Release signé (`ya-fatou-ai-release-apk`) lorsque les secrets `KEYSTORE_BASE64`, `STORE_PASSWORD` et `KEY_PASSWORD` sont configurés.

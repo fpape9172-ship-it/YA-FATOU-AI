@@ -476,6 +476,15 @@ class AiWorkspaceResilienceTest {
         assertTrue("Expected reCAPTCHA Enterprise hint in: ${releaseErr.message}", releaseErr.message.contains("reCAPTCHA Enterprise"))
         assertTrue("Expected package name hint in: ${releaseErr.message}", releaseErr.message.contains("com.aistudio.yafatouai.x9k4mv"))
         assertTrue(redactSecrets("jwt=$fakeJwt").contains("[JETON_MASQUÉ]"))
+
+        val gateway401 = mapFirebaseAiException(
+            newServerException("HTTP 401 UNAUTHENTICATED: Firebase App Check token is invalid."),
+            releaseState
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, gateway401.code)
+        assertEquals(401, gateway401.httpStatus)
+        assertTrue("Expected HTTP 401 in message: ${gateway401.message}", gateway401.message.contains("HTTP 401"))
+        assertFalse("HTTP 401 App Check error must stop immediately", shouldTryNextFallbackModel(gateway401))
     }
 
     @Test

@@ -189,7 +189,7 @@ internal fun shouldTryNextFallbackModel(e: Throwable): Boolean {
         }
     }
     val lower = e.message.orEmpty().lowercase()
-    if ("app check" in lower || "appcheck" in lower || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower)) {
+    if ("app check" in lower || "appcheck" in lower || "attestation" in lower || "unauthenticated" in lower || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower)) {
         return false
     }
     if (isGenAiConfigNotFoundMessage(lower)) return false
@@ -211,7 +211,7 @@ internal fun buildAppCheckGuidance(
     !appCheckState.initialized ->
         "App Check n'est pas initialisé (${appCheckState.initError ?: "erreur inconnue"}). Vérifiez google-services.json et firebase_applet_config.xml."
     appCheckState.isDebugBuild && !appCheckState.debugTokenFromIntent ->
-        "Mode Debug sans jeton de lancement : récupérez le jeton affiché dans Logcat (tag DebugAppCheckProvider) et enregistrez-le dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens, ou installez un APK Release."
+        "Mode Debug sans jeton de lancement : récupérez le jeton dans Profil & Paramètres (« Générer / Lire ») ou dans Logcat (tag DebugAppCheckProvider), puis enregistrez-le dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
     appCheckState.isDebugBuild ->
         "Vérifiez que le jeton de débogage est bien enregistré dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
     !appCheckState.recaptchaKeyPresent ->
@@ -279,18 +279,27 @@ internal fun mapFirebaseAiException(
                 message = "Le modèle Gemini a mis trop de temps à répondre (délai dépassé). Réessayez.",
                 cause = e
             )
-        "app check" in lower || "appcheck" in lower || "attestation" in lower || "firebaseappcheck" in lower ->
+        "app check" in lower || "appcheck" in lower || "attestation" in lower || "firebaseappcheck" in lower -> {
+            val status = if ("401" in lower || "unauthenticated" in lower) 401 else 403
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
-                httpStatus = 403,
-                message = "Vérification Firebase App Check refusée (HTTP 403). ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                httpStatus = status,
+                message = "Vérification Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
         e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower ->
             GeminiApiException(
                 code = GeminiErrorCode.QUOTA_EXCEEDED.code,
                 httpStatus = 429,
                 message = "Quota temporaire Gemini atteint (HTTP 429). Patientez quelques instants et réessayez. ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                cause = e
+            )
+        "401" in lower || "unauthenticated" in lower ->
+            GeminiApiException(
+                code = GeminiErrorCode.PERMISSION_DENIED.code,
+                httpStatus = 401,
+                message = "Authentification refusée par Firebase AI Logic (HTTP 401). Vérifiez la validité du jeton App Check et la configuration du projet ${GeminiDirectDefaults.FIREBASE_PROJECT_ID}. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         "403" in lower || "permission_denied" in lower || "forbidden" in lower ->

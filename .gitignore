@@ -21,6 +21,9 @@ local.properties
 debug.keystore
 *.jks
 *.keystore
+*.p12
+*.pfx
+my-upload-key*.base64
 .android-preview/
 *-debug.log
 

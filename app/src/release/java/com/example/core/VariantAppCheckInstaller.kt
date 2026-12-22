@@ -1,0 +1,70 @@
+package com.example.core
+
+import android.content.Context
+import android.content.Intent
+import android.util.Log
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+
+private const val TAG = "AppCheckInit"
+private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+
+internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
+    val resId = context.resources.getIdentifier(
+        RECAPTCHA_SITE_KEY_RES,
+        "string",
+        context.packageName
+    )
+    if (resId != 0) {
+        val siteKey = context.getString(resId)
+        if (siteKey.isNotBlank()) {
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                RecaptchaAppCheckProviderFactory.getInstance(siteKey)
+            )
+            AppCheckDiagnosticState.update(
+                AppCheckDiagnosticSnapshot(
+                    providerName = "reCAPTCHA Enterprise",
+                    isDebugBuild = false,
+                    debugTokenFromIntent = false,
+                    recaptchaKeyPresent = true,
+                    initialized = true,
+                    initError = null
+                )
+            )
+            Log.i(
+                TAG,
+                "RecaptchaAppCheckProviderFactory installed for ${context.packageName} (keyLength=${siteKey.length})."
+            )
+        } else {
+            val err = "recaptcha_site_key vide"
+            Log.e(TAG, "recaptcha_site_key resource string is blank.")
+            AppCheckDiagnosticState.update(
+                AppCheckDiagnosticSnapshot(
+                    providerName = "reCAPTCHA Enterprise",
+                    isDebugBuild = false,
+                    debugTokenFromIntent = false,
+                    recaptchaKeyPresent = false,
+                    initialized = false,
+                    initError = err
+                )
+            )
+        }
+    } else {
+        val err = "recaptcha_site_key introuvable"
+        Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+        AppCheckDiagnosticState.update(
+            AppCheckDiagnosticSnapshot(
+                providerName = "reCAPTCHA Enterprise",
+                isDebugBuild = false,
+                debugTokenFromIntent = false,
+                recaptchaKeyPresent = false,
+                initialized = false,
+                initError = err
+            )
+        )
+    }
+}
+
+internal fun readVariantLocalDebugAppCheckToken(context: Context): String? = null
+
+internal fun copyVariantSensitiveTokenToClipboard(context: Context, token: String): Boolean = false

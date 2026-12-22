@@ -22,7 +22,6 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
@@ -341,7 +340,7 @@ fun ProfileAndSettingsScreen(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Default.Key,
+                                imageVector = Icons.Default.Shield,
                                 contentDescription = null,
                                 tint = glow.neonAccent,
                                 modifier = Modifier.size(18.dp)
@@ -355,9 +354,9 @@ fun ProfileAndSettingsScreen(
                         }
                         Text(
                             text = if (localDebugToken.isNullOrBlank()) {
-                                "Aucun jeton local encore lu. Appuyez sur « Générer / Lire » pour laisser Firebase créer le jeton Debug de cet appareil."
+                                "Attestation Firebase uniquement (aucune clé API Gemini requise). Appuyez sur « Générer / Lire » pour créer le jeton Debug de cet appareil."
                             } else {
-                                "Build Debug uniquement · Ne partagez jamais ce jeton publiquement."
+                                "Attestation appareil (pas une clé API Gemini) · Build Debug uniquement · Ne partagez jamais ce jeton publiquement."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

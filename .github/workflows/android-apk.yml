@@ -262,6 +262,9 @@ jobs:
               ALT_MATCHES=$(find . -maxdepth 6 -not -path './.git/*' -iname "$BASE_NAME" -printf '%p (%s bytes); ' 2>/dev/null || true)
               if [ -n "$ALT_MATCHES" ]; then
                 echo "::error::Fichier requis introuvable au chemin exact '$f' (casse Linux sensible). Autre(s) emplacement(s) trouvé(s) : $ALT_MATCHES"
+                if [ "$f" = "app/google-services.json" ] && [ -f "google-services.json" ]; then
+                  echo "::error::Action requise : google-services.json est à la racine du dépôt. Sur GitHub, ouvrez google-services.json -> Edit -> renommez le chemin en 'app/google-services.json' -> Commit changes sur main."
+                fi
               else
                 echo "::error::Fichier requis absent sur la branche '${GITHUB_REF:-<local>}' (commit ${GITHUB_SHA:-<local>}) : $f"
               fi
@@ -279,6 +282,9 @@ jobs:
           if [ "$MISSING" -ne 0 ]; then
             echo "::error::Vérifiez le chemin exact (sensible à la casse, sans dossier parent imbriqué) et la branche exécutée (${GITHUB_REF:-<local>}) avant de relancer le workflow."
             exit 1
+          fi
+          if [ -f "google-services.json" ]; then
+            echo "::warning::Un doublon ./google-services.json existe à la racine du dépôt ; Gradle lit uniquement app/google-services.json."
           fi
 
           OBSOLETE_FILES=(

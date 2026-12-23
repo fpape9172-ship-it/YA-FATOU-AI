@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Engineering
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Public
@@ -51,6 +52,13 @@ fun ToolsHubScreen(
 ) {
     val glow = LocalYaFatouGlow.current
     val studios = listOf(
+        ToolStudioItem(
+            space = AiSpace.PRO_TRAINING,
+            title = "Formation Professionnelle",
+            description = "20 métiers & techniques · Initiation, CAP, BEP, BT, Bac pro, BTS, Licence pro & Master.",
+            icon = Icons.Default.Engineering,
+            tag = "tool_card_pro_training"
+        ),
         ToolStudioItem(
             space = AiSpace.IMAGE,
             title = "Studio Images IA",

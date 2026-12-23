@@ -13,11 +13,16 @@ import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
+import com.example.data.VocationalPromptBuilder
 import com.example.data.WebSearchBundle
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
+import com.example.model.VocationalActivity
+import com.example.model.VocationalDomain
+import com.example.model.VocationalFramework
+import com.example.model.VocationalLevel
 import com.example.model.ChatMessage
 import com.example.model.CodeLanguage
 import com.example.model.CodeTaskMode
@@ -74,6 +79,9 @@ class AiWorkspaceViewModel(
 
     private val _studyState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
     val studyState: StateFlow<AiStreamState> = _studyState.asStateFlow()
+
+    private val _vocationalState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
+    val vocationalState: StateFlow<AiStreamState> = _vocationalState.asStateFlow()
 
     private val _codeState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
     val codeState: StateFlow<AiStreamState> = _codeState.asStateFlow()
@@ -284,6 +292,13 @@ class AiWorkspaceViewModel(
         }
     }
 
+    fun onNewConversationStarted() {
+        activeChatJob?.cancel()
+        activeChatJob = null
+        lastFailedChatTurn = null
+        _chatStreamState.value = AiStreamState.Idle
+    }
+
     fun resetChatStreamState() {
         _chatStreamState.value = AiStreamState.Idle
     }
@@ -398,6 +413,70 @@ class AiWorkspaceViewModel(
                 _studyState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur dans l'espace Études.", "Études"))
             }
         }
+    }
+
+    fun runVocationalTraining(
+        domain: VocationalDomain,
+        level: VocationalLevel,
+        activity: VocationalActivity,
+        framework: VocationalFramework,
+        topic: String,
+        language: String,
+        autoReadAloud: Boolean,
+        onCompleted: () -> Unit = {}
+    ) {
+        val clean = topic.trim()
+        if (clean.isBlank()) return
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _vocationalState.value = AiStreamState.Error("Connexion Internet requise pour la Formation Professionnelle.")
+            return
+        }
+        viewModelScope.launch {
+            _vocationalState.value = AiStreamState.Loading
+            try {
+                val prompt = VocationalPromptBuilder.buildPrompt(
+                    domain = domain,
+                    level = level,
+                    activity = activity,
+                    framework = framework,
+                    topic = clean,
+                    language = language
+                )
+                val answer = aiService.streamSinglePrompt(
+                    promptText = prompt,
+                    reasoningMode = activity.preferredReasoning
+                ) { partial ->
+                    _vocationalState.value = AiStreamState.Streaming(partial)
+                }
+                if (answer.isNotBlank()) {
+                    GeminiRuntimeState.recordSuccess("Formation Pro")
+                    _vocationalState.value = AiStreamState.Success(answer)
+                    userDataRepository.addSearchHistory(
+                        "[${level.label} · ${domain.shortLabel} · ${activity.shortLabel}] $clean",
+                        answer.take(2000),
+                        AiSpace.PRO_TRAINING
+                    ).onFailure { err -> Log.w(TAG, "Failed to save vocational training history", err) }
+                    onCompleted()
+                    if (autoReadAloud) voiceManager.speak(answer, language)
+                } else {
+                    _vocationalState.value = AiStreamState.Error("Réponse de formation vide.")
+                }
+            } catch (e: TimeoutCancellationException) {
+                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Formation Pro).")
+                _vocationalState.value = AiStreamState.Error("Délai dépassé pour la Formation Professionnelle. Réessayez.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Vocational training request failed [${e::class.java.simpleName}]", e)
+                _vocationalState.value = AiStreamState.Error(
+                    recordAndFormatAiError(e, "Erreur dans le module Formation Professionnelle.", "Formation Pro")
+                )
+            }
+        }
+    }
+
+    fun resetVocationalState() {
+        _vocationalState.value = AiStreamState.Idle
     }
 
     fun runCodeAssistant(
@@ -637,9 +716,10 @@ class AiWorkspaceViewModel(
             is IOException -> GeminiErrorCode.NETWORK_ERROR.code
             else -> GeminiErrorCode.SERVER_ERROR.code
         }
+        val httpStatus = (e as? GeminiApiException)?.httpStatus ?: 0
         val formatted = formatAiError(e, fallback)
-        GeminiRuntimeState.recordError(code, formatted)
-        Log.e(TAG, "AI failure [$source] code=$code msg=$formatted", e)
+        GeminiRuntimeState.recordError(code, formatted, httpStatus = httpStatus)
+        Log.e(TAG, "AI failure [$source] code=$code http=$httpStatus msg=$formatted", e)
         return formatted
     }
 

@@ -25,6 +25,14 @@ fun createCameraPhotoUri(context: Context): Uri {
         if (!exists()) {
             mkdirs()
         }
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() in 1 until cutoff) {
+                    f.delete()
+                }
+            }
+        }
     }
     val photoFile = File(photosDir, "yafatou_cam_${System.currentTimeMillis()}.jpg")
     val authority = "${context.packageName}.fileprovider"

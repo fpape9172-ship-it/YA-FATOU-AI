@@ -48,9 +48,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -60,10 +62,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.core.VocationalProgressStore
 import com.example.data.YaFatouAiService
 import com.example.model.AiSpace
 import com.example.model.UiState
 import com.example.model.UserProfile
+import com.example.model.VocationalProgressSnapshot
 import com.example.ui.components.ConnectionStatusBanner
 import com.example.ui.components.YaFatouBrandBadge
 import com.example.ui.screens.ChatScreen
@@ -74,12 +78,14 @@ import com.example.ui.screens.ProfileAndSettingsScreen
 import com.example.ui.screens.StudiesAndCodeScreen
 import com.example.ui.screens.ToolsHubScreen
 import com.example.ui.screens.TranslatorScreen
+import com.example.ui.screens.VocationalTrainingScreen
 import com.example.ui.screens.VoiceAssistantScreen
 import com.example.ui.screens.WebSearchScreen
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.LocalYaFatouGlow
 import com.example.viewmodel.AiWorkspaceViewModel
 import com.example.viewmodel.UserDataViewModel
+import kotlinx.coroutines.launch
 
 const val ROUTE_CHAT = "chat"
 const val ROUTE_TOOLS = "tools"
@@ -92,6 +98,7 @@ const val ROUTE_TOOL_VOICE = "tool_voice"
 const val ROUTE_TOOL_TRANSLATE = "tool_translate"
 const val ROUTE_TOOL_WEB = "tool_web"
 const val ROUTE_TOOL_DOCS = "tool_docs"
+const val ROUTE_TOOL_PRO_TRAINING = "tool_pro_training"
 
 private data class TopTabItem(
     val route: String,
@@ -130,10 +137,19 @@ fun YaFatouAppShell(
     val favoritesState by userDataViewModel.favoritesState.collectAsStateWithLifecycle()
     val searchHistoryState by userDataViewModel.searchHistoryState.collectAsStateWithLifecycle()
 
+    val context = LocalContext.current
+    val appContext = context.applicationContext
+    val shellScope = rememberCoroutineScope()
+    val vocationalProgressStore = remember(appContext) { VocationalProgressStore(appContext) }
+    val vocationalProgress by vocationalProgressStore.progressFlow.collectAsStateWithLifecycle(
+        initialValue = VocationalProgressSnapshot()
+    )
+
     val chatStreamState by aiViewModel.chatStreamState.collectAsStateWithLifecycle()
     val webSearchState by aiViewModel.webSearchState.collectAsStateWithLifecycle()
     val webSearchBundle by aiViewModel.webSearchBundle.collectAsStateWithLifecycle()
     val studyState by aiViewModel.studyState.collectAsStateWithLifecycle()
+    val vocationalState by aiViewModel.vocationalState.collectAsStateWithLifecycle()
     val codeState by aiViewModel.codeState.collectAsStateWithLifecycle()
     val translateState by aiViewModel.translateState.collectAsStateWithLifecycle()
     val docAnalyzerState by aiViewModel.docAnalyzerState.collectAsStateWithLifecycle()
@@ -181,6 +197,7 @@ fun YaFatouAppShell(
             AiSpace.TRANSLATE -> ROUTE_TOOL_TRANSLATE
             AiSpace.WEB -> ROUTE_TOOL_WEB
             AiSpace.DOCS -> ROUTE_TOOL_DOCS
+            AiSpace.PRO_TRAINING -> ROUTE_TOOL_PRO_TRAINING
             AiSpace.STUDIES, AiSpace.CODE -> ROUTE_STUDIES
             AiSpace.CHAT -> ROUTE_CHAT
         }
@@ -289,6 +306,7 @@ fun YaFatouAppShell(
                                     ROUTE_TOOL_TRANSLATE -> "Traducteur"
                                     ROUTE_TOOL_WEB -> "Web Temps Réel"
                                     ROUTE_TOOL_DOCS -> "Docs & Médias"
+                                    ROUTE_TOOL_PRO_TRAINING -> "Formation Professionnelle"
                                     ROUTE_STUDIES -> "Études & Code"
                                     ROUTE_HISTORY -> "Historique & Favoris"
                                     ROUTE_PROFILE -> "Profil & Paramètres"
@@ -322,7 +340,10 @@ fun YaFatouAppShell(
                         }
                     }
 
-                    ConnectionStatusBanner(isOnline = isOnline)
+                    ConnectionStatusBanner(
+                        isOnline = isOnline,
+                        useEmeraldPalette = currentRoute == ROUTE_TOOL_PRO_TRAINING
+                    )
 
                     Box(
                         modifier = Modifier
@@ -359,7 +380,10 @@ fun YaFatouAppShell(
                                             }
                                         )
                                     },
-                                    onNewConversation = { userDataViewModel.selectConversation(null) },
+                                    onNewConversation = {
+                                        aiViewModel.onNewConversationStarted()
+                                        userDataViewModel.selectConversation(null)
+                                    },
                                     onOpenSpace = { space ->
                                         if (space == AiSpace.CHAT) {
                                             navigateTopTab(ROUTE_CHAT)
@@ -573,6 +597,46 @@ fun YaFatouAppShell(
                                     onStopSpeak = { aiViewModel.voiceManager.stopSpeaking() },
                                     onSaveFavorite = { title, content ->
                                         userDataViewModel.saveFavorite(title, content, AiSpace.DOCS)
+                                    },
+                                    onBack = { navController.popBackStack() }
+                                )
+                            }
+
+                            composable(ROUTE_TOOL_PRO_TRAINING) {
+                                VocationalTrainingScreen(
+                                    vocationalState = vocationalState,
+                                    progress = vocationalProgress,
+                                    isSpeaking = isSpeaking,
+                                    onRunTraining = { domain, level, activity, framework, topic ->
+                                        aiViewModel.runVocationalTraining(
+                                            domain = domain,
+                                            level = level,
+                                            activity = activity,
+                                            framework = framework,
+                                            topic = topic,
+                                            language = profile.language,
+                                            autoReadAloud = profile.autoReadAloud,
+                                            onCompleted = {
+                                                shellScope.launch {
+                                                    vocationalProgressStore.markActivityCompleted(domain, level, activity)
+                                                }
+                                            }
+                                        )
+                                    },
+                                    onToggleCompleted = { domain, level, activity ->
+                                        shellScope.launch {
+                                            vocationalProgressStore.toggleActivityCompleted(domain, level, activity)
+                                        }
+                                    },
+                                    onResetProgress = {
+                                        shellScope.launch {
+                                            vocationalProgressStore.resetProgress()
+                                        }
+                                    },
+                                    onSpeak = { txt -> aiViewModel.voiceManager.speak(txt, profile.language) },
+                                    onStopSpeak = { aiViewModel.voiceManager.stopSpeaking() },
+                                    onSaveFavorite = { title, content, space ->
+                                        userDataViewModel.saveFavorite(title, content, space)
                                     },
                                     onBack = { navController.popBackStack() }
                                 )

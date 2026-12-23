@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Engineering
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PermMedia
@@ -651,6 +652,7 @@ private fun EmptyChatWelcome(
         QuickStudioShortcut(AiSpace.WEB, "Web Temps Réel", Icons.Default.Public),
         QuickStudioShortcut(AiSpace.STUDIES, "Études", Icons.Default.School),
         QuickStudioShortcut(AiSpace.CODE, "Code IA", Icons.Default.Code),
+        QuickStudioShortcut(AiSpace.PRO_TRAINING, "Formation Pro", Icons.Default.Engineering),
         QuickStudioShortcut(AiSpace.DOCS, "Docs & Médias", Icons.Default.Description)
     )
     val suggestions = listOf(

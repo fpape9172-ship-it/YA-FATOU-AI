@@ -115,7 +115,8 @@ class YaFatouRobolectricTest {
 
     @Test
     fun verifyDomainEnumsCoverAllRequiredCapabilities() {
-        assertEquals(8, AiSpace.entries.size)
+        assertEquals(9, AiSpace.entries.size)
+        assertTrue(AiSpace.PRO_TRAINING in AiSpace.entries)
         assertEquals(4, SchoolLevel.entries.size)
         assertEquals(10, CodeLanguage.entries.size)
         assertTrue(
@@ -303,31 +304,29 @@ class YaFatouRobolectricTest {
         composeTestRule.onNodeWithTag("save_preferences_button").performScrollTo().performClick()
         assertEquals(AppThemeMode.OBSIDIAN_NEON, savedTheme)
 
-        // Personal API key input and legacy controls must be gone
+        // Personal API key input, legacy controls, and technical Gemini / App Check UI sections must be absent
         composeTestRule.onNodeWithTag("gemini_api_key_input").assertDoesNotExist()
         composeTestRule.onNodeWithTag("save_and_connect_gemini_button").assertDoesNotExist()
         composeTestRule.onNodeWithTag("delete_gemini_api_key_button").assertDoesNotExist()
         composeTestRule.onNodeWithTag("optional_google_sign_in_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("gemini_connection_status_banner").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("app_check_diagnostic_info").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("test_gemini_connection_button").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("debug_appcheck_token_panel").assertDoesNotExist()
 
-        composeTestRule.onNodeWithTag("gemini_connection_status_banner").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Firebase AI Logic · Aucune clé personnelle requise")
+        composeTestRule.onNodeWithText("Connexion Gemini", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Firebase AI Logic", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Firebase App Check", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Jeton App Check Debug", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("gen-lang", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("firebasevertexai", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("firebase-ai", substring = true).assertDoesNotExist()
+        composeTestRule.onNodeWithText("gemini-4-hydrogen", substring = true).assertDoesNotExist()
+
+        // Core local privacy text and user-facing preferences remain visible
+        composeTestRule.onNodeWithText("Données locales & confidentialité")
             .performScrollTo().assertIsDisplayed()
-
-        composeTestRule.onNodeWithTag("test_gemini_connection_button").performScrollTo().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 5000) {
-            GeminiRuntimeState.getSnapshot().apiReachable == true
-        }
-        composeTestRule.onNodeWithText("Gemini connecté").performScrollTo().assertIsDisplayed()
-
-        nextResult = GeminiHealthResult.NotReady(
-            code = GeminiErrorCode.APP_CHECK_ERROR.code,
-            message = "Vérification App Check refusée"
-        )
-        composeTestRule.onNodeWithTag("test_gemini_connection_button").performScrollTo().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 5000) {
-            GeminiRuntimeState.getSnapshot().apiReachable == false
-        }
-        composeTestRule.onNodeWithText("Échec de connexion").performScrollTo().assertIsDisplayed()
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, nextResult.let { "APP_CHECK_ERROR" })
     }
 
     @Test

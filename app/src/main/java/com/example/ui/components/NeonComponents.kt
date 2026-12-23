@@ -273,16 +273,23 @@ fun YaFatouBrandBadge(
 @Composable
 fun ConnectionStatusBanner(
     isOnline: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    useEmeraldPalette: Boolean = false
 ) {
+    val glow = LocalYaFatouGlow.current
+    val containerColor = if (useEmeraldPalette) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.errorContainer
+    val borderColor = if (useEmeraldPalette) glow.neonAccent else MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+    val contentColor = if (useEmeraldPalette) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onErrorContainer
+    val iconTint = if (useEmeraldPalette) glow.neonAccent else MaterialTheme.colorScheme.onErrorContainer
+
     AnimatedVisibility(visible = !isOnline, modifier = modifier) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             shape = MaterialTheme.shapes.small,
-            color = MaterialTheme.colorScheme.errorContainer,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+            color = containerColor,
+            border = BorderStroke(1.dp, borderColor)
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -291,14 +298,14 @@ fun ConnectionStatusBanner(
                 Icon(
                     imageVector = Icons.Default.WifiOff,
                     contentDescription = "Hors ligne",
-                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    tint = iconTint,
                     modifier = Modifier.size(20.dp)
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = "Mode hors ligne détecté. Reconnexion automatique dès le retour du réseau.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer
+                    color = contentColor
                 )
             }
         }
@@ -391,7 +398,8 @@ fun StreamingAiOutputCard(
     onStopSpeak: () -> Unit,
     onSaveFavorite: (String) -> Unit,
     onRetry: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    monochromeEmeraldErrors: Boolean = false
 ) {
     val context = LocalContext.current
     val glow = LocalYaFatouGlow.current
@@ -532,17 +540,32 @@ fun StreamingAiOutputCard(
         }
 
         is AiStreamState.Error -> {
+            val containerColor = if (monochromeEmeraldErrors) {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            } else {
+                MaterialTheme.colorScheme.errorContainer
+            }
+            val borderColor = if (monochromeEmeraldErrors) {
+                glow.neonAccent
+            } else {
+                MaterialTheme.colorScheme.error
+            }
+            val textColor = if (monochromeEmeraldErrors) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onErrorContainer
+            }
             Surface(
                 modifier = modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.errorContainer,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                color = containerColor,
+                border = BorderStroke(1.dp, borderColor)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
                         text = state.message,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer
+                        color = textColor
                     )
                     if (onRetry != null) {
                         Spacer(modifier = Modifier.height(10.dp))

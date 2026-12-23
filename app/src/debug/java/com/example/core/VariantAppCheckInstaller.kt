@@ -42,7 +42,7 @@ internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
             TAG,
             "No $DEBUG_TOKEN_EXTRA Intent extra provided. DebugAppCheckProvider will " +
                 "generate or reuse a local device debug token. To avoid HTTP 403 on a physical device, " +
-                "read the token from Logcat tag 'DebugAppCheckProvider' or Profil & Paramètres and register it in " +
+                "read the token from Logcat tag 'DebugAppCheckProvider' and register it in " +
                 "Firebase Console > App Check > Apps > ${context.packageName} > Manage debug tokens."
         )
     }

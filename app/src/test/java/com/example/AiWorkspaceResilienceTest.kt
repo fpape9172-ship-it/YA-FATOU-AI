@@ -25,6 +25,7 @@ import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
 import com.example.data.isTransientFirebaseAiFailure
+import com.example.data.mapAppCheckProbeFailure
 import com.example.data.mapFirebaseAiException
 import com.example.data.shouldTryNextFallbackModel
 import com.example.model.AiSpace
@@ -64,6 +65,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
@@ -485,6 +487,22 @@ class AiWorkspaceResilienceTest {
         assertEquals(401, gateway401.httpStatus)
         assertTrue("Expected HTTP 401 in message: ${gateway401.message}", gateway401.message.contains("HTTP 401"))
         assertFalse("HTTP 401 App Check error must stop immediately", shouldTryNextFallbackModel(gateway401))
+        assertFalse(
+            "isTransientFirebaseAiFailure must stop on attestation/unauthenticated",
+            isTransientFirebaseAiFailure(newServerException("503 App attestation failed"))
+        )
+        assertFalse(
+            "isTransientFirebaseAiFailure must stop on unauthenticated",
+            isTransientFirebaseAiFailure(newServerException("UNAUTHENTICATED"))
+        )
+
+        val probeIoErr = mapAppCheckProbeFailure(IOException("Connection reset by peer"), releaseState)
+        assertEquals(GeminiErrorCode.NETWORK_ERROR.code, probeIoErr.code)
+        assertEquals(0, probeIoErr.httpStatus)
+
+        val probe401 = mapAppCheckProbeFailure(IllegalStateException("HTTP 401 UNAUTHENTICATED"), releaseState)
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, probe401.code)
+        assertEquals(401, probe401.httpStatus)
     }
 
     @Test

@@ -106,7 +106,13 @@ object AttachmentProcessor {
 
     fun decodeBitmap(attachment: MediaAttachment): Bitmap? {
         val bytes = attachment.inlineBytes ?: return null
-        return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        return try {
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: OutOfMemoryError) {
+            null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun readBoundedBytes(stream: java.io.InputStream?, maxBytes: Long): ByteArray {
@@ -130,22 +136,40 @@ object AttachmentProcessor {
 
     private fun compressBitmapIfNeeded(raw: ByteArray): ByteArray {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+        try {
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+        } catch (_: OutOfMemoryError) {
+            return raw
+        }
         val maxDim = maxOf(opts.outWidth, opts.outHeight)
         var sampleSize = 1
         while (maxDim > 0 && maxDim / sampleSize > 1600) {
             sampleSize *= 2
         }
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts) ?: return raw
-        val upright = applyExifOrientation(raw, decoded)
-        val out = ByteArrayOutputStream()
-        upright.compress(Bitmap.CompressFormat.JPEG, 88, out)
-        if (upright !== decoded) {
-            decoded.recycle()
+        var decoded: Bitmap? = null
+        while (sampleSize <= 16) {
+            try {
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts)
+                break
+            } catch (_: OutOfMemoryError) {
+                sampleSize *= 2
+            }
         }
-        upright.recycle()
-        return out.toByteArray()
+        val safeDecoded = decoded ?: return raw
+        val upright = applyExifOrientation(raw, safeDecoded)
+        val out = ByteArrayOutputStream()
+        return try {
+            upright.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            out.toByteArray()
+        } catch (_: OutOfMemoryError) {
+            raw
+        } finally {
+            if (upright !== safeDecoded) {
+                safeDecoded.recycle()
+            }
+            upright.recycle()
+        }
     }
 
     private fun applyExifOrientation(raw: ByteArray, bitmap: Bitmap): Bitmap {
@@ -173,9 +197,13 @@ object AttachmentProcessor {
             }
             else -> return bitmap
         }
-        return runCatching {
+        return try {
             Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        }.getOrDefault(bitmap)
+        } catch (_: OutOfMemoryError) {
+            bitmap
+        } catch (_: Exception) {
+            bitmap
+        }
     }
 
     private fun resolveFileName(context: Context, uri: Uri): String {
@@ -203,6 +231,8 @@ object AttachmentProcessor {
             ext == "pdf" -> "application/pdf"
             ext in textExtensions -> "text/plain"
             ext == "jpg" || ext == "jpeg" -> "image/jpeg"
+            ext == "heic" -> "image/heic"
+            ext == "heif" -> "image/heif"
             ext in setOf("png", "webp", "gif") -> "image/$ext"
             ext == "mov" -> "video/quicktime"
             ext in setOf("mp4", "webm") -> "video/$ext"

@@ -18,6 +18,7 @@ class VoiceAssistantManager(context: Context) {
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
+    @Volatile
     private var ttsReady = false
 
     private val _isListening = MutableStateFlow(false)

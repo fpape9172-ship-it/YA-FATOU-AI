@@ -454,11 +454,15 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+          MISSING_SECRETS=""
+          [ -n "$KEYSTORE_BASE64" ] && echo "KEYSTORE_BASE64=present" || { echo "KEYSTORE_BASE64=missing"; MISSING_SECRETS="$MISSING_SECRETS KEYSTORE_BASE64"; }
+          [ -n "$STORE_PASSWORD" ] && echo "STORE_PASSWORD=present" || { echo "STORE_PASSWORD=missing"; MISSING_SECRETS="$MISSING_SECRETS STORE_PASSWORD"; }
+          [ -n "$KEY_PASSWORD" ] && echo "KEY_PASSWORD=present" || { echo "KEY_PASSWORD=missing"; MISSING_SECRETS="$MISSING_SECRETS KEY_PASSWORD"; }
+          if [ -z "$MISSING_SECRETS" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) not configured; skipping signed Release APK."
+            echo "::warning::Release APK ignoré — secret(s) GitHub manquant(s) :$MISSING_SECRETS. Ajoutez les 3 secrets dans Settings -> Secrets and variables -> Actions."
           fi
 
       - name: Assemble signed Release APK (when secrets are configured)
@@ -474,11 +478,11 @@ jobs:
             exit 1
           fi
           chmod 600 "$RUNNER_TEMP/my-upload-key.jks"
-          if ! keytool -list -keystore "$RUNNER_TEMP/my-upload-key.jks" -storepass "$STORE_PASSWORD" -alias upload >/dev/null 2>&1; then
+          if ! keytool -list -keystore "$RUNNER_TEMP/my-upload-key.jks" -storepass:env STORE_PASSWORD -alias upload >/dev/null 2>&1; then
             echo "::error::Le keystore Release ne contient pas l'alias 'upload' ou STORE_PASSWORD est incorrect."
             exit 1
           fi
-          REL_CERT_INFO=$(LC_ALL=C keytool -list -v -keystore "$RUNNER_TEMP/my-upload-key.jks" -alias upload -storepass "$STORE_PASSWORD" 2>/dev/null)
+          REL_CERT_INFO=$(LC_ALL=C keytool -list -v -keystore "$RUNNER_TEMP/my-upload-key.jks" -alias upload -storepass:env STORE_PASSWORD 2>/dev/null)
           REL_SHA1=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}' | tr -d '[:space:]')
           REL_SHA256=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d '[:space:]')
           echo "Release keystore SHA-1: ${REL_SHA1:-<unknown>}"

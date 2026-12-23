@@ -10,7 +10,8 @@ enum class AiSpace(val label: String, val shortLabel: String) {
     DOCS("Docs & Médias", "Docs"),
     IMAGE("Studio Images", "Images"),
     VOICE("Assistant Vocal", "Vocal"),
-    TRANSLATE("Traducteur", "Traduire")
+    TRANSLATE("Traducteur", "Traduire"),
+    PRO_TRAINING("Formation Professionnelle", "Pro")
 }
 
 enum class SchoolLevel(val label: String, val subtitle: String) {

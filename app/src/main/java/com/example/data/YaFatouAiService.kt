@@ -90,6 +90,8 @@ private val ALLOWED_INLINE_MIMES = setOf(
     "image/png",
     "image/webp",
     "image/gif",
+    "image/heic",
+    "image/heif",
     "application/pdf",
     "video/mp4",
     "video/webm",
@@ -162,7 +164,13 @@ internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
     }
     if (e is ServerException) {
         val message = e.message.orEmpty().lowercase()
-        if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+        if (
+            "app check" in message ||
+            "appcheck" in message ||
+            "attestation" in message ||
+            "unauthenticated" in message ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)
+        ) {
             return false
         }
         return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
@@ -211,13 +219,13 @@ internal fun buildAppCheckGuidance(
     !appCheckState.initialized ->
         "App Check n'est pas initialisé (${appCheckState.initError ?: "erreur inconnue"}). Vérifiez google-services.json et firebase_applet_config.xml."
     appCheckState.isDebugBuild && !appCheckState.debugTokenFromIntent ->
-        "Mode Debug sans jeton de lancement : récupérez le jeton dans Profil & Paramètres (« Générer / Lire ») ou dans Logcat (tag DebugAppCheckProvider), puis enregistrez-le dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
+        "Mode Debug sans jeton de lancement : récupérez le jeton dans Logcat (adb logcat -s DebugAppCheckProvider), puis enregistrez-le dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
     appCheckState.isDebugBuild ->
         "Vérifiez que le jeton de débogage est bien enregistré dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
     !appCheckState.recaptchaKeyPresent ->
         "La ressource recaptcha_site_key est absente ou vide dans firebase_applet_config.xml."
     else ->
-        "Vérifiez la clé Android reCAPTCHA Enterprise pour com.aistudio.yafatouai.x9k4mv (nom de package et empreinte) et l'activation Firebase AI Logic sur ${GeminiDirectDefaults.FIREBASE_PROJECT_ID}."
+        "Vérifiez la clé Android reCAPTCHA Enterprise pour com.aistudio.yafatouai.x9k4mv (nom de package et empreinte) et l'activation Firebase AI Logic sur le projet Firebase configuré."
 }
 
 internal fun mapAppCheckProbeFailure(
@@ -232,20 +240,28 @@ internal fun mapAppCheckProbeFailure(
             mapFirebaseAiException(e, appCheckState)
         e is SSLException || "ssl" in lower ->
             mapFirebaseAiException(e, appCheckState)
+        e is IOException ->
+            mapFirebaseAiException(e, appCheckState)
         e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ->
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
-                httpStatus = 403,
+                httpStatus = 504,
                 message = "Délai dépassé lors de la validation Firebase App Check. ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
-        else ->
+        else -> {
+            val status = when {
+                "401" in lower || "unauthenticated" in lower -> 401
+                "400" in lower || "invalid argument" in lower -> 400
+                else -> 403
+            }
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
-                httpStatus = 403,
-                message = "Validation du jeton Firebase App Check refusée (HTTP 403). ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                httpStatus = status,
+                message = "Validation du jeton Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
     }
 }
 
@@ -295,34 +311,58 @@ internal fun mapFirebaseAiException(
                 message = "Quota temporaire Gemini atteint (HTTP 429). Patientez quelques instants et réessayez. ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
-        "401" in lower || "unauthenticated" in lower ->
+        "401" in lower || "unauthenticated" in lower -> {
+            runCatching {
+                Log.e(TAG, "HTTP 401 on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}")
+            }
             GeminiApiException(
                 code = GeminiErrorCode.PERMISSION_DENIED.code,
                 httpStatus = 401,
-                message = "Authentification refusée par Firebase AI Logic (HTTP 401). Vérifiez la validité du jeton App Check et la configuration du projet ${GeminiDirectDefaults.FIREBASE_PROJECT_ID}. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Authentification refusée par Firebase AI Logic (HTTP 401). Vérifiez la validité du jeton App Check et la configuration du projet Firebase. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
-        "403" in lower || "permission_denied" in lower || "forbidden" in lower ->
+        }
+        "403" in lower || "permission_denied" in lower || "forbidden" in lower -> {
+            runCatching {
+                Log.e(TAG, "HTTP 403 on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}")
+            }
             GeminiApiException(
                 code = GeminiErrorCode.PERMISSION_DENIED.code,
                 httpStatus = 403,
-                message = "Accès refusé par Firebase AI Logic (HTTP 403). Vérifiez l'activation AI Logic et App Check sur ${GeminiDirectDefaults.FIREBASE_PROJECT_ID}. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Accès refusé par Firebase AI Logic (HTTP 403). Vérifiez l'activation AI Logic et App Check sur le projet Firebase. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
-        isGenAiConfigNotFoundMessage(lower) ->
+        }
+        isGenAiConfigNotFoundMessage(lower) -> {
+            runCatching {
+                Log.e(
+                    TAG,
+                    "AI Logic config not found (HTTP 404) on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
+                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}"
+                )
+            }
             GeminiApiException(
                 code = GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code,
                 httpStatus = 404,
-                message = "Configuration Firebase AI Logic introuvable sur le projet ${GeminiDirectDefaults.FIREBASE_PROJECT_ID} (HTTP 404). Activez le fournisseur « ${GeminiDirectDefaults.AI_PROVIDER_LABEL} » dans Firebase Console → AI Logic. Endpoint : ${GeminiDirectDefaults.AI_ENDPOINT_URL}. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Configuration Firebase AI Logic introuvable sur le projet Firebase configuré (HTTP 404). Vérifiez l'activation du service AI Logic. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
-        "404" in lower || "not found" in lower ->
+        }
+        "404" in lower || "not found" in lower -> {
+            runCatching {
+                Log.e(
+                    TAG,
+                    "Model not found (HTTP 404) ${modelInfo}project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
+                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}"
+                )
+            }
             GeminiApiException(
                 code = GeminiErrorCode.MODEL_NOT_FOUND.code,
                 httpStatus = 404,
-                message = "Modèle Gemini indisponible via Firebase AI Logic (HTTP 404). ${modelInfo}Backend : ${GeminiDirectDefaults.AI_PROVIDER_LABEL} · Projet : ${GeminiDirectDefaults.FIREBASE_PROJECT_ID} · Endpoint : ${GeminiDirectDefaults.AI_ENDPOINT_URL}. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Modèle Gemini indisponible via Firebase AI Logic (HTTP 404). ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
         "400" in lower || "invalid argument" in lower ->
             GeminiApiException(
                 code = GeminiErrorCode.BAD_REQUEST.code,
@@ -443,7 +483,13 @@ open class YaFatouAiService(
                         )
                     }
                     if (mimeType.startsWith("image/")) {
-                        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        val decoded = try {
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        } catch (_: OutOfMemoryError) {
+                            null
+                        } catch (_: Exception) {
+                            null
+                        }
                         if (decoded != null) {
                             image(decoded)
                         } else {

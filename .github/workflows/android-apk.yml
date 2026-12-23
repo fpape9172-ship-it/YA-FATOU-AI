@@ -217,6 +217,200 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Restore app/google-services.json from GitHub Secrets
+        id: restore_google_services
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -euo pipefail
+          TARGET_PATH="app/google-services.json"
+          mkdir -p app
+
+          python3 - <<'PY'
+          import base64, binascii, json, os, re, sys, tempfile
+
+          target_path = "app/google-services.json"
+          expected_project_id = "gen-lang-client-0373461867"
+          expected_pkg = "com.aistudio.yafatouai.x9k4mv"
+          expected_sha1 = "895efe57cbf715131bd67bcdb87548de11f16d9a"
+          b64_raw = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+          json_raw = os.environ.get("GOOGLE_SERVICES_JSON", "")
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+          github_output = os.environ.get("GITHUB_OUTPUT", "")
+
+          def write_output(key: str, value: str) -> None:
+              if github_output:
+                  with open(github_output, "a", encoding="utf-8") as fh:
+                      fh.write(f"{key}={value}\n")
+
+          def strip_wrapping_quotes(text: str) -> str:
+              s = text.strip()
+              if len(s) >= 2 and s[0] in ("\"", "'") and s[-1] == s[0]:
+                  return s[1:-1]
+              return s
+
+          def validate_payload(raw_bytes: bytes, source_label: str):
+              try:
+                  decoded_text = raw_bytes.decode("utf-8-sig")
+              except UnicodeDecodeError:
+                  return False, f"{source_label} n'est pas un JSON UTF-8 valide."
+              if not decoded_text.strip():
+                  return False, f"{source_label} est vide après nettoyage."
+              try:
+                  data = json.loads(decoded_text)
+              except json.JSONDecodeError as exc:
+                  return False, (
+                      f"{source_label} contient un JSON invalide "
+                      f"(ligne {exc.lineno}, colonne {exc.colno})."
+                  )
+              if not isinstance(data, dict):
+                  return False, f"{source_label} doit être un objet JSON Firebase."
+              project_info = data.get("project_info")
+              if not isinstance(project_info, dict):
+                  return False, f"{source_label} ne contient pas project_info valide."
+              project_id = str(project_info.get("project_id", "")).strip()
+              if not project_id:
+                  return False, f"{source_label} ne contient pas project_info.project_id."
+              if project_id != expected_project_id:
+                  return False, (
+                      f"{source_label} contient un project_info.project_id inattendu "
+                      f"(attendu : {expected_project_id})."
+                  )
+              clients = data.get("client", [])
+              if not isinstance(clients, list):
+                  return False, f"{source_label} a un champ client invalide."
+              pkg_ok = False
+              sha_ok = False
+              for client in clients:
+                  if not isinstance(client, dict):
+                      continue
+                  pkg = (
+                      client.get("client_info", {})
+                      .get("android_client_info", {})
+                      .get("package_name")
+                  )
+                  if pkg == expected_pkg:
+                      pkg_ok = True
+                      for oauth in client.get("oauth_client", []):
+                          if not isinstance(oauth, dict):
+                              continue
+                          cert_hash = str(oauth.get("android_info", {}).get("certificate_hash", "")).lower().strip()
+                          if cert_hash == expected_sha1:
+                              sha_ok = True
+              if not pkg_ok:
+                  return False, f"{source_label} ne contient pas le package {expected_pkg}."
+              if not sha_ok:
+                  return False, (
+                      f"{source_label} ne contient pas l'empreinte SHA-1 officielle pour {expected_pkg}."
+                  )
+              return True, project_id
+
+          has_b64 = bool(b64_raw.strip())
+          has_json = bool(json_raw.strip())
+          print("=== GOOGLE_SERVICES_JSON DIAGNOSTICS ===")
+          print(f"secrets.GOOGLE_SERVICES_JSON_BASE64 present: {'yes' if has_b64 else 'no'}")
+          print(f"secrets.GOOGLE_SERVICES_JSON present: {'yes' if has_json else 'no'}")
+          print(f"existing app/google-services.json present: {'yes' if os.path.isfile(target_path) else 'no'}")
+          print("========================================")
+
+          selected_source = None
+          selected_bytes = None
+          selected_project_id = None
+          failure_reasons = []
+
+          if has_b64:
+              cleaned_b64 = re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060\ufeff]+", "", strip_wrapping_quotes(b64_raw))
+              b64_bytes = None
+              b64_err = None
+              if not cleaned_b64:
+                  b64_err = "secrets.GOOGLE_SERVICES_JSON_BASE64 est vide après nettoyage."
+              elif len(cleaned_b64) % 4 != 0:
+                  b64_err = "secrets.GOOGLE_SERVICES_JSON_BASE64 est tronqué ou mal encodé (longueur non multiple de 4)."
+              else:
+                  try:
+                      b64_bytes = base64.b64decode(cleaned_b64, validate=True)
+                  except (binascii.Error, ValueError):
+                      b64_err = "secrets.GOOGLE_SERVICES_JSON_BASE64 : décodage Base64 strict refusé."
+
+              if b64_bytes is not None:
+                  ok, info = validate_payload(b64_bytes, "secrets.GOOGLE_SERVICES_JSON_BASE64")
+                  if ok:
+                      selected_source = "secret_base64"
+                      selected_bytes = b64_bytes
+                      selected_project_id = info
+                  else:
+                      b64_err = info
+
+              if selected_bytes is None:
+                  failure_reasons.append(b64_err)
+                  if has_json:
+                      print(f"::warning::{b64_err} Tentative de recours à secrets.GOOGLE_SERVICES_JSON.")
+                  else:
+                      print(f"::warning::{b64_err} Aucun secret GOOGLE_SERVICES_JSON de secours n'est disponible.")
+          else:
+              print("::warning::secrets.GOOGLE_SERVICES_JSON_BASE64 est absent ou vide ; tentative de recours à secrets.GOOGLE_SERVICES_JSON.")
+
+          if selected_bytes is None and has_json:
+              cleaned_json = strip_wrapping_quotes(json_raw)
+              raw_bytes = cleaned_json.encode("utf-8")
+              ok, info = validate_payload(raw_bytes, "secrets.GOOGLE_SERVICES_JSON")
+              if ok:
+                  selected_source = "secret_raw"
+                  selected_bytes = raw_bytes
+                  selected_project_id = info
+              else:
+                  failure_reasons.append(info)
+
+          if selected_bytes is not None:
+              fd, tmp_path = tempfile.mkstemp(prefix=".gs_", suffix=".tmp", dir="app")
+              try:
+                  os.chmod(tmp_path, 0o600)
+                  with os.fdopen(fd, "wb") as fh:
+                      fh.write(selected_bytes)
+                  os.replace(tmp_path, target_path)
+                  os.chmod(target_path, 0o600)
+              finally:
+                  if os.path.exists(tmp_path):
+                      os.remove(tmp_path)
+              write_output("restored_from_secret", "true")
+              write_output("source", selected_source)
+              print(
+                  f"Restored {target_path} from {selected_source} "
+                  f"(bytes={len(selected_bytes)}, project_id={selected_project_id}, pkg & SHA-1 OK)."
+              )
+          elif failure_reasons:
+              write_output("restored_from_secret", "false")
+              write_output("source", "invalid_secret")
+              for reason in failure_reasons:
+                  print(f"::error::{reason}", file=sys.stderr)
+              sys.exit(1)
+          elif os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
+              write_output("restored_from_secret", "false")
+              write_output("source", "existing_file")
+              print(
+                  "::warning::Aucun secret GOOGLE_SERVICES_JSON_BASE64 / GOOGLE_SERVICES_JSON détecté ; "
+                  "le fichier app/google-services.json présent sur le runner est utilisé."
+              )
+          else:
+              write_output("restored_from_secret", "false")
+              write_output("source", "missing")
+              if event_name == "pull_request":
+                  print(
+                      "::warning::Sur les pull requests depuis un fork, GitHub masque les secrets du dépôt.",
+                      file=sys.stderr,
+                  )
+              print(
+                  "::error::app/google-services.json est absent et aucun secret GitHub "
+                  "(GOOGLE_SERVICES_JSON_BASE64 ou GOOGLE_SERVICES_JSON) n'est disponible. "
+                  "Ne commitez PAS ce fichier dans un dépôt public : ajoutez son contenu dans "
+                  "Settings -> Secrets and variables -> Actions sous le nom GOOGLE_SERVICES_JSON_BASE64 "
+                  "(recommandé) ou GOOGLE_SERVICES_JSON.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
+
       - name: Verify Firebase AI Logic and CI file parity
         run: |
           set -euo pipefail
@@ -262,8 +456,8 @@ jobs:
               ALT_MATCHES=$(find . -maxdepth 6 -not -path './.git/*' -iname "$BASE_NAME" -printf '%p (%s bytes); ' 2>/dev/null || true)
               if [ -n "$ALT_MATCHES" ]; then
                 echo "::error::Fichier requis introuvable au chemin exact '$f' (casse Linux sensible). Autre(s) emplacement(s) trouvé(s) : $ALT_MATCHES"
-                if [ "$f" = "app/google-services.json" ] && [ -f "google-services.json" ]; then
-                  echo "::error::Action requise : google-services.json est à la racine du dépôt. Sur GitHub, ouvrez google-services.json -> Edit -> renommez le chemin en 'app/google-services.json' -> Commit changes sur main."
+                if [ "$f" = "app/google-services.json" ]; then
+                  echo "::error::Action requise : ne commitez pas google-services.json dans un dépôt public. Configurez le secret GitHub Actions GOOGLE_SERVICES_JSON_BASE64 (recommandé) ou GOOGLE_SERVICES_JSON."
                 fi
               else
                 echo "::error::Fichier requis absent sur la branche '${GITHUB_REF:-<local>}' (commit ${GITHUB_SHA:-<local>}) : $f"
@@ -316,7 +510,10 @@ jobs:
               print(f"::error::app/google-services.json est invalide (JSON illisible) : {exc}", file=sys.stderr)
               sys.exit(1)
 
-          project_id = gs.get("project_info", {}).get("project_id", "")
+          project_id = str(gs.get("project_info", {}).get("project_id", "")).strip()
+          if project_id != "gen-lang-client-0373461867":
+              print("::error::app/google-services.json contient un project_info.project_id inattendu (attendu : gen-lang-client-0373461867).", file=sys.stderr)
+              sys.exit(1)
           matched = False
           sha_ok = False
           for c in gs.get("client", []):
@@ -524,3 +721,8 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30
           if-no-files-found: error
+
+      - name: Clean up restored app/google-services.json
+        if: always() && steps.restore_google_services.outputs.restored_from_secret == 'true'
+        run: rm -f app/google-services.json
+

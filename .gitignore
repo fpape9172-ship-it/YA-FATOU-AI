@@ -26,4 +26,7 @@ debug.keystore
 my-upload-key*.base64
 .android-preview/
 *-debug.log
+google-services.json
+google-services.json.
+app/google-services.json
 

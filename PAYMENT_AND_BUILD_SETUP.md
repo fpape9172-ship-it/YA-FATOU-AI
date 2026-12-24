@@ -51,12 +51,12 @@ curl https://<VOTRE_BACKEND>/health
 ## 3. Secrets GitHub Actions (APK Release signée)
 
 Dans **GitHub → `fpape9172-ship-it/YA-FATOU-AI` → Settings → Secrets and variables → Actions** :
-- `FIREBASE_API_KEY` : clé API Android du projet `gen-lang-client-0373461867`
-- `GOOGLE_SERVICES_JSON` : contenu complet du vrai `google-services.json`
+- `GOOGLE_SERVICES_JSON_BASE64` *(recommandé)* : fichier complet `app/google-services.json` encodé en Base64 sur une seule ligne (doit inclure `com.aistudio.yafatouai.x9k4mv` et le SHA-1 officiel)
+- `GOOGLE_SERVICES_JSON` *(secours)* : contenu JSON brut complet du vrai `app/google-services.json`
 - `PAYMENT_BACKEND_URL` : URL HTTPS publique Cloud Run (injectée dans `BuildConfig.PAYMENT_BACKEND_URL`)
 - `KEYSTORE_BASE64` : `my-upload-key.jks` encodé en Base64 (alias `upload`)
 - `STORE_PASSWORD` / `KEY_PASSWORD` : mots de passe du keystore Release
-- `DEBUG_KEYSTORE_BASE64` *(optionnel)* : keystore Debug encodé en Base64
+- `DEBUG_KEYSTORE_BASE64` *(optionnel)* : keystore Debug officiel encodé en Base64
 
 ---
 

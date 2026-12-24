@@ -11,7 +11,7 @@ Application mobile Android **YA FATOU AI**, propulsée par **Firebase AI Logic**
 
 ## Configuration requise
 - **Aucune clé `GEMINI_API_KEY` personnelle n'est requise** : les appels Gemini passent par **Firebase AI Logic** protégé par **Firebase App Check**.
-- **`app/google-services.json`** doit rester directement dans `app/`.
+- **`app/google-services.json`** doit rester uniquement en local dans `app/` (**exclu de Git** via `.gitignore`). Sur **GitHub Actions**, le workflow le restaure automatiquement depuis `secrets.GOOGLE_SERVICES_JSON_BASE64` (prioritaire) ou `secrets.GOOGLE_SERVICES_JSON` (secours), puis le supprime en fin de job.
 - **`app/src/main/res/values/firebase_applet_config.xml`** fournit `recaptcha_site_key` (App Check release) et `firestore_database_id`.
 - **Ne modifiez pas** `signingConfigs` ni les assignations `signingConfig` dans `app/build.gradle.kts`.
 - **Ne commitez jamais** `debug.keystore` en binaire (exclu par `.gitignore`). Le workflow GitHub Actions restaure et vérifie automatiquement `debug.keystore` à partir de `debug.keystore.base64` (ou du secret `DEBUG_KEYSTORE_BASE64`).
@@ -29,4 +29,4 @@ node --test backend/test/proxy.test.js
 ```
 
 ## GitHub Actions (`.github/workflows/android-apk.yml`)
-Le workflow vérifie la clé officielle, la parité des fichiers Firebase AI Logic / tests, exécute les tests proxy Node.js et les 36 tests unitaires/Robolectric, compile et vérifie la signature/le package de l'APK Debug (`ya-fatou-ai-debug-apk`), et génère un APK Release signé (`ya-fatou-ai-release-apk`) lorsque les secrets `KEYSTORE_BASE64`, `STORE_PASSWORD` et `KEY_PASSWORD` sont configurés.
+Le workflow restaure `app/google-services.json` depuis les secrets GitHub (`GOOGLE_SERVICES_JSON_BASE64` prioritaire, repli `::warning::` vers `GOOGLE_SERVICES_JSON`), vérifie la clé officielle, la parité des fichiers Firebase AI Logic / tests, exécute les tests proxy Node.js (11) et les tests unitaires/Robolectric (54), compile et vérifie la signature/le package de l'APK Debug (`ya-fatou-ai-debug-apk`), et génère un APK Release signé (`ya-fatou-ai-release-apk`) lorsque les secrets `KEYSTORE_BASE64`, `STORE_PASSWORD` et `KEY_PASSWORD` sont configurés. Puis il supprime `app/google-services.json` restauré en fin de job.

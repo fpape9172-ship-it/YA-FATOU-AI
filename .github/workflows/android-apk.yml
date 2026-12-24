@@ -251,37 +251,42 @@ jobs:
               return s
 
           def validate_payload(raw_bytes: bytes, source_label: str):
+              byte_len = len(raw_bytes)
               try:
                   decoded_text = raw_bytes.decode("utf-8-sig")
               except UnicodeDecodeError:
-                  return False, f"{source_label} n'est pas un JSON UTF-8 valide."
+                  return False, f"{source_label} n'est pas un JSON UTF-8 valide (bytes={byte_len})."
               if not decoded_text.strip():
-                  return False, f"{source_label} est vide après nettoyage."
+                  return False, f"{source_label} est vide après nettoyage (bytes={byte_len})."
               try:
                   data = json.loads(decoded_text)
               except json.JSONDecodeError as exc:
+                  hint = ""
+                  if exc.lineno == 1 and exc.colno == 1:
+                      hint = " Le secret doit commencer par '{' (vérifiez que vous n'avez pas collé un nom de fichier ni du Base64)."
                   return False, (
                       f"{source_label} contient un JSON invalide "
-                      f"(ligne {exc.lineno}, colonne {exc.colno})."
+                      f"(ligne {exc.lineno}, colonne {exc.colno}, bytes={byte_len}).{hint}"
                   )
               if not isinstance(data, dict):
-                  return False, f"{source_label} doit être un objet JSON Firebase."
+                  return False, f"{source_label} doit être un objet JSON Firebase (bytes={byte_len})."
               project_info = data.get("project_info")
               if not isinstance(project_info, dict):
-                  return False, f"{source_label} ne contient pas project_info valide."
+                  return False, f"{source_label} ne contient pas project_info valide (bytes={byte_len})."
               project_id = str(project_info.get("project_id", "")).strip()
               if not project_id:
-                  return False, f"{source_label} ne contient pas project_info.project_id."
+                  return False, f"{source_label} ne contient pas project_info.project_id (bytes={byte_len})."
               if project_id != expected_project_id:
                   return False, (
                       f"{source_label} contient un project_info.project_id inattendu "
-                      f"(attendu : {expected_project_id})."
+                      f"(trouvé : {project_id}, attendu : {expected_project_id}, bytes={byte_len})."
                   )
               clients = data.get("client", [])
               if not isinstance(clients, list):
-                  return False, f"{source_label} a un champ client invalide."
+                  return False, f"{source_label} a un champ client invalide (bytes={byte_len})."
               pkg_ok = False
               sha_ok = False
+              pkgs_found = []
               for client in clients:
                   if not isinstance(client, dict):
                       continue
@@ -290,6 +295,8 @@ jobs:
                       .get("android_client_info", {})
                       .get("package_name")
                   )
+                  if pkg:
+                      pkgs_found.append(str(pkg))
                   if pkg == expected_pkg:
                       pkg_ok = True
                       for oauth in client.get("oauth_client", []):
@@ -299,10 +306,17 @@ jobs:
                           if cert_hash == expected_sha1:
                               sha_ok = True
               if not pkg_ok:
-                  return False, f"{source_label} ne contient pas le package {expected_pkg}."
+                  found_desc = ", ".join(pkgs_found) if pkgs_found else "aucun"
+                  return False, (
+                      f"{source_label} ne contient pas le package {expected_pkg} "
+                      f"(bytes={byte_len}, clients={len(clients)}, packages_trouvés=[{found_desc}]). "
+                      "Téléchargez le google-services.json complet depuis Firebase Console "
+                      f"(projet {expected_project_id}, application {expected_pkg})."
+                  )
               if not sha_ok:
                   return False, (
-                      f"{source_label} ne contient pas l'empreinte SHA-1 officielle pour {expected_pkg}."
+                      f"{source_label} ne contient pas l'empreinte SHA-1 officielle pour {expected_pkg} "
+                      f"(bytes={byte_len}, clients={len(clients)})."
                   )
               return True, project_id
 
@@ -477,8 +491,9 @@ jobs:
             echo "::error::Vérifiez le chemin exact (sensible à la casse, sans dossier parent imbriqué) et la branche exécutée (${GITHUB_REF:-<local>}) avant de relancer le workflow."
             exit 1
           fi
-          if [ -f "google-services.json" ]; then
-            echo "::warning::Un doublon ./google-services.json existe à la racine du dépôt ; Gradle lit uniquement app/google-services.json."
+          ROOT_GS_DUPES=$(find . -maxdepth 1 -type f -iname 'google-services*.json*' -printf '%f ' 2>/dev/null || true)
+          if [ -n "$ROOT_GS_DUPES" ]; then
+            echo "::warning::Doublon(s) Firebase détecté(s) à la racine du dépôt ($ROOT_GS_DUPES) ; Gradle lit uniquement app/google-services.json et ces fichiers ne doivent jamais être commités sur GitHub."
           fi
 
           OBSOLETE_FILES=(
@@ -507,12 +522,12 @@ jobs:
                   sys.exit(1)
               gs = json.loads(raw_gs)
           except Exception as exc:
-              print(f"::error::app/google-services.json est invalide (JSON illisible) : {exc}", file=sys.stderr)
+              print(f"::error::app/google-services.json est invalide (JSON illisible : {type(exc).__name__}).", file=sys.stderr)
               sys.exit(1)
 
           project_id = str(gs.get("project_info", {}).get("project_id", "")).strip()
           if project_id != "gen-lang-client-0373461867":
-              print("::error::app/google-services.json contient un project_info.project_id inattendu (attendu : gen-lang-client-0373461867).", file=sys.stderr)
+              print(f"::error::app/google-services.json contient un project_info.project_id inattendu (trouvé : {project_id}, attendu : gen-lang-client-0373461867).", file=sys.stderr)
               sys.exit(1)
           matched = False
           sha_ok = False
@@ -539,7 +554,7 @@ jobs:
                   sys.exit(1)
               tree = ET.fromstring(raw_xml)
           except Exception as exc:
-              print(f"::error::firebase_applet_config.xml est invalide (XML illisible) : {exc}", file=sys.stderr)
+              print(f"::error::firebase_applet_config.xml est invalide (XML illisible : {type(exc).__name__}).", file=sys.stderr)
               sys.exit(1)
 
           res_names = {el.attrib.get("name"): (el.text or "").strip() for el in tree.findall("string")}

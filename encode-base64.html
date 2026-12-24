@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none';">
+  <title>Encodage Base64 hors ligne</title>
+  <style>
+    body { font-family: system-ui, sans-serif; padding: 20px; max-width: 520px; margin: auto; background: #111; color: #f5f5f5; }
+    h1 { font-size: 1.2rem; margin-bottom: 8px; }
+    .card { background: #1d1d1d; padding: 16px; border-radius: 12px; margin-top: 14px; }
+    input[type=file] { width: 100%; margin: 10px 0; color: #f5f5f5; }
+    button { width: 100%; padding: 14px; margin-top: 10px; border: 0; border-radius: 10px; font-size: 1rem; font-weight: 600; cursor: pointer; }
+    #copyBtn { background: #1f883d; color: #fff; }
+    #dlBtn { background: #2f81f7; color: #fff; }
+    #resetBtn { background: #444; color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #status { margin-top: 12px; line-height: 1.5; font-size: 0.95rem; white-space: pre-line; }
+    #hiddenB64 { position: fixed; left: -9999px; top: 0; opacity: 0; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <h1>Base64 local — 100 % hors ligne</h1>
+  <div class="card">
+    <p>Activez le <b>Mode Avion</b> avant de sélectionner <code>ya-fatou-release.jks.enc</code>. Le résultat reste masqué.</p>
+    <input id="fileInput" type="file" accept="*/*">
+    <button id="copyBtn" disabled>Copier le Base64 (masqué)</button>
+    <button id="dlBtn" disabled>Enregistrer release-enc.base64</button>
+    <button id="resetBtn" disabled>Effacer de la mémoire</button>
+    <div id="status">En attente d’un fichier…</div>
+  </div>
+  <textarea id="hiddenB64" readonly aria-hidden="true"></textarea>
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const copyBtn = document.getElementById('copyBtn');
+    const dlBtn = document.getElementById('dlBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const status = document.getElementById('status');
+    const hiddenB64 = document.getElementById('hiddenB64');
+    let resultB64 = '';
+
+    function bufferToBase64(buffer) {
+      const bytes = new Uint8Array(buffer);
+      const chunk = 0x8000;
+      const parts = [];
+      for (let i = 0; i < bytes.length; i += chunk) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+      }
+      return btoa(parts.join(''));
+    }
+
+    function clearAll() {
+      resultB64 = '';
+      hiddenB64.value = '';
+      fileInput.value = '';
+      copyBtn.disabled = true;
+      dlBtn.disabled = true;
+      resetBtn.disabled = true;
+      status.textContent = 'Mémoire effacée.';
+    }
+
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      try {
+        const buf = await file.arrayBuffer();
+        const b64 = bufferToBase64(buf);
+        const mod4 = b64.length % 4;
+        const roundTripOk = mod4 === 0 && !/\s/.test(b64) && atob(b64).length === buf.byteLength;
+        if (!roundTripOk) {
+          throw new Error('Vérification Base64 invalide.');
+        }
+        resultB64 = b64;
+        hiddenB64.value = b64;
+        copyBtn.disabled = false;
+        dlBtn.disabled = false;
+        resetBtn.disabled = false;
+        const warn = file.name.toLowerCase().endsWith('.enc')
+          ? ''
+          : '\nAttention : ce fichier ne se termine pas par .enc (ne sélectionnez pas un .jks non chiffré).';
+        status.textContent =
+          'Fichier prêt (contenu non affiché).\n' +
+          'Taille source : ' + buf.byteLength + ' octets\n' +
+          'Longueur Base64 : ' + b64.length + ' caractères\n' +
+          'Une seule ligne & multiple de 4 : OUI' + warn;
+      } catch (e) {
+        clearAll();
+        status.textContent = 'Erreur : ' + e.message;
+      }
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      if (!resultB64) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(resultB64);
+          status.textContent += '\n\nBase64 copié dans le presse-papiers.';
+          return;
+        }
+      } catch (_) {}
+      hiddenB64.select();
+      hiddenB64.setSelectionRange(0, resultB64.length);
+      const ok = document.execCommand('copy');
+      status.textContent += ok
+        ? '\n\nBase64 copié dans le presse-papiers.'
+        : '\n\nCopie bloquée par Android : utilisez « Enregistrer release-enc.base64 ».';
+    });
+
+    dlBtn.addEventListener('click', () => {
+      if (!resultB64) return;
+      const blob = new Blob([resultB64], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'release-enc.base64';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      status.textContent += '\n\nFichier release-enc.base64 enregistré localement.';
+    });
+
+    resetBtn.addEventListener('click', clearAll);
+  </script>
+</body>
+</html>

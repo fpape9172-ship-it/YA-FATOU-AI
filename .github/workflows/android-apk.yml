@@ -671,44 +671,162 @@ jobs:
       - name: Check Release Signing Secrets
         id: check_release_signing
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RELEASE_KEYSTORE_ENC_BASE64: ${{ secrets.RELEASE_KEYSTORE_ENC_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
+          set -euo pipefail
           MISSING_SECRETS=""
-          [ -n "$KEYSTORE_BASE64" ] && echo "KEYSTORE_BASE64=present" || { echo "KEYSTORE_BASE64=missing"; MISSING_SECRETS="$MISSING_SECRETS KEYSTORE_BASE64"; }
-          [ -n "$STORE_PASSWORD" ] && echo "STORE_PASSWORD=present" || { echo "STORE_PASSWORD=missing"; MISSING_SECRETS="$MISSING_SECRETS STORE_PASSWORD"; }
-          [ -n "$KEY_PASSWORD" ] && echo "KEY_PASSWORD=present" || { echo "KEY_PASSWORD=missing"; MISSING_SECRETS="$MISSING_SECRETS KEY_PASSWORD"; }
+          [ -n "${RELEASE_KEYSTORE_ENC_BASE64:-}" ] && echo "RELEASE_KEYSTORE_ENC_BASE64=present" || { echo "RELEASE_KEYSTORE_ENC_BASE64=missing"; MISSING_SECRETS="$MISSING_SECRETS RELEASE_KEYSTORE_ENC_BASE64"; }
+          [ -n "${KEYSTORE_PASSWORD:-}" ] && echo "KEYSTORE_PASSWORD=present" || { echo "KEYSTORE_PASSWORD=missing"; MISSING_SECRETS="$MISSING_SECRETS KEYSTORE_PASSWORD"; }
+          if [ -f "ya-fatou-release.jks.enc" ] || [ -f "ya-fatou-release.jks" ]; then
+            echo "::warning::Un fichier de clé Release a été détecté dans le dépôt. Ne commitez jamais de keystore (même chiffré) dans un dépôt public : utilisez exclusivement le secret RELEASE_KEYSTORE_ENC_BASE64."
+          fi
           if [ -z "$MISSING_SECRETS" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Release APK ignoré — secret(s) GitHub manquant(s) :$MISSING_SECRETS. Ajoutez les 3 secrets dans Settings -> Secrets and variables -> Actions."
+            echo "::warning::Release APK ignoré — secret(s) GitHub manquant(s) :$MISSING_SECRETS. Ajoutez RELEASE_KEYSTORE_ENC_BASE64 et KEYSTORE_PASSWORD dans Settings -> Secrets and variables -> Actions."
           fi
 
       - name: Assemble signed Release APK (when secrets are configured)
         if: steps.check_release_signing.outputs.enabled == 'true'
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RELEASE_KEYSTORE_ENC_BASE64: ${{ secrets.RELEASE_KEYSTORE_ENC_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ya-fatou-release
         run: |
           set -euo pipefail
-          if ! printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/my-upload-key.jks"; then
-            echo "::error::Échec du décodage Base64 de secrets.KEYSTORE_BASE64."
+          ENC_PATH="$RUNNER_TEMP/ya-fatou-release.jks.enc"
+          JKS_PATH="$RUNNER_TEMP/ya-fatou-release.jks"
+          INIT_SCRIPT="$RUNNER_TEMP/release-signing.init.gradle"
+          TEST_CSR="$RUNNER_TEMP/release-verify.csr"
+          trap 'rm -f "$TEST_CSR"' EXIT
+
+          # Vérification minimale du mot de passe (sans jamais l'afficher ni afficher sa longueur exacte)
+          if [ "${#KEYSTORE_PASSWORD}" -lt 6 ]; then
+            echo "::error::secrets.KEYSTORE_PASSWORD doit contenir au moins 6 caractères (exigence keytool)."
             exit 1
           fi
-          chmod 600 "$RUNNER_TEMP/my-upload-key.jks"
-          if ! keytool -list -keystore "$RUNNER_TEMP/my-upload-key.jks" -storepass:env STORE_PASSWORD -alias upload >/dev/null 2>&1; then
-            echo "::error::Le keystore Release ne contient pas l'alias 'upload' ou STORE_PASSWORD est incorrect."
+
+          # Restaure ya-fatou-release.jks.enc depuis RELEASE_KEYSTORE_ENC_BASE64 dans $RUNNER_TEMP (sans jamais afficher son contenu)
+          ENC_PATH="$ENC_PATH" python3 - <<'PY'
+          import base64, binascii, os, re, sys
+
+          raw = os.environ.get("RELEASE_KEYSTORE_ENC_BASE64", "")
+          out_path = os.environ["ENC_PATH"]
+          s = re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060\ufeff]+", "", raw)
+          if len(s) >= 2 and s[0] in ("\"", "'", "\u201c", "\u2018") and s[-1] in ("\"", "'", "\u201d", "\u2019"):
+              s = s[1:-1]
+          if not s:
+              print("::error::secrets.RELEASE_KEYSTORE_ENC_BASE64 est vide après nettoyage.", file=sys.stderr)
+              sys.exit(1)
+          if len(s) % 4 != 0:
+              print("::error::secrets.RELEASE_KEYSTORE_ENC_BASE64 est tronqué ou invalide (longueur non multiple de 4).", file=sys.stderr)
+              sys.exit(1)
+          if re.search(r"[^A-Za-z0-9+/=]", s):
+              print("::error::secrets.RELEASE_KEYSTORE_ENC_BASE64 contient des caractères non-Base64.", file=sys.stderr)
+              sys.exit(1)
+          try:
+              data = base64.b64decode(s, validate=True)
+          except (binascii.Error, ValueError):
+              print("::error::secrets.RELEASE_KEYSTORE_ENC_BASE64 : décodage Base64 strict refusé.", file=sys.stderr)
+              sys.exit(1)
+          if not data:
+              print("::error::Le fichier chiffré décodé est vide.", file=sys.stderr)
+              sys.exit(1)
+          with open(out_path, "wb") as fh:
+              fh.write(data)
+          os.chmod(out_path, 0o600)
+          print(f"Restored encrypted keystore to temp storage (bytes={len(data)}).")
+          PY
+
+          # Déchiffre ya-fatou-release.jks.enc avec KEYSTORE_PASSWORD (via env uniquement, sans jamais exposer la clé ni le mot de passe)
+          if ! openssl enc -d -aes-256-cbc -pbkdf2 \
+            -in "$ENC_PATH" \
+            -out "$JKS_PATH" \
+            -pass env:KEYSTORE_PASSWORD 2>/dev/null; then
+            echo "::error::Échec du déchiffrement de ya-fatou-release.jks.enc (AES-256-CBC / PBKDF2). Vérifiez secrets.KEYSTORE_PASSWORD et l'intégrité de secrets.RELEASE_KEYSTORE_ENC_BASE64."
             exit 1
           fi
-          REL_CERT_INFO=$(LC_ALL=C keytool -list -v -keystore "$RUNNER_TEMP/my-upload-key.jks" -alias upload -storepass:env STORE_PASSWORD 2>/dev/null)
-          REL_SHA1=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}' | tr -d '[:space:]')
-          REL_SHA256=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d '[:space:]')
-          echo "Release keystore SHA-1: ${REL_SHA1:-<unknown>}"
-          echo "Release keystore SHA-256: ${REL_SHA256:-<unknown>}"
-          KEYSTORE_PATH="$RUNNER_TEMP/my-upload-key.jks" ./gradlew :app:assembleRelease --no-daemon --stacktrace --info
+          chmod 600 "$JKS_PATH"
+          if [ ! -s "$JKS_PATH" ]; then
+            echo "::error::Le keystore déchiffré est vide."
+            exit 1
+          fi
+
+          # Vérifie l'ouverture du keystore, l'alias exact 'ya-fatou-release' et le mot de passe de clé privée
+          if ! keytool -list -keystore "$JKS_PATH" -storepass:env KEYSTORE_PASSWORD -alias "$KEYSTORE_ALIAS" >/dev/null 2>&1; then
+            echo "::error::Le keystore déchiffré ne contient pas l'alias '$KEYSTORE_ALIAS' ou KEYSTORE_PASSWORD est incorrect."
+            exit 1
+          fi
+          if ! keytool -certreq -keystore "$JKS_PATH" -alias "$KEYSTORE_ALIAS" -storepass:env KEYSTORE_PASSWORD -keypass:env KEYSTORE_PASSWORD -file "$TEST_CSR" >/dev/null 2>&1; then
+            echo "::error::KEYSTORE_PASSWORD ne permet pas de déverrouiller la clé privée de l'alias '$KEYSTORE_ALIAS'."
+            exit 1
+          fi
+          rm -f "$TEST_CSR"
+
+          REL_CERT_INFO=$(LC_ALL=C keytool -list -v -keystore "$JKS_PATH" -alias "$KEYSTORE_ALIAS" -storepass:env KEYSTORE_PASSWORD 2>/dev/null)
+          REL_SHA1=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA1: ' '/SHA1:/{print $2; exit}' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+          REL_SHA256=$(printf '%s\n' "$REL_CERT_INFO" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+          REL_SHA1_HEX=$(printf '%s' "$REL_SHA1" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          REL_SHA256_HEX=$(printf '%s' "$REL_SHA256" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          DEBUG_SHA1_HEX="895efe57cbf715131bd67bcdb87548de11f16d9a"
+          if [ -z "$REL_SHA1_HEX" ] || [ -z "$REL_SHA256_HEX" ]; then
+            echo "::error::Impossible d'extraire les empreintes publiques SHA-1/SHA-256 du keystore Release."
+            exit 1
+          fi
+          if [ "$REL_SHA1_HEX" = "$DEBUG_SHA1_HEX" ]; then
+            echo "::error::Le keystore déchiffré correspond au keystore Debug officiel — refus de signer une Release avec la clé Debug."
+            exit 1
+          fi
+          echo "Release keystore alias: $KEYSTORE_ALIAS"
+          echo "Release keystore SHA-1: $REL_SHA1"
+          echo "Release keystore SHA-256: $REL_SHA256"
+
+          # Configure la signature Release dans Gradle via init-script temporaire (sans modifier app/build.gradle.kts)
+          cat <<'EOF' > "$INIT_SCRIPT"
+          gradle.afterProject { proj ->
+            if (proj.path == ':app') {
+              def androidExt = proj.extensions.findByName('android')
+              if (androidExt != null) {
+                def releaseConfig = androidExt.signingConfigs.findByName('release')
+                if (releaseConfig != null) {
+                  def ksPath = System.getenv('KEYSTORE_PATH')
+                  def ksPass = System.getenv('STORE_PASSWORD')
+                  def keyPass = System.getenv('KEY_PASSWORD')
+                  def aliasName = System.getenv('KEYSTORE_ALIAS')
+                  if (ksPath) {
+                    releaseConfig.storeFile = proj.file(ksPath)
+                  }
+                  if (ksPass) {
+                    releaseConfig.storePassword = ksPass
+                  }
+                  if (keyPass) {
+                    releaseConfig.keyPassword = keyPass
+                  }
+                  if (aliasName) {
+                    releaseConfig.keyAlias = aliasName
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          chmod 600 "$INIT_SCRIPT"
+
+          # Compile, analyse (lintVitalAnalyzeRelease) et signe l'APK Release
+          KEYSTORE_PATH="$JKS_PATH" \
+          STORE_PASSWORD="$KEYSTORE_PASSWORD" \
+          KEY_PASSWORD="$KEYSTORE_PASSWORD" \
+          KEYSTORE_ALIAS="$KEYSTORE_ALIAS" \
+          ./gradlew --init-script "$INIT_SCRIPT" :app:lintVitalAnalyzeRelease :app:assembleRelease --no-daemon --stacktrace --info
+
+          REL_APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -s "$REL_APK_PATH" ]; then
+            echo "::error::APK Release introuvable ou vide à l'emplacement $REL_APK_PATH."
+            exit 1
+          fi
+
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           APKSIGNER="$SDK_DIR/build-tools/36.0.0/apksigner"
           if [ ! -x "$APKSIGNER" ] && [ -d "$SDK_DIR/build-tools" ]; then
@@ -719,13 +837,37 @@ jobs:
             exit 1
           fi
           echo "=== RELEASE APK SIGNATURE VERIFICATION ==="
-          "$APKSIGNER" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk | head -n 20
+          REL_CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$REL_APK_PATH")
+          echo "$REL_CERT_OUTPUT" | head -n 20
+          if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "$REL_SHA1_HEX"; then
+            echo "::error::L'empreinte SHA-1 de app-release.apk ne correspond pas au keystore '$KEYSTORE_ALIAS'."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "$REL_SHA256_HEX"; then
+            echo "::error::L'empreinte SHA-256 de app-release.apk ne correspond pas au keystore '$KEYSTORE_ALIAS'."
+            exit 1
+          fi
+          if printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "$DEBUG_SHA1_HEX"; then
+            echo "::error::app-release.apk est signé avec la clé Debug au lieu de la clé Release."
+            exit 1
+          fi
+          echo "Verified app-release.apk signature matches Release alias '$KEYSTORE_ALIAS' SHA-1 & SHA-256."
+
+          ZIPALIGN="$SDK_DIR/build-tools/36.0.0/zipalign"
+          if [ ! -x "$ZIPALIGN" ] && [ -d "$SDK_DIR/build-tools" ]; then
+            ZIPALIGN=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name zipalign 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "${ZIPALIGN:-}" ] && [ -x "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -c -P 16 4 "$REL_APK_PATH"
+            echo "Verified app-release.apk 16 KB alignment."
+          fi
+
           AAPT2="$SDK_DIR/build-tools/36.0.0/aapt2"
           if [ ! -x "$AAPT2" ] && [ -d "$SDK_DIR/build-tools" ]; then
             AAPT2=$(find "$SDK_DIR/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
           fi
           if [ -n "${AAPT2:-}" ] && [ -x "$AAPT2" ]; then
-            BADGING=$("$AAPT2" dump badging app/build/outputs/apk/release/app-release.apk)
+            BADGING=$("$AAPT2" dump badging "$REL_APK_PATH")
             echo "$BADGING" | grep -E '^(package:|sdkVersion:|targetSdkVersion:)'
             if ! printf '%s\n' "$BADGING" | grep -q "package: name='com.aistudio.yafatouai.x9k4mv'"; then
               echo "::error::Unexpected package name in Release APK."
@@ -733,9 +875,9 @@ jobs:
             fi
           fi
 
-      - name: Clean up temporary Release keystore
+      - name: Clean up temporary Release keystore and init script
         if: always()
-        run: rm -f "$RUNNER_TEMP/my-upload-key.jks"
+        run: rm -f "$RUNNER_TEMP/ya-fatou-release.jks.enc" "$RUNNER_TEMP/ya-fatou-release.jks" "$RUNNER_TEMP/release-signing.init.gradle" "$RUNNER_TEMP/release-verify.csr"
 
       - name: Upload YA FATOU AI signed Release APK artifact
         if: steps.check_release_signing.outputs.enabled == 'true'

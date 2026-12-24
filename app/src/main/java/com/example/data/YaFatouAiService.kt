@@ -219,13 +219,13 @@ internal fun buildAppCheckGuidance(
     !appCheckState.initialized ->
         "App Check n'est pas initialisé (${appCheckState.initError ?: "erreur inconnue"}). Vérifiez google-services.json et firebase_applet_config.xml."
     appCheckState.isDebugBuild && !appCheckState.debugTokenFromIntent ->
-        "Mode Debug sans jeton de lancement : récupérez le jeton dans Logcat (adb logcat -s DebugAppCheckProvider), puis enregistrez-le dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
+        "Mode Debug (DebugAppCheckProvider) sans jeton de lancement : cet APK Debug utilise un jeton local non enregistré. Utilisez la variante Release signée (reCAPTCHA Enterprise / Fraud Defense) ou enregistrez le jeton local dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
     appCheckState.isDebugBuild ->
         "Vérifiez que le jeton de débogage est bien enregistré dans Firebase Console → App Check → Apps → com.aistudio.yafatouai.x9k4mv → Manage debug tokens."
     !appCheckState.recaptchaKeyPresent ->
-        "La ressource recaptcha_site_key est absente ou vide dans firebase_applet_config.xml."
+        "La ressource recaptcha_site_key est absente, vide ou encore en placeholder dans firebase_applet_config.xml."
     else ->
-        "Vérifiez la clé Android reCAPTCHA Enterprise pour com.aistudio.yafatouai.x9k4mv (nom de package et empreinte) et l'activation Firebase AI Logic sur le projet Firebase configuré."
+        "Vérifiez la clé Android Fraud Defense (reCAPTCHA Enterprise) pour com.aistudio.yafatouai.x9k4mv (package, empreintes SHA-1/SHA-256 Release et API reCAPTCHA Enterprise activée) ainsi que l'activation Firebase AI Logic."
 }
 
 internal fun mapAppCheckProbeFailure(
@@ -253,6 +253,8 @@ internal fun mapAppCheckProbeFailure(
             val status = when {
                 "401" in lower || "unauthenticated" in lower -> 401
                 "400" in lower || "invalid argument" in lower -> 400
+                "403" in lower || "permission_denied" in lower || "forbidden" in lower -> 403
+                "429" in lower || "too many attempts" in lower || "resource_exhausted" in lower -> 429
                 else -> 403
             }
             GeminiApiException(

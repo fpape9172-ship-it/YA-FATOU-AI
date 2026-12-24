@@ -20,6 +20,9 @@ local.properties
 .env
 debug.keystore
 *.jks
+*.jks.enc
+*.jks.enc.base64
+ya-fatou-release.jks*
 *.keystore
 *.p12
 *.pfx

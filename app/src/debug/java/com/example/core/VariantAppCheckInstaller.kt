@@ -20,7 +20,7 @@ private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
 
 internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
-    val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
+    val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)?.trim()
     val hasIntentToken = !debugToken.isNullOrEmpty()
     if (hasIntentToken) {
         val persistenceKey = FirebaseApp.getInstance().persistenceKey

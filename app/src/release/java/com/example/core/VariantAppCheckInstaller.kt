@@ -16,8 +16,11 @@ internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
         context.packageName
     )
     if (resId != 0) {
-        val siteKey = context.getString(resId)
-        if (siteKey.isNotBlank()) {
+        val siteKey = context.getString(resId).trim()
+        val isPlaceholder = siteKey.equals("recaptcha-site-key-pending-publish", ignoreCase = true) ||
+            siteKey.startsWith("YOUR_", ignoreCase = true) ||
+            siteKey.contains("placeholder", ignoreCase = true)
+        if (siteKey.isNotBlank() && !isPlaceholder) {
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 RecaptchaAppCheckProviderFactory.getInstance(siteKey)
             )
@@ -36,8 +39,12 @@ internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
                 "RecaptchaAppCheckProviderFactory installed for ${context.packageName} (keyLength=${siteKey.length})."
             )
         } else {
-            val err = "recaptcha_site_key vide"
-            Log.e(TAG, "recaptcha_site_key resource string is blank.")
+            val err = if (isPlaceholder) {
+                "recaptcha_site_key placeholder non publié"
+            } else {
+                "recaptcha_site_key vide"
+            }
+            Log.e(TAG, "Invalid recaptcha_site_key resource string ($err).")
             AppCheckDiagnosticState.update(
                 AppCheckDiagnosticSnapshot(
                     providerName = "reCAPTCHA Enterprise",

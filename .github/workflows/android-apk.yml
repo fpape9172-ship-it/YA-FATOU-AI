@@ -246,9 +246,20 @@ jobs:
 
           def strip_wrapping_quotes(text: str) -> str:
               s = text.strip()
-              if len(s) >= 2 and s[0] in ("\"", "'") and s[-1] == s[0]:
+              if len(s) >= 2 and s[0] in ("\"", "'", "\u201c", "\u2018") and s[-1] in ("\"", "'", "\u201d", "\u2019"):
                   return s[1:-1]
               return s
+
+          def sanitize_raw_json(text: str) -> str:
+              # Strip BOM and invisible zero-width characters commonly added by mobile copy/paste
+              s = re.sub(r"[\u200b-\u200f\u2028-\u202f\u2060\ufeff]", "", text).strip()
+              # Strip accidental wrapping Markdown code fences
+              if s.startswith("```") and s.endswith("```") and len(s) >= 6:
+                  inner = s[3:-3].strip()
+                  if inner.lower().startswith("json"):
+                      inner = inner[4:].lstrip()
+                  s = inner
+              return strip_wrapping_quotes(s).strip()
 
           def validate_payload(raw_bytes: bytes, source_label: str):
               byte_len = len(raw_bytes)
@@ -333,7 +344,22 @@ jobs:
           selected_project_id = None
           failure_reasons = []
 
-          if has_b64:
+          # Primary: GOOGLE_SERVICES_JSON (raw JSON — simplest and works directly from GitHub mobile)
+          if has_json:
+              cleaned_json = sanitize_raw_json(json_raw)
+              raw_bytes = cleaned_json.encode("utf-8")
+              ok, info = validate_payload(raw_bytes, "secrets.GOOGLE_SERVICES_JSON")
+              if ok:
+                  selected_source = "secret_raw"
+                  selected_bytes = raw_bytes
+                  selected_project_id = info
+              else:
+                  failure_reasons.append(info)
+                  if has_b64:
+                      print(f"::warning::{info} Tentative de recours à secrets.GOOGLE_SERVICES_JSON_BASE64.")
+
+          # Optional fallback: GOOGLE_SERVICES_JSON_BASE64 (only checked if raw JSON is absent or invalid)
+          if selected_bytes is None and has_b64:
               cleaned_b64 = re.sub(r"[\s\u200b-\u200f\u2028-\u202f\u2060\ufeff]+", "", strip_wrapping_quotes(b64_raw))
               b64_bytes = None
               b64_err = None
@@ -358,23 +384,6 @@ jobs:
 
               if selected_bytes is None:
                   failure_reasons.append(b64_err)
-                  if has_json:
-                      print(f"::warning::{b64_err} Tentative de recours à secrets.GOOGLE_SERVICES_JSON.")
-                  else:
-                      print(f"::warning::{b64_err} Aucun secret GOOGLE_SERVICES_JSON de secours n'est disponible.")
-          else:
-              print("::warning::secrets.GOOGLE_SERVICES_JSON_BASE64 est absent ou vide ; tentative de recours à secrets.GOOGLE_SERVICES_JSON.")
-
-          if selected_bytes is None and has_json:
-              cleaned_json = strip_wrapping_quotes(json_raw)
-              raw_bytes = cleaned_json.encode("utf-8")
-              ok, info = validate_payload(raw_bytes, "secrets.GOOGLE_SERVICES_JSON")
-              if ok:
-                  selected_source = "secret_raw"
-                  selected_bytes = raw_bytes
-                  selected_project_id = info
-              else:
-                  failure_reasons.append(info)
 
           if selected_bytes is not None:
               fd, tmp_path = tempfile.mkstemp(prefix=".gs_", suffix=".tmp", dir="app")
@@ -416,10 +425,10 @@ jobs:
                   )
               print(
                   "::error::app/google-services.json est absent et aucun secret GitHub "
-                  "(GOOGLE_SERVICES_JSON_BASE64 ou GOOGLE_SERVICES_JSON) n'est disponible. "
-                  "Ne commitez PAS ce fichier dans un dépôt public : ajoutez son contenu dans "
-                  "Settings -> Secrets and variables -> Actions sous le nom GOOGLE_SERVICES_JSON_BASE64 "
-                  "(recommandé) ou GOOGLE_SERVICES_JSON.",
+                  "(GOOGLE_SERVICES_JSON ou GOOGLE_SERVICES_JSON_BASE64) n'est disponible. "
+                  "Ne commitez PAS ce fichier dans un dépôt public : collez son contenu JSON brut complet "
+                  "dans Settings -> Secrets and variables -> Actions sous le nom GOOGLE_SERVICES_JSON "
+                  "(recommandé) ou en Base64 sous GOOGLE_SERVICES_JSON_BASE64.",
                   file=sys.stderr,
               )
               sys.exit(1)

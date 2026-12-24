@@ -51,8 +51,8 @@ curl https://<VOTRE_BACKEND>/health
 ## 3. Secrets GitHub Actions (APK Release signée)
 
 Dans **GitHub → `fpape9172-ship-it/YA-FATOU-AI` → Settings → Secrets and variables → Actions** :
-- `GOOGLE_SERVICES_JSON_BASE64` *(recommandé)* : fichier complet `app/google-services.json` encodé en Base64 sur une seule ligne (doit inclure `com.aistudio.yafatouai.x9k4mv` et le SHA-1 officiel)
-- `GOOGLE_SERVICES_JSON` *(secours)* : contenu JSON brut complet du vrai `app/google-services.json`
+- `GOOGLE_SERVICES_JSON` *(recommandé)* : contenu JSON brut complet du vrai `app/google-services.json` (5 832 octets, 5 clients dont `com.aistudio.yafatouai.x9k4mv` et le SHA-1 officiel)
+- `GOOGLE_SERVICES_JSON_BASE64` *(optionnel, secours)* : même fichier encodé en Base64 sur une seule ligne (7 776 caractères)
 - `PAYMENT_BACKEND_URL` : URL HTTPS publique Cloud Run (injectée dans `BuildConfig.PAYMENT_BACKEND_URL`)
 - `KEYSTORE_BASE64` : `my-upload-key.jks` encodé en Base64 (alias `upload`)
 - `STORE_PASSWORD` / `KEY_PASSWORD` : mots de passe du keystore Release

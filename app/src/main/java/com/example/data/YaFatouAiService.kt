@@ -226,6 +226,37 @@ internal fun extractAppCheckHttpStatus(raw: String): Int {
     }
 }
 
+internal fun isReplayAppCheckMessage(lower: String): Boolean =
+    "replay" in lower ||
+        "already been consumed" in lower ||
+        "already consumed" in lower ||
+        "token has already been used" in lower ||
+        "limited-use" in lower ||
+        "limited_use" in lower ||
+        "single-use" in lower
+
+internal fun isInvalidAppCheckTokenMessage(lower: String): Boolean =
+    "app check token is invalid" in lower ||
+        "invalid app check token" in lower ||
+        "app check token expired" in lower ||
+        "token is invalid" in lower
+
+internal fun isAppCheckExchangeMessage(lower: String): Boolean =
+    "error returned from api" in lower ||
+        "app attestation failed" in lower ||
+        "exchangerecaptcha" in lower ||
+        "exchangedebug" in lower
+
+internal fun resolveAppCheckErrorEndpoint(raw: String, fromProbe: Boolean): String {
+    if (fromProbe) return GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+    val lower = raw.lowercase()
+    return if (isAppCheckExchangeMessage(lower) || "no appcheckprovider installed" in lower || "too many attempts" in lower) {
+        GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+    } else {
+        GeminiDirectDefaults.AI_ENDPOINT_URL
+    }
+}
+
 internal fun detectAppCheckFailureStep(e: Throwable, raw: String): String {
     val chain = generateSequence(e) { it.cause }.take(4).toList()
     val classNames = chain.joinToString(" ") { it::class.java.name }
@@ -239,11 +270,12 @@ internal fun detectAppCheckFailureStep(e: Throwable, raw: String): String {
             "Initialisation du fournisseur App Check"
         "too many attempts" in lower ->
             "Limitation locale RetryManager (App Check)"
-        "error returned from api" in lower ||
-            "app attestation failed" in lower ||
-            "exchangerecaptcha" in lower ||
-            "exchangedebug" in lower ->
+        isReplayAppCheckMessage(lower) ->
+            "Protection anti-rejeu App Check (jeton à usage limité)"
+        isAppCheckExchangeMessage(lower) ->
             "Échange du jeton App Check (firebaseappcheck.googleapis.com)"
+        isInvalidAppCheckTokenMessage(lower) ->
+            "Vérification du jeton App Check (firebasevertexai.googleapis.com)"
         e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ->
             "Validation du jeton App Check (délai dépassé)"
         else ->
@@ -340,18 +372,20 @@ internal fun mapAppCheckProbeFailure(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = 504,
                 message = "Délai dépassé lors de la validation Firebase App Check. ${buildAppCheckGuidance(appCheckState)} $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
-                cause = e
+                cause = e,
+                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
             )
         }
         else -> {
             val status = extractAppCheckHttpStatus(raw)
             val step = detectAppCheckFailureStep(e, raw)
+            val endpoint = resolveAppCheckErrorEndpoint(raw, fromProbe = true)
             val backendCause = extractBackendErrorBody(raw)?.let { " Cause backend : $it." }.orEmpty()
             val statusHeadline = if (status > 0) "(HTTP $status)" else "(erreur SDK client, sans code HTTP)"
             val diag = formatDiagnosticContext(
                 appCheckState = appCheckState,
                 modelName = modelName,
-                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL,
+                endpoint = endpoint,
                 httpStatus = status,
                 step = step
             )
@@ -359,7 +393,8 @@ internal fun mapAppCheckProbeFailure(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = status,
                 message = "Validation du jeton Firebase App Check refusée $statusHeadline. ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
-                cause = e
+                cause = e,
+                endpoint = endpoint
             )
         }
     }
@@ -375,9 +410,13 @@ internal fun mapFirebaseAiException(
     val lower = raw.lowercase()
     val modelInfo = modelName?.takeIf { it.isNotBlank() }?.let { "Modèle : $it · " }.orEmpty()
     val serverStatus = SERVER_HTTP_STATUS_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
-    val isAppCheckError = "app check" in lower || "appcheck" in lower || "attestation" in lower || "firebaseappcheck" in lower
+    val isAppCheckError = "app check" in lower ||
+        "appcheck" in lower ||
+        "attestation" in lower ||
+        "firebaseappcheck" in lower ||
+        isReplayAppCheckMessage(lower)
     val effectiveEndpoint = if (isAppCheckError) {
-        GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+        resolveAppCheckErrorEndpoint(raw, fromProbe = false)
     } else {
         GeminiDirectDefaults.AI_ENDPOINT_URL
     }
@@ -415,11 +454,17 @@ internal fun mapFirebaseAiException(
             val backendCause = extractBackendErrorBody(raw)?.let { " Cause backend : $it." }.orEmpty()
             val statusHeadline = if (status > 0) "(HTTP $status)" else "(erreur SDK client, sans code HTTP)"
             val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status, step = step)
+            val replayNote = if (isReplayAppCheckMessage(lower)) {
+                " Mode jeton à usage limité (Replay Protection) actif côté client."
+            } else {
+                ""
+            }
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = status,
-                message = "Vérification Firebase App Check refusée $statusHeadline. ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
-                cause = e
+                message = "Vérification Firebase App Check refusée $statusHeadline.$replayNote ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                cause = e,
+                endpoint = effectiveEndpoint
             )
         }
         e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower -> {
@@ -543,9 +588,13 @@ open class YaFatouAiService(
         content { text(DEFAULT_SYSTEM_INSTRUCTION) }
     }
 
-    // Explicitly bind Google AI (Gemini Developer API) via https://firebasevertexai.googleapis.com.
+    // Explicitly bind Google AI (Gemini Developer API) via https://firebasevertexai.googleapis.com
+    // with limited-use App Check tokens enabled so Replay Protection is supported when enforced.
     private val firebaseAi by lazy {
-        Firebase.ai(backend = GenerativeBackend.googleAI())
+        Firebase.ai(
+            backend = GenerativeBackend.googleAI(),
+            useLimitedUseAppCheckTokens = true
+        )
     }
 
     private fun createTextModel(modelName: String, level: ThinkingLevel): GenerativeModel =
@@ -750,11 +799,7 @@ open class YaFatouAiService(
                 )
                 if (index == attempts.lastIndex || !shouldTryNextFallbackModel(e)) {
                     val mapped = mapFirebaseAiException(e, currentSnap, modelName = modelName)
-                    val endpoint = if (mapped.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
-                        GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
-                    } else {
-                        GeminiDirectDefaults.AI_ENDPOINT_URL
-                    }
+                    val endpoint = mapped.endpoint ?: GeminiDirectDefaults.AI_ENDPOINT_URL
                     GeminiRuntimeState.recordError(
                         code = mapped.code,
                         message = mapped.message,
@@ -775,11 +820,7 @@ open class YaFatouAiService(
             currentSnap,
             modelName = lastModelName
         )
-        val endpoint = if (mapped.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
-            GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
-        } else {
-            GeminiDirectDefaults.AI_ENDPOINT_URL
-        }
+        val endpoint = mapped.endpoint ?: GeminiDirectDefaults.AI_ENDPOINT_URL
         GeminiRuntimeState.recordError(
             code = mapped.code,
             message = mapped.message,
@@ -821,7 +862,7 @@ open class YaFatouAiService(
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
         Log.i(
             TAG,
-            "App Check pre-flight probe succeeded (provider=${appCheckSnap.providerName}, project=$activeProjectId)."
+            "App Check pre-flight probe succeeded (provider=${appCheckSnap.providerName}, project=$activeProjectId, limitedUseTokens=true)."
         )
         Result.success(Unit)
     } catch (e: CancellationException) {
@@ -968,11 +1009,7 @@ open class YaFatouAiService(
         } else {
             finalError.message
         }
-        val finalEndpoint = if (finalError.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
-            GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
-        } else {
-            GeminiDirectDefaults.AI_ENDPOINT_URL
-        }
+        val finalEndpoint = finalError.endpoint ?: GeminiDirectDefaults.AI_ENDPOINT_URL
         GeminiRuntimeState.recordConnectionCheck(
             reachable = false,
             primaryModel = primaryModelName,
@@ -1118,11 +1155,7 @@ open class YaFatouAiService(
         } catch (e: Exception) {
             val currentSnap = AppCheckDiagnosticState.getSnapshot()
             val mapped = mapFirebaseAiException(e, currentSnap, modelName = imageModelName)
-            val endpoint = if (mapped.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
-                GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
-            } else {
-                GeminiDirectDefaults.AI_ENDPOINT_URL
-            }
+            val endpoint = mapped.endpoint ?: GeminiDirectDefaults.AI_ENDPOINT_URL
             Log.e(
                 TAG,
                 "Firebase AI image generation failed model=$imageModelName " +

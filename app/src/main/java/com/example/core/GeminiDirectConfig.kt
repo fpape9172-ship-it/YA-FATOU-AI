@@ -154,7 +154,8 @@ class GeminiApiException(
     val code: String,
     val httpStatus: Int = 0,
     override val message: String,
-    cause: Throwable? = null
+    cause: Throwable? = null,
+    val endpoint: String? = null
 ) : Exception(message, cause)
 
 fun redactSecrets(text: String): String = text

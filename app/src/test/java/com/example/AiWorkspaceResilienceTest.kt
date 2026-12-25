@@ -838,4 +838,48 @@ class AiWorkspaceResilienceTest {
         assertEquals(403, disabledApiErr.httpStatus)
         assertTrue(disabledApiErr.message.contains("Configuration Firebase AI Logic"))
     }
+
+    @Test
+    fun replayAndInvalidTokenDiagnosticsAttributeCorrectEndpoint() {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true
+        )
+
+        // Invalid token returned by firebasevertexai.googleapis.com must NOT be misattributed to firebaseappcheck.googleapis.com
+        val invalidTokenErr = mapFirebaseAiException(
+            newServerException("HTTP 403 Firebase App Check token is invalid."),
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, invalidTokenErr.code)
+        assertEquals(403, invalidTokenErr.httpStatus)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, invalidTokenErr.endpoint)
+        assertTrue(invalidTokenErr.message.contains("Vérification du jeton App Check (firebasevertexai.googleapis.com)"))
+
+        // Replay protection / consumed limited-use token error is distinctly labeled and never retried
+        val replayErr = mapFirebaseAiException(
+            newServerException("HTTP 403 App Check token has already been used (replay protection)."),
+            releaseState,
+            modelName = "gemini-4-hydrogen"
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, replayErr.code)
+        assertEquals(403, replayErr.httpStatus)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, replayErr.endpoint)
+        assertTrue(replayErr.message.contains("Protection anti-rejeu App Check"))
+        assertTrue(replayErr.message.contains("Replay Protection"))
+        assertFalse(shouldTryNextFallbackModel(replayErr))
+
+        // Exchange attestation failure still attributes to firebaseappcheck.googleapis.com
+        val attestationErr = mapFirebaseAiException(
+            newServerException("HTTP 403 PERMISSION_DENIED: App attestation failed."),
+            releaseState,
+            modelName = "gemini-4-hydrogen"
+        )
+        assertEquals(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL, attestationErr.endpoint)
+        assertTrue(attestationErr.message.contains("Échange du jeton App Check (firebaseappcheck.googleapis.com)"))
+    }
 }

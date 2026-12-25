@@ -8,13 +8,20 @@ import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
 
 private const val TAG = "AppCheckInit"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+private val INSTALL_LOCK = Any()
 
 internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
-    val current = AppCheckDiagnosticState.getSnapshot()
-    if (!current.isDebugBuild && current.initialized && current.recaptchaKeyPresent) {
-        Log.d(TAG, "RecaptchaAppCheckProviderFactory already initialized for ${context.packageName}; preserving cached client.")
-        return
+    synchronized(INSTALL_LOCK) {
+        val current = AppCheckDiagnosticState.getSnapshot()
+        if (!current.isDebugBuild && current.initialized && current.recaptchaKeyPresent) {
+            Log.d(TAG, "RecaptchaAppCheckProviderFactory already initialized for ${context.packageName}; preserving cached client.")
+            return
+        }
+        installReleaseRecaptchaProviderLocked(context)
     }
+}
+
+private fun installReleaseRecaptchaProviderLocked(context: Context) {
     val resId = context.resources.getIdentifier(
         RECAPTCHA_SITE_KEY_RES,
         "string",

@@ -39,9 +39,11 @@ internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
                     initError = null
                 )
             )
+            val opts = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
             Log.i(
                 TAG,
-                "RecaptchaAppCheckProviderFactory installed for ${context.packageName} (keyLength=${siteKey.length})."
+                "RecaptchaAppCheckProviderFactory installed for ${context.packageName} " +
+                    "(projectId=${opts?.projectId ?: "unknown"}, appId=${opts?.applicationId ?: "unknown"}, keyLength=${siteKey.length})."
             )
         } else {
             val err = if (isPlaceholder) {

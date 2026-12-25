@@ -206,32 +206,96 @@ internal fun shouldTryNextFallbackModel(e: Throwable): Boolean {
 
 private const val MAX_DIAGNOSTIC_DETAIL_LEN = 280
 
+private val API_ERROR_CODE_REGEX = Regex("\\bcode\\s*[:=]\\s*(\\d{3})\\b", RegexOption.IGNORE_CASE)
+private val HTTP_STATUS_CODE_REGEX = Regex("\\bhttp\\s*[:/-]?\\s*(\\d{3})\\b", RegexOption.IGNORE_CASE)
+private val API_ERROR_BODY_REGEX = Regex("\\bbody\\s*:\\s*(.+)$", RegexOption.IGNORE_CASE)
+
+internal fun extractAppCheckHttpStatus(raw: String): Int {
+    val lower = raw.lowercase()
+    API_ERROR_CODE_REGEX.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    HTTP_STATUS_CODE_REGEX.find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+    return when {
+        Regex("\\b401\\b").containsMatchIn(lower) || "unauthenticated" in lower -> 401
+        Regex("\\b403\\b").containsMatchIn(lower) || "permission_denied" in lower || "forbidden" in lower -> 403
+        Regex("\\b400\\b").containsMatchIn(lower) || "invalid argument" in lower -> 400
+        Regex("\\b429\\b").containsMatchIn(lower) || "too many attempts" in lower || "resource_exhausted" in lower -> 429
+        Regex("\\b503\\b").containsMatchIn(lower) || "service unavailable" in lower -> 503
+        Regex("\\b504\\b").containsMatchIn(lower) -> 504
+        Regex("\\b500\\b").containsMatchIn(lower) -> 500
+        else -> 0
+    }
+}
+
+internal fun detectAppCheckFailureStep(e: Throwable, raw: String): String {
+    val chain = generateSequence(e) { it.cause }.take(4).toList()
+    val classNames = chain.joinToString(" ") { it::class.java.name }
+    val lower = raw.lowercase()
+    return when {
+        "IntegrityServiceException" in classNames || "play.core.integrity" in classNames ->
+            "Attestation Play Integrity (utilisée par reCAPTCHA Enterprise)"
+        "RecaptchaException" in classNames || "com.google.android.recaptcha" in classNames ->
+            "Génération du jeton reCAPTCHA Enterprise (SDK client)"
+        "no appcheckprovider installed" in lower ->
+            "Initialisation du fournisseur App Check"
+        "too many attempts" in lower ->
+            "Limitation locale RetryManager (App Check)"
+        "error returned from api" in lower ||
+            "app attestation failed" in lower ||
+            "exchangerecaptcha" in lower ||
+            "exchangedebug" in lower ->
+            "Échange du jeton App Check (firebaseappcheck.googleapis.com)"
+        e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ->
+            "Validation du jeton App Check (délai dépassé)"
+        else ->
+            "Obtention du jeton Firebase App Check"
+    }
+}
+
+internal fun extractBackendErrorBody(raw: String): String? =
+    API_ERROR_BODY_REGEX.find(raw.replace(Regex("\\s+"), " ").trim())
+        ?.groupValues?.getOrNull(1)
+        ?.let(::redactSecrets)
+        ?.trim()
+        ?.take(200)
+        ?.takeIf { it.isNotBlank() }
+
 internal fun formatSanitizedDiagnosticDetail(e: Throwable, raw: String): String {
     val cleanRaw = redactSecrets(raw.replace(Regex("\\s+"), " ").trim())
         .take(MAX_DIAGNOSTIC_DETAIL_LEN)
     val typeName = e::class.java.simpleName.ifBlank { "Exception" }
-    val cause = e.cause
-    val causePart = if (cause != null && cause !== e) {
+    val parts = mutableListOf(if (cleanRaw.isNotBlank()) "[$typeName] $cleanRaw" else "[$typeName]")
+    var prevMsg = cleanRaw
+    var cause = e.cause
+    var depth = 0
+    val visited = mutableSetOf<Throwable>(e)
+    while (cause != null && depth < 3 && visited.add(cause)) {
         val causeType = cause::class.java.simpleName.ifBlank { "Throwable" }
         val causeMsg = redactSecrets(cause.message.orEmpty().replace(Regex("\\s+"), " ").trim())
             .take(160)
-        if (causeMsg.isNotBlank() && causeMsg != cleanRaw) " | cause: [$causeType] $causeMsg" else " | cause: [$causeType]"
-    } else {
-        ""
+        parts += if (causeMsg.isNotBlank() && causeMsg != prevMsg) {
+            "cause: [$causeType] $causeMsg"
+        } else {
+            "cause: [$causeType]"
+        }
+        prevMsg = causeMsg
+        cause = cause.cause
+        depth++
     }
-    return (if (cleanRaw.isNotBlank()) "[$typeName] $cleanRaw" else "[$typeName]") + causePart
+    return parts.joinToString(" | ")
 }
 
 internal fun formatDiagnosticContext(
     appCheckState: AppCheckDiagnosticSnapshot,
     modelName: String?,
     endpoint: String,
-    httpStatus: Int
+    httpStatus: Int,
+    step: String? = null
 ): String {
     val variant = if (appCheckState.isDebugBuild) "Debug" else "Release"
     val model = modelName?.takeIf { it.isNotBlank() } ?: "inconnu"
-    val httpPart = if (httpStatus > 0) " · HTTP $httpStatus" else ""
-    return "Fournisseur : ${appCheckState.providerName} ($variant) · Modèle : $model · Endpoint : $endpoint$httpPart."
+    val stepPart = step?.takeIf { it.isNotBlank() }?.let { "Étape : $it · " }.orEmpty()
+    val httpPart = if (httpStatus > 0) " · HTTP $httpStatus" else " · Sans code HTTP (erreur SDK client)"
+    return "${stepPart}Fournisseur : ${appCheckState.providerName} ($variant) · Modèle : $model · Endpoint : $endpoint$httpPart."
 }
 
 internal fun buildAppCheckGuidance(
@@ -269,7 +333,8 @@ internal fun mapAppCheckProbeFailure(
                 appCheckState = appCheckState,
                 modelName = modelName,
                 endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL,
-                httpStatus = 504
+                httpStatus = 504,
+                step = detectAppCheckFailureStep(e, raw)
             )
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
@@ -279,23 +344,21 @@ internal fun mapAppCheckProbeFailure(
             )
         }
         else -> {
-            val status = when {
-                "401" in lower || "unauthenticated" in lower -> 401
-                "400" in lower || "invalid argument" in lower -> 400
-                "403" in lower || "permission_denied" in lower || "forbidden" in lower -> 403
-                "429" in lower || "too many attempts" in lower || "resource_exhausted" in lower -> 429
-                else -> 403
-            }
+            val status = extractAppCheckHttpStatus(raw)
+            val step = detectAppCheckFailureStep(e, raw)
+            val backendCause = extractBackendErrorBody(raw)?.let { " Cause backend : $it." }.orEmpty()
+            val statusHeadline = if (status > 0) "(HTTP $status)" else "(erreur SDK client, sans code HTTP)"
             val diag = formatDiagnosticContext(
                 appCheckState = appCheckState,
                 modelName = modelName,
                 endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL,
-                httpStatus = status
+                httpStatus = status,
+                step = step
             )
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = status,
-                message = "Validation du jeton Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Validation du jeton Firebase App Check refusée $statusHeadline. ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
@@ -332,7 +395,13 @@ internal fun mapFirebaseAiException(
                 cause = e
             )
         e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException -> {
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 504)
+            val diag = formatDiagnosticContext(
+                appCheckState = appCheckState,
+                modelName = modelName,
+                endpoint = effectiveEndpoint,
+                httpStatus = 504,
+                step = "Appel Firebase AI Logic / Gemini"
+            )
             GeminiApiException(
                 code = GeminiErrorCode.UPSTREAM_TIMEOUT.code,
                 httpStatus = 504,
@@ -341,17 +410,20 @@ internal fun mapFirebaseAiException(
             )
         }
         isAppCheckError -> {
-            val status = if ("401" in lower || "unauthenticated" in lower) 401 else 403
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status)
+            val status = extractAppCheckHttpStatus(raw)
+            val step = detectAppCheckFailureStep(e, raw)
+            val backendCause = extractBackendErrorBody(raw)?.let { " Cause backend : $it." }.orEmpty()
+            val statusHeadline = if (status > 0) "(HTTP $status)" else "(erreur SDK client, sans code HTTP)"
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status, step = step)
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = status,
-                message = "Vérification Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Vérification Firebase App Check refusée $statusHeadline. ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
         e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower -> {
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 429)
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 429, step = "Appel Firebase AI Logic / Gemini")
             GeminiApiException(
                 code = GeminiErrorCode.QUOTA_EXCEEDED.code,
                 httpStatus = 429,
@@ -359,8 +431,25 @@ internal fun mapFirebaseAiException(
                 cause = e
             )
         }
+        isGenAiConfigNotFoundMessage(lower) -> {
+            val status = if ("403" in lower || "permission_denied" in lower) 403 else 404
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status, step = "Configuration Firebase AI Logic")
+            runCatching {
+                Log.e(
+                    TAG,
+                    "AI Logic config/API error (HTTP $status) on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
+                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} provider=${appCheckState.providerName} endpoint=$effectiveEndpoint"
+                )
+            }
+            GeminiApiException(
+                code = GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code,
+                httpStatus = status,
+                message = "Configuration ou API Firebase AI Logic désactivée/introuvable sur le projet Firebase configuré (HTTP $status). Vérifiez l'activation du service AI Logic. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                cause = e
+            )
+        }
         "401" in lower || "unauthenticated" in lower -> {
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 401)
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 401, step = "Appel Firebase AI Logic / Gemini")
             runCatching {
                 Log.e(
                     TAG,
@@ -376,7 +465,7 @@ internal fun mapFirebaseAiException(
             )
         }
         "403" in lower || "permission_denied" in lower || "forbidden" in lower -> {
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 403)
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 403, step = "Appel Firebase AI Logic / Gemini")
             runCatching {
                 Log.e(
                     TAG,
@@ -388,22 +477,6 @@ internal fun mapFirebaseAiException(
                 code = GeminiErrorCode.PERMISSION_DENIED.code,
                 httpStatus = 403,
                 message = "Accès refusé par Firebase AI Logic (HTTP 403). Vérifiez l'activation AI Logic et App Check sur le projet Firebase. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
-                cause = e
-            )
-        }
-        isGenAiConfigNotFoundMessage(lower) -> {
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 404)
-            runCatching {
-                Log.e(
-                    TAG,
-                    "AI Logic config not found (HTTP 404) on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
-                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} provider=${appCheckState.providerName} endpoint=$effectiveEndpoint"
-                )
-            }
-            GeminiApiException(
-                code = GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code,
-                httpStatus = 404,
-                message = "Configuration Firebase AI Logic introuvable sur le projet Firebase configuré (HTTP 404). Vérifiez l'activation du service AI Logic. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
@@ -723,6 +796,14 @@ open class YaFatouAiService(
      * without ever returning, storing, or logging the token value itself.
      */
     open suspend fun probeAppCheckToken(): Result<Unit> = try {
+        val appOptions = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
+        val activeProjectId = appOptions?.projectId.orEmpty()
+        if (activeProjectId.isNotBlank() && activeProjectId != GeminiDirectDefaults.FIREBASE_PROJECT_ID) {
+            Log.e(
+                TAG,
+                "Firebase projectId mismatch: active=$activeProjectId expected=${GeminiDirectDefaults.FIREBASE_PROJECT_ID}"
+            )
+        }
         withTimeout(HEALTH_CHECK_TIMEOUT_MS) {
             suspendCancellableCoroutine<Unit> { cont ->
                 FirebaseAppCheck.getInstance().getAppCheckToken(false)
@@ -738,7 +819,10 @@ open class YaFatouAiService(
             }
         }
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
-        Log.i(TAG, "App Check pre-flight probe succeeded (provider=${appCheckSnap.providerName}).")
+        Log.i(
+            TAG,
+            "App Check pre-flight probe succeeded (provider=${appCheckSnap.providerName}, project=$activeProjectId)."
+        )
         Result.success(Unit)
     } catch (e: CancellationException) {
         if (e is TimeoutCancellationException) {
@@ -754,9 +838,12 @@ open class YaFatouAiService(
         }
     } catch (e: Exception) {
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        val step = detectAppCheckFailureStep(e, e.message.orEmpty())
+        val status = extractAppCheckHttpStatus(e.message.orEmpty())
         Log.e(
             TAG,
-            "App Check pre-flight probe failed (provider=${appCheckSnap.providerName}, " +
+            "App Check pre-flight probe failed (step=$step, http=$status, " +
+                "provider=${appCheckSnap.providerName}, " +
                 "debugTokenFromIntent=${appCheckSnap.debugTokenFromIntent}, " +
                 "recaptchaKeyPresent=${appCheckSnap.recaptchaKeyPresent}) " +
                 formatSanitizedDiagnosticDetail(e, e.message.orEmpty()),

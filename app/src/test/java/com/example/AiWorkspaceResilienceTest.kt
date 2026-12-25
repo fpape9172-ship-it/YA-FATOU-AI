@@ -781,4 +781,61 @@ class AiWorkspaceResilienceTest {
         assertEquals("reCAPTCHA Enterprise", snap.lastAttestationProvider)
         assertEquals(GeminiDirectDefaults.IMAGE_MODEL, snap.activeModel)
     }
+
+    @Test
+    fun appCheckDiagnosticsSeparateClientErrorsBackendErrorsAndDisabledApi() {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true
+        )
+
+        // 1. Client-side SDK error with NO HTTP status must NOT fabricate HTTP 403
+        val rootCause = IllegalArgumentException("Recaptcha INVALID_KEYTYPE key=AIzaSy1234567890123456789012345")
+        val midCause = RuntimeException("executeTask failed", rootCause)
+        val sdkErr = mapAppCheckProbeFailure(
+            IllegalStateException("Recaptcha initialization failed", midCause),
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, sdkErr.code)
+        assertEquals(0, sdkErr.httpStatus)
+        assertFalse("Must never fabricate HTTP 403 for non-HTTP SDK exception", sdkErr.message.contains("HTTP 403"))
+        assertTrue(sdkErr.message.contains("Sans code HTTP"))
+        assertTrue(sdkErr.message.contains("cause: [RuntimeException] executeTask failed"))
+        assertTrue(sdkErr.message.contains("cause: [IllegalArgumentException]"))
+        assertFalse("API key in cause chain must be redacted", sdkErr.message.contains("AIzaSy1234567890123456789012345"))
+        assertTrue(sdkErr.message.contains("[CLÉ_MASQUÉE]"))
+
+        // 2. Real NetworkClient backend error preserves HTTP 403, step, and backend body
+        val exchangeErr = mapAppCheckProbeFailure(
+            RuntimeException("Error returned from API. code: 403 body: App attestation failed."),
+            releaseState,
+            modelName = "gemini-4-hydrogen"
+        )
+        assertEquals(403, exchangeErr.httpStatus)
+        assertTrue(exchangeErr.message.contains("Échange du jeton App Check (firebaseappcheck.googleapis.com)"))
+        assertTrue(exchangeErr.message.contains("Cause backend : App attestation failed."))
+        assertTrue(exchangeErr.message.contains("HTTP 403"))
+
+        // 3. RetryManager throttle maps to 429 (not 403)
+        val throttleErr = mapAppCheckProbeFailure(
+            RuntimeException("Too many attempts."),
+            releaseState
+        )
+        assertEquals(429, throttleErr.httpStatus)
+        assertTrue(throttleErr.message.contains("Limitation locale RetryManager"))
+
+        // 4. Disabled Firebase AI Logic API with HTTP 403 classifies as GENAI_CONFIG_NOT_FOUND
+        val disabledApiErr = mapFirebaseAiException(
+            newServerException("HTTP 403 Firebase AI Logic API has not been used in project gen-lang-client-0373461867 before or it is disabled."),
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code, disabledApiErr.code)
+        assertEquals(403, disabledApiErr.httpStatus)
+        assertTrue(disabledApiErr.message.contains("Configuration Firebase AI Logic"))
+    }
 }

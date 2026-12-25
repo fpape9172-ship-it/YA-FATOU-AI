@@ -672,4 +672,113 @@ class AiWorkspaceResilienceTest {
         assertEquals(500, (all500Res as GeminiHealthResult.NotReady).httpStatus)
         assertEquals(1, triedOn500.size)
     }
+
+    @Test
+    fun streamSinglePromptStopsOnPreFlightAppCheckFailureWithSafeDiagnostics() = runTest {
+        val fakeJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5OTk5OTkifQ.secretSig"
+        AppCheckDiagnosticState.resetForTest(
+            AppCheckDiagnosticSnapshot(
+                providerName = "reCAPTCHA Enterprise",
+                isDebugBuild = false,
+                debugTokenFromIntent = false,
+                recaptchaKeyPresent = true,
+                initialized = true
+            )
+        )
+        var probeCalls = 0
+        val service = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> {
+                probeCalls++
+                return Result.failure(
+                    IllegalStateException("403 App attestation failed token=$fakeJwt")
+                )
+            }
+        }
+        val thrown = try {
+            service.streamSinglePrompt("Bonjour", reasoningMode = ReasoningMode.FAST) {}
+            null
+        } catch (e: GeminiApiException) {
+            e
+        }
+        assertEquals("Pre-flight probe must run exactly once before model dispatch", 1, probeCalls)
+        assertTrue("Expected GeminiApiException on failed App Check probe", thrown != null)
+        val err = thrown!!
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, err.code)
+        assertEquals(403, err.httpStatus)
+        assertTrue(err.message.contains("reCAPTCHA Enterprise"))
+        assertTrue(err.message.contains("Release"))
+        assertTrue(err.message.contains(GeminiDirectDefaults.FALLBACK_MODEL))
+        assertTrue(err.message.contains(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL))
+        assertTrue(err.message.contains("HTTP 403"))
+        assertFalse("JWT must be redacted", err.message.contains(fakeJwt))
+        assertTrue(err.message.contains("[JETON_MASQUÉ]"))
+
+        val snap = GeminiRuntimeState.getSnapshot()
+        assertEquals("reCAPTCHA Enterprise", snap.lastAttestationProvider)
+        assertEquals(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL, snap.lastEndpoint)
+        assertEquals(GeminiDirectDefaults.FALLBACK_MODEL, snap.activeModel)
+        assertEquals(403, snap.lastHttpStatus)
+        assertEquals(false, snap.apiReachable)
+    }
+
+    @Test
+    fun vertexAiHttp403IncludesProviderModelEndpointAndStatus() {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true
+        )
+        val err = mapFirebaseAiException(
+            newServerException("HTTP 403 PERMISSION_DENIED: Requests from this Android client application are blocked."),
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.PERMISSION_DENIED.code, err.code)
+        assertEquals(403, err.httpStatus)
+        assertTrue(err.message.contains("reCAPTCHA Enterprise"))
+        assertTrue(err.message.contains("gemini-3.5-flash-lite"))
+        assertTrue(err.message.contains(GeminiDirectDefaults.AI_ENDPOINT_URL))
+        assertTrue(err.message.contains("HTTP 403"))
+    }
+
+    @Test
+    fun generateImageStopsOnPreFlightAppCheckFailure() = runTest {
+        AppCheckDiagnosticState.resetForTest(
+            AppCheckDiagnosticSnapshot(
+                providerName = "reCAPTCHA Enterprise",
+                isDebugBuild = false,
+                debugTokenFromIntent = false,
+                recaptchaKeyPresent = true,
+                initialized = true
+            )
+        )
+        var probeCalls = 0
+        val service = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> {
+                probeCalls++
+                return Result.failure(IllegalStateException("HTTP 403 PERMISSION_DENIED: Service Exception"))
+            }
+        }
+        val thrown = try {
+            service.generateImage("Un logo vert et noir minimaliste")
+            null
+        } catch (e: GeminiApiException) {
+            e
+        }
+        assertEquals(1, probeCalls)
+        assertTrue("Expected GeminiApiException on failed image App Check probe", thrown != null)
+        val err = thrown!!
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, err.code)
+        assertEquals(403, err.httpStatus)
+        assertTrue(err.message.contains(GeminiDirectDefaults.IMAGE_MODEL))
+        assertTrue(err.message.contains(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL))
+        assertTrue(err.message.contains("reCAPTCHA Enterprise"))
+
+        val snap = GeminiRuntimeState.getSnapshot()
+        assertEquals(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL, snap.lastEndpoint)
+        assertEquals("reCAPTCHA Enterprise", snap.lastAttestationProvider)
+        assertEquals(GeminiDirectDefaults.IMAGE_MODEL, snap.activeModel)
+    }
 }

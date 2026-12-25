@@ -10,6 +10,11 @@ private const val TAG = "AppCheckInit"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 internal fun installVariantAppCheckProvider(context: Context, intent: Intent?) {
+    val current = AppCheckDiagnosticState.getSnapshot()
+    if (!current.isDebugBuild && current.initialized && current.recaptchaKeyPresent) {
+        Log.d(TAG, "RecaptchaAppCheckProviderFactory already initialized for ${context.packageName}; preserving cached client.")
+        return
+    }
     val resId = context.resources.getIdentifier(
         RECAPTCHA_SITE_KEY_RES,
         "string",

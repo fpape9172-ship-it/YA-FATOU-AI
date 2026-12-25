@@ -204,13 +204,34 @@ internal fun shouldTryNextFallbackModel(e: Throwable): Boolean {
     return isTransientFirebaseAiFailure(e) || isModelOnlyNotFoundFailure(e)
 }
 
-private const val MAX_DIAGNOSTIC_DETAIL_LEN = 180
+private const val MAX_DIAGNOSTIC_DETAIL_LEN = 280
 
 internal fun formatSanitizedDiagnosticDetail(e: Throwable, raw: String): String {
     val cleanRaw = redactSecrets(raw.replace(Regex("\\s+"), " ").trim())
         .take(MAX_DIAGNOSTIC_DETAIL_LEN)
     val typeName = e::class.java.simpleName.ifBlank { "Exception" }
-    return if (cleanRaw.isNotBlank()) "[$typeName] $cleanRaw" else "[$typeName]"
+    val cause = e.cause
+    val causePart = if (cause != null && cause !== e) {
+        val causeType = cause::class.java.simpleName.ifBlank { "Throwable" }
+        val causeMsg = redactSecrets(cause.message.orEmpty().replace(Regex("\\s+"), " ").trim())
+            .take(160)
+        if (causeMsg.isNotBlank() && causeMsg != cleanRaw) " | cause: [$causeType] $causeMsg" else " | cause: [$causeType]"
+    } else {
+        ""
+    }
+    return (if (cleanRaw.isNotBlank()) "[$typeName] $cleanRaw" else "[$typeName]") + causePart
+}
+
+internal fun formatDiagnosticContext(
+    appCheckState: AppCheckDiagnosticSnapshot,
+    modelName: String?,
+    endpoint: String,
+    httpStatus: Int
+): String {
+    val variant = if (appCheckState.isDebugBuild) "Debug" else "Release"
+    val model = modelName?.takeIf { it.isNotBlank() } ?: "inconnu"
+    val httpPart = if (httpStatus > 0) " · HTTP $httpStatus" else ""
+    return "Fournisseur : ${appCheckState.providerName} ($variant) · Modèle : $model · Endpoint : $endpoint$httpPart."
 }
 
 internal fun buildAppCheckGuidance(
@@ -230,25 +251,33 @@ internal fun buildAppCheckGuidance(
 
 internal fun mapAppCheckProbeFailure(
     e: Throwable,
-    appCheckState: AppCheckDiagnosticSnapshot = AppCheckDiagnosticState.getSnapshot()
+    appCheckState: AppCheckDiagnosticSnapshot = AppCheckDiagnosticState.getSnapshot(),
+    modelName: String? = null
 ): GeminiApiException {
     if (e is GeminiApiException) return e
     val raw = redactSecrets(e.message.orEmpty().trim())
     val lower = raw.lowercase()
     return when {
         e is UnknownHostException || "unable to resolve host" in lower || "dns" in lower ->
-            mapFirebaseAiException(e, appCheckState)
+            mapFirebaseAiException(e, appCheckState, modelName = modelName)
         e is SSLException || "ssl" in lower ->
-            mapFirebaseAiException(e, appCheckState)
+            mapFirebaseAiException(e, appCheckState, modelName = modelName)
         e is IOException ->
-            mapFirebaseAiException(e, appCheckState)
-        e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ->
+            mapFirebaseAiException(e, appCheckState, modelName = modelName)
+        e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException -> {
+            val diag = formatDiagnosticContext(
+                appCheckState = appCheckState,
+                modelName = modelName,
+                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL,
+                httpStatus = 504
+            )
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = 504,
-                message = "Délai dépassé lors de la validation Firebase App Check. ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Délai dépassé lors de la validation Firebase App Check. ${buildAppCheckGuidance(appCheckState)} $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
         else -> {
             val status = when {
                 "401" in lower || "unauthenticated" in lower -> 401
@@ -257,10 +286,16 @@ internal fun mapAppCheckProbeFailure(
                 "429" in lower || "too many attempts" in lower || "resource_exhausted" in lower -> 429
                 else -> 403
             }
+            val diag = formatDiagnosticContext(
+                appCheckState = appCheckState,
+                modelName = modelName,
+                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL,
+                httpStatus = status
+            )
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = status,
-                message = "Validation du jeton Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Validation du jeton Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
@@ -277,6 +312,12 @@ internal fun mapFirebaseAiException(
     val lower = raw.lowercase()
     val modelInfo = modelName?.takeIf { it.isNotBlank() }?.let { "Modèle : $it · " }.orEmpty()
     val serverStatus = SERVER_HTTP_STATUS_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val isAppCheckError = "app check" in lower || "appcheck" in lower || "attestation" in lower || "firebaseappcheck" in lower
+    val effectiveEndpoint = if (isAppCheckError) {
+        GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+    } else {
+        GeminiDirectDefaults.AI_ENDPOINT_URL
+    }
     return when {
         e is UnknownHostException || "unable to resolve host" in lower || "dns" in lower ->
             GeminiApiException(
@@ -290,108 +331,132 @@ internal fun mapFirebaseAiException(
                 message = "Connexion sécurisée HTTPS (SSL) impossible. Vérifiez la date et l'heure du téléphone.",
                 cause = e
             )
-        e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException ->
+        e is TimeoutCancellationException || e is SocketTimeoutException || e is RequestTimeoutException -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 504)
             GeminiApiException(
                 code = GeminiErrorCode.UPSTREAM_TIMEOUT.code,
                 httpStatus = 504,
-                message = "Le modèle Gemini a mis trop de temps à répondre (délai dépassé). Réessayez.",
-                cause = e
-            )
-        "app check" in lower || "appcheck" in lower || "attestation" in lower || "firebaseappcheck" in lower -> {
-            val status = if ("401" in lower || "unauthenticated" in lower) 401 else 403
-            GeminiApiException(
-                code = GeminiErrorCode.APP_CHECK_ERROR.code,
-                httpStatus = status,
-                message = "Vérification Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Le modèle Gemini a mis trop de temps à répondre (délai dépassé). Réessayez. $diag",
                 cause = e
             )
         }
-        e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower ->
+        isAppCheckError -> {
+            val status = if ("401" in lower || "unauthenticated" in lower) 401 else 403
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status)
+            GeminiApiException(
+                code = GeminiErrorCode.APP_CHECK_ERROR.code,
+                httpStatus = status,
+                message = "Vérification Firebase App Check refusée (HTTP $status). ${buildAppCheckGuidance(appCheckState)} $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                cause = e
+            )
+        }
+        e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 429)
             GeminiApiException(
                 code = GeminiErrorCode.QUOTA_EXCEEDED.code,
                 httpStatus = 429,
-                message = "Quota temporaire Gemini atteint (HTTP 429). Patientez quelques instants et réessayez. ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Quota temporaire Gemini atteint (HTTP 429). Patientez quelques instants et réessayez. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
         "401" in lower || "unauthenticated" in lower -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 401)
             runCatching {
-                Log.e(TAG, "HTTP 401 on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}")
+                Log.e(
+                    TAG,
+                    "HTTP 401 on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
+                        "provider=${appCheckState.providerName} model=${modelName ?: "unknown"} endpoint=$effectiveEndpoint"
+                )
             }
             GeminiApiException(
                 code = GeminiErrorCode.PERMISSION_DENIED.code,
                 httpStatus = 401,
-                message = "Authentification refusée par Firebase AI Logic (HTTP 401). Vérifiez la validité du jeton App Check et la configuration du projet Firebase. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Authentification refusée par Firebase AI Logic (HTTP 401). Vérifiez la validité du jeton App Check et la configuration du projet Firebase. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
         "403" in lower || "permission_denied" in lower || "forbidden" in lower -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 403)
             runCatching {
-                Log.e(TAG, "HTTP 403 on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}")
+                Log.e(
+                    TAG,
+                    "HTTP 403 on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
+                        "provider=${appCheckState.providerName} model=${modelName ?: "unknown"} endpoint=$effectiveEndpoint"
+                )
             }
             GeminiApiException(
                 code = GeminiErrorCode.PERMISSION_DENIED.code,
                 httpStatus = 403,
-                message = "Accès refusé par Firebase AI Logic (HTTP 403). Vérifiez l'activation AI Logic et App Check sur le projet Firebase. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Accès refusé par Firebase AI Logic (HTTP 403). Vérifiez l'activation AI Logic et App Check sur le projet Firebase. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
         isGenAiConfigNotFoundMessage(lower) -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 404)
             runCatching {
                 Log.e(
                     TAG,
                     "AI Logic config not found (HTTP 404) on project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
-                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}"
+                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} provider=${appCheckState.providerName} endpoint=$effectiveEndpoint"
                 )
             }
             GeminiApiException(
                 code = GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code,
                 httpStatus = 404,
-                message = "Configuration Firebase AI Logic introuvable sur le projet Firebase configuré (HTTP 404). Vérifiez l'activation du service AI Logic. Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Configuration Firebase AI Logic introuvable sur le projet Firebase configuré (HTTP 404). Vérifiez l'activation du service AI Logic. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
         "404" in lower || "not found" in lower -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 404)
             runCatching {
                 Log.e(
                     TAG,
                     "Model not found (HTTP 404) ${modelInfo}project=${GeminiDirectDefaults.FIREBASE_PROJECT_ID} " +
-                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}"
+                        "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL} provider=${appCheckState.providerName} endpoint=$effectiveEndpoint"
                 )
             }
             GeminiApiException(
                 code = GeminiErrorCode.MODEL_NOT_FOUND.code,
                 httpStatus = 404,
-                message = "Modèle Gemini indisponible via Firebase AI Logic (HTTP 404). ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Modèle Gemini indisponible via Firebase AI Logic (HTTP 404). $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }
-        "400" in lower || "invalid argument" in lower ->
+        "400" in lower || "invalid argument" in lower -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 400)
             GeminiApiException(
                 code = GeminiErrorCode.BAD_REQUEST.code,
                 httpStatus = 400,
-                message = "Requête refusée par Firebase AI Logic (HTTP 400). ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Requête refusée par Firebase AI Logic (HTTP 400). $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
-        serverStatus != null || "internal" in lower || "bad gateway" in lower || "service unavailable" in lower ->
+        }
+        serverStatus != null || "internal" in lower || "bad gateway" in lower || "service unavailable" in lower -> {
+            val code = serverStatus ?: 500
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, code)
             GeminiApiException(
                 code = GeminiErrorCode.SERVER_ERROR.code,
-                httpStatus = serverStatus ?: 500,
-                message = "Erreur serveur Firebase AI Logic / Gemini (HTTP ${serverStatus ?: 500}). Réessayez dans quelques instants. ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                httpStatus = code,
+                message = "Erreur serveur Firebase AI Logic / Gemini (HTTP $code). Réessayez dans quelques instants. $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
         e is IOException ->
             GeminiApiException(
                 code = GeminiErrorCode.NETWORK_ERROR.code,
                 message = "Erreur réseau vers Firebase AI Logic : ${raw.ifBlank { "connexion interrompue" }}.",
                 cause = e
             )
-        else ->
+        else -> {
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 500)
             GeminiApiException(
                 code = GeminiErrorCode.SERVER_ERROR.code,
                 httpStatus = 500,
-                message = "Erreur Firebase AI Logic inattendue (HTTP 500). ${modelInfo}Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Erreur Firebase AI Logic inattendue (HTTP 500). $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
+        }
     }
 }
 
@@ -530,6 +595,31 @@ open class YaFatouAiService(
         // Single-pass deduplicated chain: each supported model is tried at most once (no loops).
         val seen = mutableSetOf<String>()
         val attempts = rawAttempts.filter { (_, meta) -> seen.add(meta.first) }
+        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        val firstModelName = attempts.firstOrNull()?.second?.first
+
+        // Pre-flight App Check probe prevents firebase-ai 18.1.0 from timing out at 10s
+        // and silently sending a dummy error token inside X-Firebase-AppCheck.
+        probeAppCheckToken().exceptionOrNull()?.let { probeError ->
+            val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = firstModelName)
+            runCatching {
+                Log.e(
+                    TAG,
+                    "Blocking Gemini request before firebase-ai dispatch: " +
+                        "provider=${appCheckSnap.providerName} model=${firstModelName ?: "unknown"} " +
+                        "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL} http=${mapped.httpStatus}"
+                )
+            }
+            GeminiRuntimeState.recordError(
+                code = mapped.code,
+                message = mapped.message,
+                httpStatus = mapped.httpStatus,
+                model = firstModelName,
+                attestationProvider = appCheckSnap.providerName,
+                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+            )
+            throw mapped
+        }
 
         var lastError: Exception? = null
         var lastModelName: String? = null
@@ -542,7 +632,12 @@ open class YaFatouAiService(
                     block(modelGetter(), modelName)
                 }
                 if (result.isNotBlank()) {
-                    GeminiRuntimeState.recordSuccess(sourceLabel, modelName)
+                    GeminiRuntimeState.recordSuccess(
+                        source = sourceLabel,
+                        model = modelName,
+                        attestationProvider = appCheckSnap.providerName,
+                        endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL
+                    )
                     return result
                 }
                 throw GeminiApiException(
@@ -554,37 +649,72 @@ open class YaFatouAiService(
                 Log.w(TAG, "Firebase AI model $modelName timed out after ${timeoutMs}ms (attempt ${index + 1}/${attempts.size})", e)
                 lastError = e
                 if (index == attempts.lastIndex) {
-                    val mapped = mapFirebaseAiException(e, modelName = modelName)
-                    GeminiRuntimeState.recordError(mapped.code, mapped.message, mapped.httpStatus)
+                    val currentSnap = AppCheckDiagnosticState.getSnapshot()
+                    val mapped = mapFirebaseAiException(e, currentSnap, modelName = modelName)
+                    GeminiRuntimeState.recordError(
+                        code = mapped.code,
+                        message = mapped.message,
+                        httpStatus = mapped.httpStatus,
+                        model = modelName,
+                        attestationProvider = currentSnap.providerName,
+                        endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL
+                    )
                     throw mapped
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+                val currentSnap = AppCheckDiagnosticState.getSnapshot()
                 Log.e(
                     TAG,
                     "Firebase AI model $modelName failed (attempt ${index + 1}/${attempts.size}, " +
                         "backend=${GeminiDirectDefaults.AI_PROVIDER_LABEL}, " +
-                        "provider=${appCheckSnap.providerName}, " +
-                        "debugTokenFromIntent=${appCheckSnap.debugTokenFromIntent}) " +
+                        "endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}, " +
+                        "provider=${currentSnap.providerName}, " +
+                        "debugTokenFromIntent=${currentSnap.debugTokenFromIntent}) " +
                         formatSanitizedDiagnosticDetail(e, e.message.orEmpty()),
                     e
                 )
                 if (index == attempts.lastIndex || !shouldTryNextFallbackModel(e)) {
-                    val mapped = mapFirebaseAiException(e, appCheckSnap, modelName = modelName)
-                    GeminiRuntimeState.recordError(mapped.code, mapped.message, mapped.httpStatus)
+                    val mapped = mapFirebaseAiException(e, currentSnap, modelName = modelName)
+                    val endpoint = if (mapped.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
+                        GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+                    } else {
+                        GeminiDirectDefaults.AI_ENDPOINT_URL
+                    }
+                    GeminiRuntimeState.recordError(
+                        code = mapped.code,
+                        message = mapped.message,
+                        httpStatus = mapped.httpStatus,
+                        model = modelName,
+                        attestationProvider = currentSnap.providerName,
+                        endpoint = endpoint
+                    )
                     throw mapped
                 }
                 Log.w(TAG, "Advancing to next supported model after recoverable error on $modelName.")
                 lastError = e
             }
         }
+        val currentSnap = AppCheckDiagnosticState.getSnapshot()
         val mapped = mapFirebaseAiException(
             lastError ?: IllegalStateException("Aucune réponse générée par Firebase AI Logic."),
+            currentSnap,
             modelName = lastModelName
         )
-        GeminiRuntimeState.recordError(mapped.code, mapped.message, mapped.httpStatus)
+        val endpoint = if (mapped.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
+            GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+        } else {
+            GeminiDirectDefaults.AI_ENDPOINT_URL
+        }
+        GeminiRuntimeState.recordError(
+            code = mapped.code,
+            message = mapped.message,
+            httpStatus = mapped.httpStatus,
+            model = lastModelName,
+            attestationProvider = currentSnap.providerName,
+            endpoint = endpoint
+        )
         throw mapped
     }
 
@@ -649,7 +779,7 @@ open class YaFatouAiService(
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
         val appCheckProbe = probeAppCheckToken()
         appCheckProbe.exceptionOrNull()?.let { probeError ->
-            val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap)
+            val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = fallbackModelName)
             GeminiRuntimeState.recordConnectionCheck(
                 reachable = false,
                 primaryModel = primaryModelName,
@@ -657,7 +787,9 @@ open class YaFatouAiService(
                 imageModel = imageModelName,
                 errorCode = mapped.code,
                 errorMessage = mapped.message,
-                httpStatus = mapped.httpStatus
+                httpStatus = mapped.httpStatus,
+                attestationProvider = appCheckSnap.providerName,
+                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
             )
             return GeminiHealthResult.NotReady(mapped.code, mapped.message, mapped.httpStatus)
         }
@@ -682,7 +814,9 @@ open class YaFatouAiService(
                         imageModel = imageModelName,
                         errorCode = GeminiErrorCode.EMPTY_RESPONSE.code,
                         errorMessage = errMsg,
-                        httpStatus = 500
+                        httpStatus = 500,
+                        attestationProvider = appCheckSnap.providerName,
+                        endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL
                     )
                     return GeminiHealthResult.NotReady(GeminiErrorCode.EMPTY_RESPONSE.code, errMsg, 500)
                 }
@@ -697,7 +831,9 @@ open class YaFatouAiService(
                     fallbackModel = fallbackModelName,
                     imageModel = imageModelName,
                     activeModel = candidateModel,
-                    httpStatus = 200
+                    httpStatus = 200,
+                    attestationProvider = appCheckSnap.providerName,
+                    endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL
                 )
                 return GeminiHealthResult.Ready(
                     primaryModel = primaryModelName,
@@ -745,6 +881,11 @@ open class YaFatouAiService(
         } else {
             finalError.message
         }
+        val finalEndpoint = if (finalError.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
+            GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+        } else {
+            GeminiDirectDefaults.AI_ENDPOINT_URL
+        }
         GeminiRuntimeState.recordConnectionCheck(
             reachable = false,
             primaryModel = primaryModelName,
@@ -752,7 +893,9 @@ open class YaFatouAiService(
             imageModel = imageModelName,
             errorCode = finalError.code,
             errorMessage = finalMessage,
-            httpStatus = finalError.httpStatus
+            httpStatus = finalError.httpStatus,
+            attestationProvider = appCheckSnap.providerName,
+            endpoint = finalEndpoint
         )
         return GeminiHealthResult.NotReady(finalError.code, finalMessage, finalError.httpStatus)
     }
@@ -824,6 +967,27 @@ open class YaFatouAiService(
         prompt: String,
         referenceBitmap: Bitmap? = null
     ): Bitmap? {
+        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        probeAppCheckToken().exceptionOrNull()?.let { probeError ->
+            val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = imageModelName)
+            runCatching {
+                Log.e(
+                    TAG,
+                    "Blocking image request before firebase-ai dispatch: " +
+                        "provider=${appCheckSnap.providerName} model=$imageModelName " +
+                        "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL} http=${mapped.httpStatus}"
+                )
+            }
+            GeminiRuntimeState.recordError(
+                code = mapped.code,
+                message = mapped.message,
+                httpStatus = mapped.httpStatus,
+                model = imageModelName,
+                attestationProvider = appCheckSnap.providerName,
+                endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+            )
+            throw mapped
+        }
         return try {
             val bitmap = withTimeout(IMAGE_TIMEOUT_MS) {
                 val response = if (referenceBitmap != null) {
@@ -841,17 +1005,53 @@ open class YaFatouAiService(
                     ?.firstOrNull()?.image
             }
             if (bitmap != null) {
-                GeminiRuntimeState.recordSuccess("Image IA", imageModelName)
+                GeminiRuntimeState.recordSuccess(
+                    source = "Image IA",
+                    model = imageModelName,
+                    attestationProvider = appCheckSnap.providerName,
+                    endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL
+                )
             }
             bitmap
         } catch (e: CancellationException) {
             if (e is TimeoutCancellationException) {
-                throw mapFirebaseAiException(e)
+                val currentSnap = AppCheckDiagnosticState.getSnapshot()
+                val mapped = mapFirebaseAiException(e, currentSnap, modelName = imageModelName)
+                GeminiRuntimeState.recordError(
+                    code = mapped.code,
+                    message = mapped.message,
+                    httpStatus = mapped.httpStatus,
+                    model = imageModelName,
+                    attestationProvider = currentSnap.providerName,
+                    endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL
+                )
+                throw mapped
             }
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Firebase AI image generation failed [${e::class.java.simpleName}]", e)
-            throw mapFirebaseAiException(e)
+            val currentSnap = AppCheckDiagnosticState.getSnapshot()
+            val mapped = mapFirebaseAiException(e, currentSnap, modelName = imageModelName)
+            val endpoint = if (mapped.code == GeminiErrorCode.APP_CHECK_ERROR.code) {
+                GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+            } else {
+                GeminiDirectDefaults.AI_ENDPOINT_URL
+            }
+            Log.e(
+                TAG,
+                "Firebase AI image generation failed model=$imageModelName " +
+                    "provider=${currentSnap.providerName} endpoint=$endpoint http=${mapped.httpStatus} " +
+                    "[${e::class.java.simpleName}]",
+                e
+            )
+            GeminiRuntimeState.recordError(
+                code = mapped.code,
+                message = mapped.message,
+                httpStatus = mapped.httpStatus,
+                model = imageModelName,
+                attestationProvider = currentSnap.providerName,
+                endpoint = endpoint
+            )
+            throw mapped
         }
     }
 }

@@ -13,6 +13,7 @@ object GeminiDirectDefaults {
     const val BACKEND_LABEL = "Firebase AI Logic · App Check"
     const val AI_PROVIDER_LABEL = "Google AI (Gemini Developer API)"
     const val AI_ENDPOINT_URL = "https://firebasevertexai.googleapis.com"
+    const val APP_CHECK_ENDPOINT_URL = "https://firebaseappcheck.googleapis.com"
     const val AI_SDK_VERSION = "firebase-ai 18.1.0 (BoM 35.1.0)"
 }
 
@@ -40,6 +41,8 @@ data class GeminiRuntimeSnapshot(
     val secondaryFallbackModel: String = GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL,
     val imageModel: String = GeminiDirectDefaults.IMAGE_MODEL,
     val activeModel: String? = null,
+    val lastAttestationProvider: String? = null,
+    val lastEndpoint: String? = null,
     val apiReachable: Boolean? = null,
     val lastSuccessSource: String? = null,
     val lastErrorCode: String? = null,
@@ -62,7 +65,9 @@ object GeminiRuntimeState {
         errorCode: String? = null,
         errorMessage: String? = null,
         activeModel: String? = null,
-        httpStatus: Int = 0
+        httpStatus: Int = 0,
+        attestationProvider: String? = null,
+        endpoint: String? = null
     ) {
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = reachable,
@@ -70,6 +75,8 @@ object GeminiRuntimeState {
             fallbackModel = fallbackModel.ifBlank { _stateFlow.value.fallbackModel },
             imageModel = imageModel.ifBlank { _stateFlow.value.imageModel },
             activeModel = if (reachable) activeModel?.ifBlank { fallbackModel } else _stateFlow.value.activeModel,
+            lastAttestationProvider = attestationProvider ?: _stateFlow.value.lastAttestationProvider,
+            lastEndpoint = endpoint ?: _stateFlow.value.lastEndpoint,
             lastErrorCode = if (reachable) null else errorCode,
             lastErrorMessage = if (reachable) null else errorMessage?.let(::redactSecrets),
             lastHttpStatus = if (reachable) 200 else httpStatus,
@@ -77,11 +84,18 @@ object GeminiRuntimeState {
         )
     }
 
-    fun recordSuccess(source: String, model: String = "") {
+    fun recordSuccess(
+        source: String,
+        model: String = "",
+        attestationProvider: String? = null,
+        endpoint: String = GeminiDirectDefaults.AI_ENDPOINT_URL
+    ) {
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = true,
             lastSuccessSource = source,
             activeModel = model.ifBlank { _stateFlow.value.activeModel },
+            lastAttestationProvider = attestationProvider ?: _stateFlow.value.lastAttestationProvider,
+            lastEndpoint = endpoint,
             primaryModel = _stateFlow.value.primaryModel,
             lastErrorCode = null,
             lastErrorMessage = null,
@@ -90,12 +104,22 @@ object GeminiRuntimeState {
         )
     }
 
-    fun recordError(code: String, message: String, httpStatus: Int = 0) {
+    fun recordError(
+        code: String,
+        message: String,
+        httpStatus: Int = 0,
+        model: String? = null,
+        attestationProvider: String? = null,
+        endpoint: String? = null
+    ) {
         val blocksReachability = code == GeminiErrorCode.APP_CHECK_ERROR.code ||
             code == GeminiErrorCode.PERMISSION_DENIED.code ||
             code == GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = if (blocksReachability) false else _stateFlow.value.apiReachable,
+            activeModel = model?.takeIf { it.isNotBlank() } ?: _stateFlow.value.activeModel,
+            lastAttestationProvider = attestationProvider ?: _stateFlow.value.lastAttestationProvider,
+            lastEndpoint = endpoint ?: _stateFlow.value.lastEndpoint,
             lastErrorCode = code,
             lastErrorMessage = redactSecrets(message),
             lastHttpStatus = httpStatus,
@@ -136,7 +160,7 @@ class GeminiApiException(
 fun redactSecrets(text: String): String = text
     .replace(Regex("AIza[0-9A-Za-z_-]{20,}"), "[CLÉ_MASQUÉE]")
     .replace(Regex("AQ\\.[0-9A-Za-z_.-]{20,}"), "[CLÉ_MASQUÉE]")
-    .replace(Regex("eyJ[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{10,}"), "[JETON_MASQUÉ]")
+    .replace(Regex("eyJ[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{10,}\\.[0-9A-Za-z_-]{6,}"), "[JETON_MASQUÉ]")
     .replace(Regex("((?:debug[_ -]?token|debug[_ -]?secret|appcheck[_ -]?token)[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[JETON_MASQUÉ]")
     .replace(Regex("(x-goog-api-key[\"']?\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")
     .replace(Regex("(GEMINI_API_KEY\\s*[:=]\\s*[\"']?)[^\\s\"',}]+", RegexOption.IGNORE_CASE), "$1[CLÉ_MASQUÉE]")

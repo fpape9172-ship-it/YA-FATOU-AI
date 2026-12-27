@@ -11,6 +11,9 @@ import com.example.core.GeminiApiException
 import com.example.core.GeminiErrorCode
 import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
+import com.example.data.SchematicIntentDetector
+import com.example.data.SchematicIntentResult
+import com.example.data.SchematicMessageCodec
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.VocationalPromptBuilder
@@ -34,6 +37,8 @@ import com.example.model.StudyMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -134,6 +139,83 @@ class AiWorkspaceViewModel(
         }
         if (cleanText.isBlank()) return
 
+        // Deterministic offline vector schematic dispatch for main chat requests (when no attachment is sent).
+        if (attachment == null) {
+            val schematicIntent = SchematicIntentDetector.detect(cleanText)
+            if (schematicIntent !is SchematicIntentResult.None) {
+                if (activeChatJob?.isActive == true) {
+                    Log.w(TAG, "sendChatTurn schematic ignored: another chat turn is already in progress.")
+                    return
+                }
+                val localReply = when (schematicIntent) {
+                    is SchematicIntentResult.Matched -> {
+                        Log.i(TAG, "Local schematic matched: ${schematicIntent.schematic.id} (${schematicIntent.reason})")
+                        SchematicMessageCodec.encodeSchematicReply(schematicIntent.schematic)
+                    }
+                    is SchematicIntentResult.Ambiguous -> {
+                        Log.i(TAG, "Ambiguous schematic request; rendering inline picker.")
+                        SchematicMessageCodec.encodeClarificationReply()
+                    }
+                    SchematicIntentResult.None -> ""
+                }
+                activeChatJob = viewModelScope.launch {
+                    val convId: String? = if (!existingConversationId.isNullOrBlank()) {
+                        existingConversationId
+                    } else {
+                        val created = userDataRepository.createConversation(
+                            title = cleanText.take(60),
+                            space = AiSpace.CHAT,
+                            lastPreview = cleanText,
+                            webSearchEnabled = false
+                        )
+                        created.onFailure { err ->
+                            Log.e(TAG, "createConversation failed for local schematic turn", err)
+                        }
+                        val newId = created.getOrNull()
+                        if (newId != null) {
+                            onConversationCreated(newId)
+                        }
+                        newId
+                    }
+
+                    val alreadyRecordedAsLastTurn = history.lastOrNull()?.let {
+                        it.role == "user" && it.content.trim() == cleanText
+                    } == true
+
+                    if (convId != null && !alreadyRecordedAsLastTurn) {
+                        userDataRepository.appendMessage(
+                            conversationId = convId,
+                            role = "user",
+                            content = cleanText,
+                            space = AiSpace.CHAT,
+                            newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
+                        ).onFailure { err ->
+                            Log.e(TAG, "Failed to persist user schematic prompt for convId=$convId", err)
+                        }
+                    }
+
+                    if (convId != null) {
+                        userDataRepository.appendMessage(
+                            conversationId = convId,
+                            role = "model",
+                            content = localReply,
+                            space = AiSpace.CHAT
+                        ).onFailure { err ->
+                            Log.e(TAG, "Failed to persist local schematic reply for convId=$convId", err)
+                        }
+                    }
+
+                    lastFailedChatTurn = null
+                    onSuccess()
+                    _chatStreamState.value = AiStreamState.Success(localReply, null)
+                    if (autoReadAloud) {
+                        voiceManager.speak(SchematicMessageCodec.stripMarkers(localReply), language)
+                    }
+                }
+                return
+            }
+        }
+
         lastFailedChatTurn = PendingChatTurn(
             existingConversationId = existingConversationId,
             history = history,
@@ -164,34 +246,48 @@ class AiWorkspaceViewModel(
             _chatStreamState.value = AiStreamState.Loading
             var resolvedConversationId = existingConversationId
             try {
-                val convId: String? = if (!existingConversationId.isNullOrBlank()) {
-                    existingConversationId
-                } else {
-                    val created = userDataRepository.createConversation(
-                        title = cleanText.take(60),
-                        space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
-                        lastPreview = cleanText,
-                        webSearchEnabled = useWebSearch
-                    )
-                    created.onFailure { err ->
-                        // Never let a local history write failure abort the AI request.
-                        Log.e(TAG, "createConversation failed; continuing Gemini call without persistence", err)
+                // Overlap live web search with local conversation creation when both are needed.
+                val webSearchStartNs = System.nanoTime()
+                val (convId, webBundle) = coroutineScope {
+                    val webDeferred = if (useWebSearch) {
+                        async { webSearchService.searchLive(cleanText, language) }
+                    } else {
+                        null
                     }
-                    val newId = created.getOrNull()
-                    if (newId != null) {
-                        resolvedConversationId = newId
-                        lastFailedChatTurn = lastFailedChatTurn?.copy(existingConversationId = newId)
-                        onConversationCreated(newId)
+                    val createdId: String? = if (!existingConversationId.isNullOrBlank()) {
+                        existingConversationId
+                    } else {
+                        val created = userDataRepository.createConversation(
+                            title = cleanText.take(60),
+                            space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
+                            lastPreview = cleanText,
+                            webSearchEnabled = useWebSearch
+                        )
+                        created.onFailure { err ->
+                            // Never let a local history write failure abort the AI request.
+                            Log.e(TAG, "createConversation failed; continuing Gemini call without persistence", err)
+                        }
+                        val newId = created.getOrNull()
+                        if (newId != null) {
+                            resolvedConversationId = newId
+                            lastFailedChatTurn = lastFailedChatTurn?.copy(existingConversationId = newId)
+                            onConversationCreated(newId)
+                        }
+                        newId
                     }
-                    newId
+                    val bundle = webDeferred?.await()
+                    createdId to bundle
+                }
+                if (useWebSearch) {
+                    val webSearchMs = (System.nanoTime() - webSearchStartNs) / 1_000_000L
+                    GeminiRuntimeState.recordTiming(webSearchMs = webSearchMs)
                 }
 
                 val alreadyRecordedAsLastTurn = history.lastOrNull()?.let {
                     it.role == "user" && it.content.trim() == cleanText
                 } == true
 
-                // Persist user turn concurrently with web search / direct Gemini call to avoid
-                // delaying Time-To-First-Token.
+                // Persist user turn concurrently with direct Gemini call to avoid delaying TTFT.
                 val persistUserJob = if (convId != null && !alreadyRecordedAsLastTurn) {
                     launch {
                         userDataRepository.appendMessage(
@@ -207,12 +303,6 @@ class AiWorkspaceViewModel(
                             Log.e(TAG, "Failed to persist user message for convId=$convId", err)
                         }
                     }
-                } else {
-                    null
-                }
-
-                val webBundle = if (useWebSearch) {
-                    webSearchService.searchLive(cleanText, language)
                 } else {
                     null
                 }
@@ -241,36 +331,39 @@ class AiWorkspaceViewModel(
                     return@launch
                 }
 
-                persistUserJob?.join()
+                // Surface completed answer & start TTS immediately; flush local SQLite writes asynchronously
+                // while waiting for persistUserJob first to preserve strict user->model ordering.
                 lastFailedChatTurn = null
-                if (convId != null) {
-                    userDataRepository.appendMessage(
-                        conversationId = convId,
-                        role = "model",
-                        content = reply,
-                        space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
-                        webGrounded = useWebSearch,
-                        sourcesSummary = webBundle?.sourcesSummary
-                    ).onFailure { err ->
-                        Log.e(TAG, "Failed to persist model reply for convId=$convId", err)
-                    }
-                }
-
-                if (useWebSearch) {
-                    userDataRepository.addSearchHistory(
-                        query = cleanText,
-                        summary = reply.take(1500),
-                        space = AiSpace.WEB
-                    ).onFailure { err ->
-                        Log.w(TAG, "Failed to save chat web search history", err)
-                    }
-                }
-
                 GeminiRuntimeState.recordSuccess("Chat Gemini")
                 onSuccess()
                 _chatStreamState.value = AiStreamState.Success(reply, webBundle?.sourcesSummary)
                 if (autoReadAloud) {
                     voiceManager.speak(reply, language)
+                }
+
+                launch {
+                    persistUserJob?.join()
+                    if (convId != null) {
+                        userDataRepository.appendMessage(
+                            conversationId = convId,
+                            role = "model",
+                            content = reply,
+                            space = if (useWebSearch) AiSpace.WEB else AiSpace.CHAT,
+                            webGrounded = useWebSearch,
+                            sourcesSummary = webBundle?.sourcesSummary
+                        ).onFailure { err ->
+                            Log.e(TAG, "Failed to persist model reply for convId=$convId", err)
+                        }
+                    }
+                    if (useWebSearch) {
+                        userDataRepository.addSearchHistory(
+                            query = cleanText,
+                            summary = reply.take(1500),
+                            space = AiSpace.WEB
+                        ).onFailure { err ->
+                            Log.w(TAG, "Failed to save chat web search history", err)
+                        }
+                    }
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Chat timed out (convId=$resolvedConversationId)", e)

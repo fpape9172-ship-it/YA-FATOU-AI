@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.TrendingUp
+import androidx.compose.material.icons.filled.Architecture
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Engineering
 import androidx.compose.material.icons.filled.Warning
@@ -45,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
@@ -156,21 +158,28 @@ fun VocationalTrainingScreen(
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
-                text = { Text("Parcours & Cours") },
+                text = { Text("Cours", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 icon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null) },
                 modifier = Modifier.testTag("tab_pro_courses")
             )
             Tab(
                 selected = selectedTab == 1,
                 onClick = { selectedTab = 1 },
-                text = { Text("Progression (${progress.totalCompleted})") },
+                text = { Text("Schémas", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                icon = { Icon(Icons.Default.Architecture, contentDescription = null) },
+                modifier = Modifier.testTag("tab_pro_schematics")
+            )
+            Tab(
+                selected = selectedTab == 2,
+                onClick = { selectedTab = 2 },
+                text = { Text("Progrès (${progress.totalCompleted})", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 icon = { Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = null) },
                 modifier = Modifier.testTag("tab_pro_progress")
             )
         }
 
-        if (selectedTab == 0) {
-            VocationalCoursesTab(
+        when (selectedTab) {
+            0 -> VocationalCoursesTab(
                 selectedLevel = selectedLevel,
                 onSelectLevel = { selectedLevel = it },
                 availableDomains = availableDomains,
@@ -201,8 +210,25 @@ fun VocationalTrainingScreen(
                     )
                 }
             )
-        } else {
-            VocationalProgressTab(
+            1 -> TechnicalDrawingPanel(
+                selectedDomain = selectedDomain,
+                onAskAiDeepExplanation = { schematicTopic ->
+                    selectedActivity = VocationalActivity.SCHEMA_TECHNIQUE
+                    topic = schematicTopic
+                    selectedTab = 0
+                    onRunTraining(
+                        selectedDomain,
+                        selectedLevel,
+                        VocationalActivity.SCHEMA_TECHNIQUE,
+                        selectedFramework,
+                        schematicTopic
+                    )
+                },
+                onSaveFavorite = { title, content ->
+                    onSaveFavorite(title, content, AiSpace.PRO_TRAINING)
+                }
+            )
+            else -> VocationalProgressTab(
                 progress = progress,
                 selectedDomain = selectedDomain,
                 selectedLevel = selectedLevel,

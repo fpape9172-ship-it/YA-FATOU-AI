@@ -17,7 +17,7 @@ import kotlin.coroutines.resumeWithException
 
 private const val TAG = "StrictAppCheckGuard"
 internal const val FIREBASE_APP_CHECK_DUMMY_TOKEN = "eyJlcnJvciI6IlVOS05PV05fRVJST1IifQ=="
-private const val LIMITED_USE_TIMEOUT_MS = 18_000L
+private const val LIMITED_USE_TIMEOUT_MS = 12_000L
 
 /**
  * Validated non-secret holder returned by the limited-use App Check token fetcher.
@@ -136,9 +136,11 @@ internal object StrictAppCheckTokenGuard {
             return Result.failure(IllegalStateException(reason))
         }
 
-        val resolvedProjectId = runCatching {
-            (firebaseApp ?: FirebaseApp.getInstance()).options.projectId.orEmpty()
-        }.getOrDefault(snap.firebaseProjectId)
+        val resolvedProjectId = snap.firebaseProjectId.ifBlank {
+            runCatching {
+                (firebaseApp ?: FirebaseApp.getInstance()).options.projectId.orEmpty()
+            }.getOrDefault("")
+        }
         if (resolvedProjectId.isNotBlank() && resolvedProjectId != GeminiDirectDefaults.FIREBASE_PROJECT_ID) {
             runCatching {
                 Log.e(
@@ -171,15 +173,17 @@ internal object StrictAppCheckTokenGuard {
             }
         }
 
+        val startedAtNanos = System.nanoTime()
         val fetched = try {
             withTimeout(timeoutMs) {
                 fetch()
             }
         } catch (e: TimeoutCancellationException) {
+            val elapsedMs = (System.nanoTime() - startedAtNanos) / 1_000_000L
             runCatching {
                 Log.e(
                     TAG,
-                    "Limited-use App Check token guard timed out (provider=${snap.providerName}, project=$resolvedProjectId).",
+                    "Limited-use App Check token guard timed out after ${elapsedMs}ms (provider=${snap.providerName}, project=$resolvedProjectId).",
                     e
                 )
             }
@@ -187,13 +191,14 @@ internal object StrictAppCheckTokenGuard {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            val elapsedMs = (System.nanoTime() - startedAtNanos) / 1_000_000L
             val step = detectAppCheckFailureStep(e, e.message.orEmpty())
             val status = extractAppCheckHttpStatus(e.message.orEmpty())
             val phase = classifyAttestationFailurePhase(step, e.message.orEmpty())
             runCatching {
                 Log.e(
                     TAG,
-                    "Limited-use App Check guard blocked request (step=$step, phase=$phase, http=$status, " +
+                    "Limited-use App Check guard blocked request after ${elapsedMs}ms (step=$step, phase=$phase, http=$status, " +
                         "provider=${snap.providerName}, project=${snap.firebaseProjectId.ifBlank { "unknown" }}, " +
                         "appId=${snap.firebaseAppId.ifBlank { "unknown" }}, " +
                         "keyLen=${snap.recaptchaKeyLength}, " +
@@ -205,6 +210,7 @@ internal object StrictAppCheckTokenGuard {
             return Result.failure(e)
         }
 
+        val elapsedMs = (System.nanoTime() - startedAtNanos) / 1_000_000L
         val validation = validateAppCheckTokenValue(
             token = fetched.token,
             expireTimeMillis = fetched.expireTimeMillis,
@@ -214,7 +220,7 @@ internal object StrictAppCheckTokenGuard {
             runCatching {
                 Log.e(
                     TAG,
-                    "Limited-use App Check guard rejected token value before Gemini dispatch " +
+                    "Limited-use App Check guard rejected token value after ${elapsedMs}ms before Gemini dispatch " +
                         "(provider=${snap.providerName}, reason=${validationErr.message})."
                 )
             }
@@ -224,7 +230,7 @@ internal object StrictAppCheckTokenGuard {
         runCatching {
             Log.i(
                 TAG,
-                "Limited-use App Check guard validated token (provider=${snap.providerName}, " +
+                "Limited-use App Check guard validated token in ${elapsedMs}ms (provider=${snap.providerName}, " +
                     "project=$resolvedProjectId, tokenType=limited_use)."
             )
         }

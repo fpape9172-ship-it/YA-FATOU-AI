@@ -31,9 +31,11 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -41,11 +43,16 @@ import java.net.UnknownHostException
 import javax.net.ssl.SSLException
 
 private const val TAG = "YaFatouAiService"
-private const val PRIMARY_TIMEOUT_MS = 20_000L
-private const val FALLBACK_TIMEOUT_MS = 20_000L
+private const val PERF_TAG = "YaFatouPerf"
+private const val FAST_TIMEOUT_MS = 12_000L
+private const val PRIMARY_TIMEOUT_MS = 15_000L
+private const val FALLBACK_TIMEOUT_MS = 12_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
-private const val HEALTH_CHECK_TIMEOUT_MS = 18_000L
+private const val HEALTH_CHECK_TIMEOUT_MS = 12_000L
 private const val MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024
+private const val MAX_IMAGE_EDGE_PX = 1600
+private const val BALANCED_FAST_PROMPT_THRESHOLD = 600
+private const val STREAM_EMIT_INTERVAL_NS = 50_000_000L // 50 ms UI coalescing after immediate first chunk
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val SERVER_HTTP_STATUS_REGEX = Regex("\\b(500|502|503|504)\\b")
@@ -606,12 +613,68 @@ internal fun mapFirebaseAiException(
     }
 }
 
+internal fun selectModelAttemptOrder(
+    reasoningMode: ReasoningMode,
+    hasAttachment: Boolean,
+    promptLength: Int,
+    primaryModelName: String = GeminiDirectDefaults.PRIMARY_MODEL,
+    fallbackModelName: String = GeminiDirectDefaults.FALLBACK_MODEL,
+    secondaryFallbackModelName: String = GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL
+): List<Pair<String, Long>> {
+    val preferFastFirst = when (reasoningMode) {
+        ReasoningMode.FAST -> true
+        ReasoningMode.BALANCED -> !hasAttachment && promptLength <= BALANCED_FAST_PROMPT_THRESHOLD
+        ReasoningMode.DEEP -> false
+    }
+    val raw = if (preferFastFirst) {
+        listOf(
+            fallbackModelName to FAST_TIMEOUT_MS,
+            primaryModelName to PRIMARY_TIMEOUT_MS,
+            secondaryFallbackModelName to FALLBACK_TIMEOUT_MS
+        )
+    } else {
+        listOf(
+            primaryModelName to PRIMARY_TIMEOUT_MS,
+            fallbackModelName to FALLBACK_TIMEOUT_MS,
+            secondaryFallbackModelName to FALLBACK_TIMEOUT_MS
+        )
+    }
+    val seen = mutableSetOf<String>()
+    return raw.filter { (model, _) -> seen.add(model) }
+}
+
+private fun decodeSampledBitmap(bytes: ByteArray, maxEdgePx: Int = MAX_IMAGE_EDGE_PX): Bitmap? = try {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    var sampleSize = 1
+    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+    while (maxDim > 0 && (maxDim / sampleSize) > maxEdgePx) {
+        sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+} catch (_: OutOfMemoryError) {
+    null
+} catch (_: Exception) {
+    null
+}
+
 open class YaFatouAiService(
     private val primaryModelName: String = GeminiDirectDefaults.PRIMARY_MODEL,
     private val fallbackModelName: String = GeminiDirectDefaults.FALLBACK_MODEL,
     private val secondaryFallbackModelName: String = GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL,
     private val imageModelName: String = GeminiDirectDefaults.IMAGE_MODEL
 ) {
+    companion object {
+        @Volatile
+        private var sharedInstance: YaFatouAiService? = null
+
+        fun getShared(): YaFatouAiService =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: YaFatouAiService().also { sharedInstance = it }
+            }
+    }
+
     private val systemContent: Content by lazy {
         content { text(DEFAULT_SYSTEM_INSTRUCTION) }
     }
@@ -670,93 +733,94 @@ open class YaFatouAiService(
         else -> ({ primaryLowModel })
     }
 
-    private fun buildUserContent(
+    private suspend fun buildUserContent(
         promptText: String,
         attachment: MediaAttachment?
-    ): Content = content("user") {
-        if (attachment != null) {
-            val displayName = attachment.displayName.take(160)
-            val mimeType = attachment.mimeType.trim().lowercase()
-            if (attachment.kind == AttachmentKind.CODE_OR_TEXT) {
-                val extracted = attachment.extractedText.orEmpty().take(200_000)
-                if (extracted.isNotBlank()) {
-                    text("=== FICHIER JOINT : $displayName (${mimeType.ifBlank { "text/plain" }}) ===\n$extracted\n=== FIN DU FICHIER ===\n")
-                }
-            } else {
-                val bytes = attachment.inlineBytes
-                if (bytes != null && bytes.isNotEmpty()) {
-                    if (mimeType !in ALLOWED_INLINE_MIMES) {
-                        throw GeminiApiException(
-                            code = GeminiErrorCode.UNSUPPORTED_MIME.code,
-                            httpStatus = 400,
-                            message = "Type de fichier non pris en charge par Gemini : ${mimeType.ifBlank { "inconnu" }}."
-                        )
+    ): Content = withContext(Dispatchers.Default) {
+        content("user") {
+            if (attachment != null) {
+                val displayName = attachment.displayName.take(160)
+                val mimeType = attachment.mimeType.trim().lowercase()
+                if (attachment.kind == AttachmentKind.CODE_OR_TEXT) {
+                    val extracted = attachment.extractedText.orEmpty().take(200_000)
+                    if (extracted.isNotBlank()) {
+                        text("=== FICHIER JOINT : $displayName (${mimeType.ifBlank { "text/plain" }}) ===\n$extracted\n=== FIN DU FICHIER ===\n")
                     }
-                    if (bytes.size > MAX_INLINE_MEDIA_BYTES) {
-                        throw GeminiApiException(
-                            code = GeminiErrorCode.BAD_REQUEST.code,
-                            httpStatus = 413,
-                            message = "Fichier trop volumineux (${bytes.size / (1024 * 1024)} Mo). Limite maximale : 20 Mo."
-                        )
-                    }
-                    if (mimeType.startsWith("image/")) {
-                        val decoded = try {
-                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        } catch (_: OutOfMemoryError) {
-                            null
-                        } catch (_: Exception) {
-                            null
+                } else {
+                    val bytes = attachment.inlineBytes
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        if (mimeType !in ALLOWED_INLINE_MIMES) {
+                            throw GeminiApiException(
+                                code = GeminiErrorCode.UNSUPPORTED_MIME.code,
+                                httpStatus = 400,
+                                message = "Type de fichier non pris en charge par Gemini : ${mimeType.ifBlank { "inconnu" }}."
+                            )
                         }
-                        if (decoded != null) {
-                            image(decoded)
+                        if (bytes.size > MAX_INLINE_MEDIA_BYTES) {
+                            throw GeminiApiException(
+                                code = GeminiErrorCode.BAD_REQUEST.code,
+                                httpStatus = 413,
+                                message = "Fichier trop volumineux (${bytes.size / (1024 * 1024)} Mo). Limite maximale : 20 Mo."
+                            )
+                        }
+                        if (mimeType.startsWith("image/")) {
+                            val decoded = decodeSampledBitmap(bytes)
+                            if (decoded != null) {
+                                image(decoded)
+                            } else {
+                                inlineData(bytes, mimeType)
+                            }
                         } else {
                             inlineData(bytes, mimeType)
                         }
-                    } else {
-                        inlineData(bytes, mimeType)
                     }
                 }
             }
+            text(promptText)
         }
-        text(promptText)
     }
 
     private suspend fun runWithFallback(
         reasoningMode: ReasoningMode,
         sourceLabel: String,
-        block: suspend (model: GenerativeModel, modelName: String) -> String
+        hasAttachment: Boolean,
+        promptLength: Int,
+        block: suspend (model: GenerativeModel, modelName: String, onFirstToken: () -> Unit) -> String
     ): String {
-        val primaryGetter: () -> GenerativeModel =
-            if (reasoningMode == ReasoningMode.DEEP) ({ primaryMediumModel }) else ({ primaryLowModel })
-        val rawAttempts: List<Pair<() -> GenerativeModel, Pair<String, Long>>> =
-            if (reasoningMode == ReasoningMode.FAST) {
-                listOf(
-                    { fallbackLiteModel } to (fallbackModelName to PRIMARY_TIMEOUT_MS),
-                    { primaryLowModel } to (primaryModelName to FALLBACK_TIMEOUT_MS),
-                    { secondaryFallbackModel } to (secondaryFallbackModelName to FALLBACK_TIMEOUT_MS)
-                )
-            } else {
-                listOf(
-                    primaryGetter to (primaryModelName to PRIMARY_TIMEOUT_MS),
-                    { fallbackLiteModel } to (fallbackModelName to FALLBACK_TIMEOUT_MS),
-                    { secondaryFallbackModel } to (secondaryFallbackModelName to FALLBACK_TIMEOUT_MS)
-                )
+        val totalStartNs = System.nanoTime()
+        val orderedMeta = selectModelAttemptOrder(
+            reasoningMode = reasoningMode,
+            hasAttachment = hasAttachment,
+            promptLength = promptLength,
+            primaryModelName = primaryModelName,
+            fallbackModelName = fallbackModelName,
+            secondaryFallbackModelName = secondaryFallbackModelName
+        )
+        val attempts = orderedMeta.map { (modelName, timeoutMs) ->
+            val getter: () -> GenerativeModel = when (modelName) {
+                fallbackModelName -> ({ fallbackLiteModel })
+                secondaryFallbackModelName -> ({ secondaryFallbackModel })
+                else -> if (reasoningMode == ReasoningMode.DEEP) ({ primaryMediumModel }) else ({ primaryLowModel })
             }
-        // Single-pass deduplicated chain: each supported model is tried at most once (no loops).
-        val seen = mutableSetOf<String>()
-        val attempts = rawAttempts.filter { (_, meta) -> seen.add(meta.first) }
+            getter to (modelName to timeoutMs)
+        }
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
         val firstModelName = attempts.firstOrNull()?.second?.first
 
         // Strict public-API pre-flight guard acquires and validates a real limited-use App Check
         // token (rejecting UNKNOWN_ERROR dummy tokens, error payloads, expired tokens, timeouts,
         // and HTTP 403 attestation failures) before invoking Firebase.ai / firebasevertexai.googleapis.com.
-        probeAppCheckToken().exceptionOrNull()?.let { probeError ->
+        val probeStartNs = System.nanoTime()
+        val probeResult = probeAppCheckToken()
+        val appCheckMs = (System.nanoTime() - probeStartNs) / 1_000_000L
+        GeminiRuntimeState.recordTiming(appCheckMs = appCheckMs)
+
+        probeResult.exceptionOrNull()?.let { probeError ->
             val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = firstModelName)
             runCatching {
                 Log.e(
                     TAG,
-                    "Blocking Gemini request before firebase-ai dispatch: " +
+                    "Blocking Gemini request before firebase-ai dispatch (appCheckMs=${appCheckMs}ms): " +
                         "provider=${appCheckSnap.providerName} model=${firstModelName ?: "unknown"} " +
                         "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL} http=${mapped.httpStatus}"
                 )
@@ -778,11 +842,30 @@ open class YaFatouAiService(
             val (modelGetter, meta) = attempts[index]
             val (modelName, timeoutMs) = meta
             lastModelName = modelName
+            val requestStartNs = System.nanoTime()
+            var ttftMs = 0L
             try {
                 val result = withTimeout(timeoutMs) {
-                    block(modelGetter(), modelName)
+                    block(modelGetter(), modelName) {
+                        if (ttftMs == 0L) {
+                            ttftMs = (System.nanoTime() - requestStartNs) / 1_000_000L
+                        }
+                    }
                 }
                 if (result.isNotBlank()) {
+                    val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+                    GeminiRuntimeState.recordTiming(
+                        appCheckMs = appCheckMs,
+                        ttftMs = ttftMs,
+                        totalMs = totalMs
+                    )
+                    runCatching {
+                        Log.i(
+                            PERF_TAG,
+                            "source=$sourceLabel model=$modelName mode=$reasoningMode " +
+                                "appCheckMs=$appCheckMs ttftMs=$ttftMs totalMs=$totalMs attempts=${index + 1}"
+                        )
+                    }
                     GeminiRuntimeState.recordSuccess(
                         source = sourceLabel,
                         model = modelName,
@@ -1010,8 +1093,10 @@ open class YaFatouAiService(
         reasoningMode: ReasoningMode,
         onStreamChunk: (String) -> Unit
     ): String {
-        val historyContents = sanitizeChatHistoryPairs(historyMessages).map { (role, text) ->
-            content(role) { text(text) }
+        val historyContents = withContext(Dispatchers.Default) {
+            sanitizeChatHistoryPairs(historyMessages).map { (role, text) ->
+                content(role) { text(text) }
+            }
         }
         val promptLines = buildList {
             add("[Espace: ${space.name} | Langue: $language]")
@@ -1025,18 +1110,33 @@ open class YaFatouAiService(
 
         return runWithFallback(
             reasoningMode = reasoningMode,
-            sourceLabel = "Chat Gemini"
-        ) { model, _ ->
+            sourceLabel = "Chat Gemini",
+            hasAttachment = attachment != null,
+            promptLength = userText.length
+        ) { model, _, onFirstToken ->
             val chat = model.startChat(history = historyContents)
             val accumulated = StringBuilder()
+            var emittedOnce = false
+            var lastEmitNs = 0L
             chat.sendMessageStream(userContent).collect { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
-                    onStreamChunk(accumulated.toString())
+                    val nowNs = System.nanoTime()
+                    if (!emittedOnce) {
+                        onFirstToken()
+                        onStreamChunk(accumulated.toString())
+                        emittedOnce = true
+                        lastEmitNs = nowNs
+                    } else if (nowNs - lastEmitNs >= STREAM_EMIT_INTERVAL_NS) {
+                        onStreamChunk(accumulated.toString())
+                        lastEmitNs = nowNs
+                    }
                 }
             }
-            accumulated.toString().trim()
+            val finalText = accumulated.toString().trim()
+            if (finalText.isNotEmpty()) onStreamChunk(finalText)
+            finalText
         }
     }
 
@@ -1049,17 +1149,32 @@ open class YaFatouAiService(
         val userContent = buildUserContent(promptText, attachment)
         return runWithFallback(
             reasoningMode = reasoningMode,
-            sourceLabel = "Génération IA"
-        ) { model, _ ->
+            sourceLabel = "Génération IA",
+            hasAttachment = attachment != null,
+            promptLength = promptText.length
+        ) { model, _, onFirstToken ->
             val accumulated = StringBuilder()
+            var emittedOnce = false
+            var lastEmitNs = 0L
             model.generateContentStream(userContent).collect { chunk ->
                 val delta = chunk.text
                 if (!delta.isNullOrEmpty()) {
                     accumulated.append(delta)
-                    onStreamChunk(accumulated.toString())
+                    val nowNs = System.nanoTime()
+                    if (!emittedOnce) {
+                        onFirstToken()
+                        onStreamChunk(accumulated.toString())
+                        emittedOnce = true
+                        lastEmitNs = nowNs
+                    } else if (nowNs - lastEmitNs >= STREAM_EMIT_INTERVAL_NS) {
+                        onStreamChunk(accumulated.toString())
+                        lastEmitNs = nowNs
+                    }
                 }
             }
-            accumulated.toString().trim()
+            val finalText = accumulated.toString().trim()
+            if (finalText.isNotEmpty()) onStreamChunk(finalText)
+            finalText
         }
     }
 

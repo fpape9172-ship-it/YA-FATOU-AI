@@ -86,14 +86,18 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
+import com.example.data.SchematicMessageCodec
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.AttachmentKind
 import com.example.model.ChatMessage
 import com.example.model.MediaAttachment
 import com.example.model.ReasoningMode
+import com.example.model.TechnicalSchematicSpec
 import com.example.model.UiState
 import com.example.model.UserProfile
+import com.example.ui.components.ChatSchematicCard
+import com.example.ui.components.ChatSchematicPicker
 import com.example.ui.components.FormattedAiText
 import com.example.ui.components.NeonGlowCard
 import com.example.ui.components.copyTextToClipboard
@@ -312,6 +316,11 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(messages, key = { it.id.ifBlank { it.hashCode().toString() } }) { message ->
+                        val cleanFavoriteText = if (message.role == "user") {
+                            message.content
+                        } else {
+                            SchematicMessageCodec.stripMarkers(message.content)
+                        }
                         ChatBubble(
                             message = message,
                             isSpeaking = isSpeaking,
@@ -319,8 +328,17 @@ fun ChatScreen(
                             onStopSpeak = onStopSpeak,
                             onSaveFavorite = {
                                 onSaveFavorite(
-                                    message.content.take(48).replace('\n', ' '),
-                                    message.content
+                                    cleanFavoriteText.take(48).replace('\n', ' '),
+                                    cleanFavoriteText
+                                )
+                            },
+                            onPickSchematic = { spec ->
+                                onSendTurn(
+                                    "Montre un ${spec.type.label.lowercase()}",
+                                    null,
+                                    false,
+                                    false,
+                                    reasoningMode
                                 )
                             }
                         )
@@ -328,10 +346,24 @@ fun ChatScreen(
 
                     if (streamState is AiStreamState.Loading) {
                         item(key = "streaming_loading") {
+                            var elapsedSeconds by remember { mutableStateOf(0) }
+                            LaunchedEffect(Unit) {
+                                while (true) {
+                                    kotlinx.coroutines.delay(1_000L)
+                                    elapsedSeconds++
+                                }
+                            }
+                            val statusText = when {
+                                webSearchOn && elapsedSeconds < 3 -> "Recherche Web & vérification App Check..."
+                                elapsedSeconds < 2 -> "Vérification App Check & connexion..."
+                                elapsedSeconds < 6 -> "Génération Gemini en cours..."
+                                else -> "Connexion lente — réponse en attente..."
+                            }
                             NeonGlowCard(highlighted = true) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(18.dp),
@@ -339,9 +371,15 @@ fun ChatScreen(
                                         strokeWidth = 2.dp
                                     )
                                     Text(
-                                        text = if (webSearchOn) "Recherche Web & analyse YA FATOU AI..." else "YA FATOU AI réfléchit...",
+                                        text = statusText,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = glow.neonAccent
+                                        color = glow.neonAccent,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = "${elapsedSeconds}s",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                             }
@@ -366,14 +404,41 @@ fun ChatScreen(
                         messages.lastOrNull()?.let { it.role == "model" && it.content == streamState.text } != true
                     ) {
                         item(key = "stream_success_fallback") {
+                            val fallbackSchematic = remember(streamState.text) {
+                                SchematicMessageCodec.extractSchematic(streamState.text)
+                            }
+                            val fallbackPicker = remember(streamState.text) {
+                                SchematicMessageCodec.hasPicker(streamState.text)
+                            }
+                            val fallbackText = remember(streamState.text) {
+                                SchematicMessageCodec.stripMarkers(streamState.text)
+                            }
                             NeonGlowCard(highlighted = true) {
                                 Text(
                                     text = "YA FATOU AI",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = glow.neonAccent
                                 )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                FormattedAiText(text = streamState.text)
+                                if (fallbackSchematic != null) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    ChatSchematicCard(schematic = fallbackSchematic)
+                                }
+                                Spacer(modifier = Modifier.height(8.dp))
+                                FormattedAiText(text = fallbackText)
+                                if (fallbackPicker) {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    ChatSchematicPicker(
+                                        onPickSchematic = { spec ->
+                                            onSendTurn(
+                                                "Montre un ${spec.type.label.lowercase()}",
+                                                null,
+                                                false,
+                                                false,
+                                                reasoningMode
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -763,11 +828,21 @@ private fun ChatBubble(
     isSpeaking: Boolean,
     onSpeak: (String) -> Unit,
     onStopSpeak: () -> Unit,
-    onSaveFavorite: () -> Unit
+    onSaveFavorite: () -> Unit,
+    onPickSchematic: (TechnicalSchematicSpec) -> Unit
 ) {
     val context = LocalContext.current
     val glow = LocalYaFatouGlow.current
     val isUser = message.role == "user"
+    val schematic = remember(message.content, isUser) {
+        if (isUser) null else SchematicMessageCodec.extractSchematic(message.content)
+    }
+    val showPicker = remember(message.content, isUser) {
+        !isUser && SchematicMessageCodec.hasPicker(message.content)
+    }
+    val displayContent = remember(message.content, isUser) {
+        if (isUser) message.content else SchematicMessageCodec.stripMarkers(message.content)
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -805,7 +880,7 @@ private fun ChatBubble(
                     if (!isUser) {
                         Row {
                             IconButton(
-                                onClick = { copyTextToClipboard(context, "YA FATOU AI", message.content) }
+                                onClick = { copyTextToClipboard(context, "YA FATOU AI", displayContent) }
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.ContentCopy,
@@ -815,7 +890,7 @@ private fun ChatBubble(
                                 )
                             }
                             IconButton(
-                                onClick = { if (isSpeaking) onStopSpeak() else onSpeak(message.content) }
+                                onClick = { if (isSpeaking) onStopSpeak() else onSpeak(displayContent) }
                             ) {
                                 Icon(
                                     imageVector = if (isSpeaking) Icons.Default.Stop else Icons.Default.VolumeUp,
@@ -854,12 +929,20 @@ private fun ChatBubble(
                 Spacer(modifier = Modifier.height(6.dp))
                 if (isUser) {
                     Text(
-                        text = message.content,
+                        text = displayContent,
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                 } else {
-                    FormattedAiText(text = message.content)
+                    if (schematic != null) {
+                        ChatSchematicCard(schematic = schematic)
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+                    FormattedAiText(text = displayContent)
+                    if (showPicker) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        ChatSchematicPicker(onPickSchematic = onPickSchematic)
+                    }
                 }
 
                 if (!message.sourcesSummary.isNullOrBlank()) {

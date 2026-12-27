@@ -65,9 +65,28 @@ object VocationalPromptBuilder {
             VocationalActivity.TP_SIMULATION -> appendLine(
                 "Conçois un TP virtuel / simulation guidée : 1. Objectif du TP, 2. Matériel virtuel / grandeurs observées, 3. Consignes de sécurité et EPI, 4. Scénario pas à pas (hypothèses, mesures attendues simulées, questions d'analyse), 5. Interprétation des résultats, 6. Fiche de compte-rendu type."
             )
-            VocationalActivity.SCHEMA_TECHNIQUE -> appendLine(
-                "Fournis un schéma technique clair en dessin texte/ASCII propre à l'intérieur d'un bloc ```text (composants reliés, flèches de flux, repères), suivi d'une légende numérotée, de la fonction de chaque élément et du sens de fonctionnement / circulation."
-            )
+            VocationalActivity.SCHEMA_TECHNIQUE -> {
+                val matchedSymbols = TechnicalSymbolCatalog.recognizeSymbols(topic)
+                    .ifEmpty { TechnicalSymbolCatalog.symbolsForDomain(domain).take(6) }
+                val bestSchematic = TechnicalSymbolCatalog.findBestSchematic(topic)
+                    ?: TechnicalSymbolCatalog.schematicForDomain(domain)
+                val symbolRefs = matchedSymbols.joinToString("\n") { sym ->
+                    "  • ${sym.designatorPrefix} — ${sym.name} [${sym.standardRef}] : ${sym.meaning} Rôle : ${sym.role}"
+                }
+                appendLine(
+                    "Conçois une explication complète et normalisée du schéma technique.\n" +
+                        "Schéma vectoriel de référence dans l'application : ${bestSchematic.title} (${bestSchematic.standardRef}).\n" +
+                        "Symboles normalisés à utiliser SANS JAMAIS en inventer d'autres :\n$symbolRefs\n\n" +
+                        "Sections obligatoires :\n" +
+                        "1. Titre du schéma et norme(s) applicable(s)\n" +
+                        "2. Liste des composants avec repères normalisés (Q, KM, F, M, R, C, D, CP, CD, DT, EV, etc.)\n" +
+                        "3. Signification graphique exacte de chaque symbole\n" +
+                        "4. Rôle fonctionnel de chaque élément\n" +
+                        "5. Fonctionnement général du circuit ou du système\n" +
+                        "6. Légende claire et schéma de liaison propre en ```text (connexions, sens de flux, bornes)\n" +
+                        "7. Explication pédagogique étape par étape"
+                )
+            }
             VocationalActivity.FICHE_REVISION -> appendLine(
                 "Crée une fiche de révision synthétique et mémorisable : notions clés, tableau/liste de formules et unités, méthode rapide en 5 étapes, pièges à éviter à l'examen."
             )

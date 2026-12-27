@@ -48,7 +48,11 @@ data class GeminiRuntimeSnapshot(
     val lastErrorCode: String? = null,
     val lastErrorMessage: String? = null,
     val lastHttpStatus: Int = 0,
-    val lastCheckedAtMs: Long = 0L
+    val lastCheckedAtMs: Long = 0L,
+    val lastAppCheckMs: Long = 0L,
+    val lastTtftMs: Long = 0L,
+    val lastTotalMs: Long = 0L,
+    val lastWebSearchMs: Long = 0L
 )
 
 object GeminiRuntimeState {
@@ -56,6 +60,21 @@ object GeminiRuntimeState {
     val stateFlow: StateFlow<GeminiRuntimeSnapshot> = _stateFlow.asStateFlow()
 
     fun getSnapshot(): GeminiRuntimeSnapshot = _stateFlow.value
+
+    fun recordTiming(
+        appCheckMs: Long? = null,
+        ttftMs: Long? = null,
+        totalMs: Long? = null,
+        webSearchMs: Long? = null
+    ) {
+        val current = _stateFlow.value
+        _stateFlow.value = current.copy(
+            lastAppCheckMs = appCheckMs ?: current.lastAppCheckMs,
+            lastTtftMs = ttftMs ?: current.lastTtftMs,
+            lastTotalMs = totalMs ?: current.lastTotalMs,
+            lastWebSearchMs = webSearchMs ?: current.lastWebSearchMs
+        )
+    }
 
     fun recordConnectionCheck(
         reachable: Boolean,

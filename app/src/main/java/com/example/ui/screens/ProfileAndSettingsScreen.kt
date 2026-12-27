@@ -15,15 +15,19 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +75,7 @@ fun ProfileAndSettingsScreen(
     var webSearchDefault by remember(profile.webSearchDefault) { mutableStateOf(profile.webSearchDefault) }
     var autoReadAloud by remember(profile.autoReadAloud) { mutableStateOf(profile.autoReadAloud) }
     var reasoningMode by remember(profile.reasoningMode) { mutableStateOf(profile.reasoningMode) }
+    var showPrivacyPolicyDialog by remember { mutableStateOf(false) }
 
     val languageOptions = listOf(
         "fr" to "Français",
@@ -269,6 +274,98 @@ fun ProfileAndSettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Spacer(modifier = Modifier.height(12.dp))
+            OutlinedButton(
+                onClick = { showPrivacyPolicyDialog = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("privacy_policy_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Policy,
+                    contentDescription = null,
+                    tint = glow.neonAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Consulter la politique de confidentialité")
+            }
         }
     }
+
+    if (showPrivacyPolicyDialog) {
+        PrivacyPolicyDialog(onDismiss = { showPrivacyPolicyDialog = false })
+    }
+}
+
+@Composable
+private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
+    val glow = LocalYaFatouGlow.current
+    val sections = listOf(
+        "1. Mode invité & principe général" to
+            "YA FATOU AI fonctionne sans compte obligatoire, sans clé API Gemini personnelle, sans publicité et sans vente de données.",
+        "2. Intelligence artificielle (Gemini / Firebase)" to
+            "Lorsque vous posez une question, votre message, l'historique récent de la discussion active et la pièce jointe sélectionnée sont envoyés en HTTPS chiffré vers Google / Firebase (Firebase AI Logic) uniquement pour générer votre réponse.",
+        "3. Caméra, galerie & documents" to
+            "La caméra sert uniquement quand vous prenez une photo (stockée temporairement dans le cache privé camera_photos/). La galerie et les documents passent par les sélecteurs système Android sans accès global au stockage (limite 20 Mo).",
+        "4. Microphone & voix" to
+            "Le microphone est activé uniquement pendant votre dictée vocale. La lecture à voix haute utilise la synthèse vocale de votre appareil.",
+        "5. Recherche Web optionnelle" to
+            "Si vous l'activez, votre requête est envoyée en HTTPS à DuckDuckGo et/ou Wikipédia pour fournir des sources citées.",
+        "6. Sécurité & données techniques" to
+            "Toutes les connexions réseau sont strictement limitées à HTTPS (trafic HTTP en clair bloqué dès Android 7). Firebase App Check avec reCAPTCHA Enterprise (Fraud Defense) échange des signaux techniques d'intégrité pour bloquer les abus. Les jetons sont masqués dans les journaux.",
+        "7. Stockage local & sauvegarde Android" to
+            "Vos conversations et préférences sont enregistrées sur cet appareil (Room / DataStore). Les caches photo et les préférences techniques App Check / Firebase sont exclus des sauvegardes Android.",
+        "8. Suppression & droits" to
+            "Vous pouvez supprimer vos conversations, favoris et historiques dans l'application, ou effacer toutes les données locales en désinstallant l'application. Pour les traitements Google / Firebase : policies.google.com/privacy."
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.testTag("privacy_policy_dialog"),
+        title = {
+            Text(
+                text = "Politique de confidentialité",
+                style = MaterialTheme.typography.titleLarge,
+                color = glow.neonAccent
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "YA FATOU AI · Mise à jour : 27 décembre 2026",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                sections.forEach { (heading, body) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = heading,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = glow.neonAccent
+                        )
+                        Text(
+                            text = body,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("privacy_policy_close_button")
+            ) {
+                Text("Fermer", color = glow.neonAccent)
+            }
+        }
+    )
 }

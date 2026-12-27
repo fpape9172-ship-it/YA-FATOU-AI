@@ -71,7 +71,7 @@ fun YaFatouRootApp() {
                 )
             }
             val aiService = remember(appContext) {
-                YaFatouAiService()
+                YaFatouAiService.getShared()
             }
 
             val userDataViewModel: UserDataViewModel = viewModel(

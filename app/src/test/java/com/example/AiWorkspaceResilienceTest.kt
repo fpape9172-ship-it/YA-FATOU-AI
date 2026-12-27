@@ -882,4 +882,37 @@ class AiWorkspaceResilienceTest {
         assertEquals(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL, attestationErr.endpoint)
         assertTrue(attestationErr.message.contains("Échange du jeton App Check (firebaseappcheck.googleapis.com)"))
     }
+
+    @Test
+    fun attestationPhaseAndIdentityDiagnosticFormatSafely() {
+        val releaseStateWithMeta = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true,
+            firebaseProjectId = "gen-lang-client-0373461867",
+            firebaseAppId = "1:37163148679:android:a07182ccbdf8f08fbbdf22",
+            recaptchaKeyLength = 40,
+            recaptchaKeySha256Prefix = "dfafc1459574"
+        )
+        val exchangeErr = mapAppCheckProbeFailure(
+            RuntimeException("Error returned from API. code: 403 body: App attestation failed."),
+            releaseStateWithMeta,
+            modelName = "gemini-4-hydrogen"
+        )
+        assertTrue(exchangeErr.message.contains("Pendant l'échange Firebase (POST :exchangeRecaptchaEnterpriseToken)"))
+        assertTrue(exchangeErr.message.contains("projet=gen-lang-client-0373461867"))
+        assertTrue(exchangeErr.message.contains("appId=1:37163148679:android:a07182ccbdf8f08fbbdf22"))
+        assertTrue(exchangeErr.message.contains("keyLen=40"))
+        assertTrue(exchangeErr.message.contains("keyHash=dfafc1459574"))
+        assertEquals(403, exchangeErr.httpStatus)
+
+        val throttleErr = mapAppCheckProbeFailure(
+            RuntimeException("Too many attempts."),
+            releaseStateWithMeta
+        )
+        assertTrue(throttleErr.message.contains("Avant l'échange Firebase (throttling client RetryManager)"))
+        assertEquals(429, throttleErr.httpStatus)
+    }
 }

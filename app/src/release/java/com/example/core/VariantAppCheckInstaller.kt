@@ -5,6 +5,7 @@ import android.content.Intent
 import android.util.Log
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import java.security.MessageDigest
 
 private const val TAG = "AppCheckInit"
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
@@ -36,6 +37,13 @@ private fun installReleaseRecaptchaProviderLocked(context: Context) {
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 RecaptchaAppCheckProviderFactory.getInstance(siteKey)
             )
+            val opts = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
+            val keySha256Prefix = runCatching {
+                MessageDigest.getInstance("SHA-256")
+                    .digest(siteKey.toByteArray(Charsets.UTF_8))
+                    .take(6)
+                    .joinToString("") { "%02x".format(it) }
+            }.getOrDefault("")
             AppCheckDiagnosticState.update(
                 AppCheckDiagnosticSnapshot(
                     providerName = "reCAPTCHA Enterprise",
@@ -43,14 +51,18 @@ private fun installReleaseRecaptchaProviderLocked(context: Context) {
                     debugTokenFromIntent = false,
                     recaptchaKeyPresent = true,
                     initialized = true,
-                    initError = null
+                    initError = null,
+                    firebaseProjectId = opts?.projectId.orEmpty(),
+                    firebaseAppId = opts?.applicationId.orEmpty(),
+                    recaptchaKeyLength = siteKey.length,
+                    recaptchaKeySha256Prefix = keySha256Prefix
                 )
             )
-            val opts = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
             Log.i(
                 TAG,
                 "RecaptchaAppCheckProviderFactory installed for ${context.packageName} " +
-                    "(projectId=${opts?.projectId ?: "unknown"}, appId=${opts?.applicationId ?: "unknown"}, keyLength=${siteKey.length})."
+                    "(projectId=${opts?.projectId ?: "unknown"}, appId=${opts?.applicationId ?: "unknown"}, " +
+                    "keyLength=${siteKey.length}, keySha256Prefix=$keySha256Prefix)."
             )
         } else {
             val err = if (isPlaceholder) {

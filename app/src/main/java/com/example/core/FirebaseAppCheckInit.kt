@@ -21,7 +21,11 @@ data class AppCheckDiagnosticSnapshot(
     val debugTokenFromIntent: Boolean = false,
     val recaptchaKeyPresent: Boolean = false,
     val initialized: Boolean = false,
-    val initError: String? = null
+    val initError: String? = null,
+    val firebaseProjectId: String = "",
+    val firebaseAppId: String = "",
+    val recaptchaKeyLength: Int = 0,
+    val recaptchaKeySha256Prefix: String = ""
 ) {
     fun summaryLabel(): String = when {
         !initialized -> "Non initialisé${initError?.let { " ($it)" }.orEmpty()}"

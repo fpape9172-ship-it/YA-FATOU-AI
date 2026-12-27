@@ -30,19 +30,15 @@ import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
-import com.google.firebase.appcheck.FirebaseAppCheck
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 private const val TAG = "YaFatouAiService"
 private const val PRIMARY_TIMEOUT_MS = 20_000L
@@ -316,6 +312,24 @@ internal fun formatSanitizedDiagnosticDetail(e: Throwable, raw: String): String 
     return parts.joinToString(" | ")
 }
 
+internal fun classifyAttestationFailurePhase(step: String?, raw: String): String {
+    val s = step.orEmpty()
+    val lower = raw.lowercase()
+    return when {
+        s.startsWith("Génération du jeton reCAPTCHA") ||
+            s.startsWith("Attestation Play Integrity") ||
+            s.startsWith("Initialisation du fournisseur") ->
+            "Avant l'échange Firebase (SDK client)"
+        s.startsWith("Limitation locale RetryManager") ->
+            "Avant l'échange Firebase (throttling client RetryManager)"
+        s.startsWith("Échange du jeton App Check") || isAppCheckExchangeMessage(lower) ->
+            "Pendant l'échange Firebase (POST :exchangeRecaptchaEnterpriseToken)"
+        s.startsWith("Protection anti-rejeu") || s.startsWith("Vérification du jeton App Check") ->
+            "Après l'échange Firebase (vérification AI Logic)"
+        else -> ""
+    }
+}
+
 internal fun formatDiagnosticContext(
     appCheckState: AppCheckDiagnosticSnapshot,
     modelName: String?,
@@ -326,8 +340,16 @@ internal fun formatDiagnosticContext(
     val variant = if (appCheckState.isDebugBuild) "Debug" else "Release"
     val model = modelName?.takeIf { it.isNotBlank() } ?: "inconnu"
     val stepPart = step?.takeIf { it.isNotBlank() }?.let { "Étape : $it · " }.orEmpty()
+    val phase = classifyAttestationFailurePhase(step, "").takeIf { it.isNotBlank() }?.let { "Phase : $it · " }.orEmpty()
+    val identityParts = buildList {
+        appCheckState.firebaseProjectId.takeIf { it.isNotBlank() }?.let { add("projet=$it") }
+        appCheckState.firebaseAppId.takeIf { it.isNotBlank() }?.let { add("appId=$it") }
+        if (appCheckState.recaptchaKeyLength > 0) add("keyLen=${appCheckState.recaptchaKeyLength}")
+        appCheckState.recaptchaKeySha256Prefix.takeIf { it.isNotBlank() }?.let { add("keyHash=$it") }
+    }
+    val identityPart = if (identityParts.isNotEmpty()) " · Identité : ${identityParts.joinToString(", ")}" else ""
     val httpPart = if (httpStatus > 0) " · HTTP $httpStatus" else " · Sans code HTTP (erreur SDK client)"
-    return "${stepPart}Fournisseur : ${appCheckState.providerName} ($variant) · Modèle : $model · Endpoint : $endpoint$httpPart."
+    return "${stepPart}${phase}Fournisseur : ${appCheckState.providerName} ($variant) · Modèle : $model · Endpoint : $endpoint$httpPart$identityPart."
 }
 
 internal fun buildAppCheckGuidance(
@@ -406,6 +428,7 @@ internal fun mapFirebaseAiException(
     modelName: String? = null
 ): GeminiApiException {
     if (e is GeminiApiException) return e
+    unwrapGeminiApiException(e)?.let { return it }
     val raw = redactSecrets(e.message.orEmpty().trim())
     val lower = raw.lowercase()
     val modelInfo = modelName?.takeIf { it.isNotBlank() }?.let { "Modèle : $it · " }.orEmpty()
@@ -459,10 +482,15 @@ internal fun mapFirebaseAiException(
             } else {
                 ""
             }
+            val sdkDummyNote = if (isInvalidAppCheckTokenMessage(lower) && effectiveEndpoint == GeminiDirectDefaults.AI_ENDPOINT_URL) {
+                " Remarque SDK firebase-ai 18.1.0 : si la seconde acquisition interne getLimitedUseToken() a échoué transitoirement, le SDK peut transmettre le jeton factice UNKNOWN_ERROR."
+            } else {
+                ""
+            }
             GeminiApiException(
                 code = GeminiErrorCode.APP_CHECK_ERROR.code,
                 httpStatus = status,
-                message = "Vérification Firebase App Check refusée $statusHeadline.$replayNote ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                message = "Vérification Firebase App Check refusée $statusHeadline.$replayNote$sdkDummyNote ${buildAppCheckGuidance(appCheckState)} $diag$backendCause Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e,
                 endpoint = effectiveEndpoint
             )
@@ -720,8 +748,9 @@ open class YaFatouAiService(
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
         val firstModelName = attempts.firstOrNull()?.second?.first
 
-        // Pre-flight App Check probe prevents firebase-ai 18.1.0 from timing out at 10s
-        // and silently sending a dummy error token inside X-Firebase-AppCheck.
+        // Strict public-API pre-flight guard acquires and validates a real limited-use App Check
+        // token (rejecting UNKNOWN_ERROR dummy tokens, error payloads, expired tokens, timeouts,
+        // and HTTP 403 attestation failures) before invoking Firebase.ai / firebasevertexai.googleapis.com.
         probeAppCheckToken().exceptionOrNull()?.let { probeError ->
             val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = firstModelName)
             runCatching {
@@ -833,65 +862,12 @@ open class YaFatouAiService(
     }
 
     /**
-     * Non-bypassing pre-flight probe that checks whether Firebase App Check can issue a token
-     * without ever returning, storing, or logging the token value itself.
+     * Public-API pre-flight guard that calls FirebaseAppCheck.getLimitedUseAppCheckToken()
+     * (matching useLimitedUseAppCheckTokens = true) and rejects blank, expired, failed, or
+     * UNKNOWN_ERROR dummy tokens locally before Firebase.ai dispatches any Gemini request.
      */
-    open suspend fun probeAppCheckToken(): Result<Unit> = try {
-        val appOptions = runCatching { com.google.firebase.FirebaseApp.getInstance().options }.getOrNull()
-        val activeProjectId = appOptions?.projectId.orEmpty()
-        if (activeProjectId.isNotBlank() && activeProjectId != GeminiDirectDefaults.FIREBASE_PROJECT_ID) {
-            Log.e(
-                TAG,
-                "Firebase projectId mismatch: active=$activeProjectId expected=${GeminiDirectDefaults.FIREBASE_PROJECT_ID}"
-            )
-        }
-        withTimeout(HEALTH_CHECK_TIMEOUT_MS) {
-            suspendCancellableCoroutine<Unit> { cont ->
-                FirebaseAppCheck.getInstance().getAppCheckToken(false)
-                    .addOnSuccessListener {
-                        if (cont.isActive) cont.resume(Unit)
-                    }
-                    .addOnFailureListener { error ->
-                        if (cont.isActive) cont.resumeWithException(error)
-                    }
-                    .addOnCanceledListener {
-                        if (cont.isActive) cont.cancel()
-                    }
-            }
-        }
-        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
-        Log.i(
-            TAG,
-            "App Check pre-flight probe succeeded (provider=${appCheckSnap.providerName}, project=$activeProjectId, limitedUseTokens=true)."
-        )
-        Result.success(Unit)
-    } catch (e: CancellationException) {
-        if (e is TimeoutCancellationException) {
-            val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
-            Log.e(
-                TAG,
-                "App Check pre-flight probe timed out (provider=${appCheckSnap.providerName}).",
-                e
-            )
-            Result.failure(e)
-        } else {
-            throw e
-        }
-    } catch (e: Exception) {
-        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
-        val step = detectAppCheckFailureStep(e, e.message.orEmpty())
-        val status = extractAppCheckHttpStatus(e.message.orEmpty())
-        Log.e(
-            TAG,
-            "App Check pre-flight probe failed (step=$step, http=$status, " +
-                "provider=${appCheckSnap.providerName}, " +
-                "debugTokenFromIntent=${appCheckSnap.debugTokenFromIntent}, " +
-                "recaptchaKeyPresent=${appCheckSnap.recaptchaKeyPresent}) " +
-                formatSanitizedDiagnosticDetail(e, e.message.orEmpty()),
-            e
-        )
-        Result.failure(e)
-    }
+    open suspend fun probeAppCheckToken(): Result<Unit> =
+        StrictAppCheckTokenGuard.verifyLimitedUseToken()
 
     open suspend fun pingHealthModel(): String =
         fallbackLiteModel.generateContent("Réponds uniquement : OK").text.orEmpty().trim()

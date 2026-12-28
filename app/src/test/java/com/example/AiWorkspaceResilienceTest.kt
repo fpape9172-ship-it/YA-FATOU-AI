@@ -28,6 +28,7 @@ import com.example.data.isTransientFirebaseAiFailure
 import com.example.data.mapAppCheckProbeFailure
 import com.example.data.mapFirebaseAiException
 import com.example.data.shouldTryNextFallbackModel
+import com.example.data.validateLocalAppCheckConfig
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -55,6 +56,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -674,24 +676,23 @@ class AiWorkspaceResilienceTest {
     }
 
     @Test
-    fun streamSinglePromptStopsOnPreFlightAppCheckFailureWithSafeDiagnostics() = runTest {
+    fun streamSinglePromptStopsOnInvalidLocalAppCheckConfigWithoutRedundantProbe() = runTest {
         val fakeJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5OTk5OTkifQ.secretSig"
         AppCheckDiagnosticState.resetForTest(
             AppCheckDiagnosticSnapshot(
                 providerName = "reCAPTCHA Enterprise",
                 isDebugBuild = false,
                 debugTokenFromIntent = false,
-                recaptchaKeyPresent = true,
-                initialized = true
+                recaptchaKeyPresent = false,
+                initialized = false,
+                initError = "recaptcha_site_key vide token=$fakeJwt"
             )
         )
         var probeCalls = 0
         val service = object : YaFatouAiService() {
             override suspend fun probeAppCheckToken(): Result<Unit> {
                 probeCalls++
-                return Result.failure(
-                    IllegalStateException("403 App attestation failed token=$fakeJwt")
-                )
+                throw AssertionError("probeAppCheckToken() must not run on normal text generation path")
             }
         }
         val thrown = try {
@@ -700,16 +701,15 @@ class AiWorkspaceResilienceTest {
         } catch (e: GeminiApiException) {
             e
         }
-        assertEquals("Pre-flight probe must run exactly once before model dispatch", 1, probeCalls)
-        assertTrue("Expected GeminiApiException on failed App Check probe", thrown != null)
+        assertEquals("Normal text generation must not trigger a redundant App Check probe", 0, probeCalls)
+        assertTrue("Expected GeminiApiException on invalid local App Check config", thrown != null)
         val err = thrown!!
         assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, err.code)
-        assertEquals(403, err.httpStatus)
+        assertEquals(0, err.httpStatus)
         assertTrue(err.message.contains("reCAPTCHA Enterprise"))
         assertTrue(err.message.contains("Release"))
         assertTrue(err.message.contains(GeminiDirectDefaults.FALLBACK_MODEL))
         assertTrue(err.message.contains(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL))
-        assertTrue(err.message.contains("HTTP 403"))
         assertFalse("JWT must be redacted", err.message.contains(fakeJwt))
         assertTrue(err.message.contains("[JETON_MASQUÉ]"))
 
@@ -717,7 +717,7 @@ class AiWorkspaceResilienceTest {
         assertEquals("reCAPTCHA Enterprise", snap.lastAttestationProvider)
         assertEquals(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL, snap.lastEndpoint)
         assertEquals(GeminiDirectDefaults.FALLBACK_MODEL, snap.activeModel)
-        assertEquals(403, snap.lastHttpStatus)
+        assertEquals(0, snap.lastHttpStatus)
         assertEquals(false, snap.apiReachable)
     }
 
@@ -744,13 +744,13 @@ class AiWorkspaceResilienceTest {
     }
 
     @Test
-    fun generateImageStopsOnPreFlightAppCheckFailure() = runTest {
+    fun generateImageStopsOnInvalidLocalAppCheckConfigWithoutRedundantProbe() = runTest {
         AppCheckDiagnosticState.resetForTest(
             AppCheckDiagnosticSnapshot(
                 providerName = "reCAPTCHA Enterprise",
                 isDebugBuild = false,
                 debugTokenFromIntent = false,
-                recaptchaKeyPresent = true,
+                recaptchaKeyPresent = false,
                 initialized = true
             )
         )
@@ -758,7 +758,7 @@ class AiWorkspaceResilienceTest {
         val service = object : YaFatouAiService() {
             override suspend fun probeAppCheckToken(): Result<Unit> {
                 probeCalls++
-                return Result.failure(IllegalStateException("HTTP 403 PERMISSION_DENIED: Service Exception"))
+                throw AssertionError("probeAppCheckToken() must not run on normal image generation path")
             }
         }
         val thrown = try {
@@ -767,19 +767,79 @@ class AiWorkspaceResilienceTest {
         } catch (e: GeminiApiException) {
             e
         }
-        assertEquals(1, probeCalls)
-        assertTrue("Expected GeminiApiException on failed image App Check probe", thrown != null)
+        assertEquals("Normal image generation must not trigger a redundant App Check probe", 0, probeCalls)
+        assertTrue("Expected GeminiApiException on missing Release reCAPTCHA key", thrown != null)
         val err = thrown!!
         assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, err.code)
-        assertEquals(403, err.httpStatus)
+        assertEquals(0, err.httpStatus)
         assertTrue(err.message.contains(GeminiDirectDefaults.IMAGE_MODEL))
         assertTrue(err.message.contains(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL))
         assertTrue(err.message.contains("reCAPTCHA Enterprise"))
+        assertTrue(err.message.contains("Clé reCAPTCHA Enterprise absente"))
 
         val snap = GeminiRuntimeState.getSnapshot()
         assertEquals(GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL, snap.lastEndpoint)
         assertEquals("reCAPTCHA Enterprise", snap.lastAttestationProvider)
         assertEquals(GeminiDirectDefaults.IMAGE_MODEL, snap.activeModel)
+        assertEquals(false, snap.apiReachable)
+    }
+
+    @Test
+    fun localAppCheckConfigGuardAndHttp401_403BlockingWorkWithoutFallback() = runTest {
+        val validRelease = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true,
+            firebaseProjectId = GeminiDirectDefaults.FIREBASE_PROJECT_ID
+        )
+        assertNull(validateLocalAppCheckConfig(validRelease, GeminiDirectDefaults.PRIMARY_MODEL))
+
+        val wrongProject = validRelease.copy(firebaseProjectId = "other-firebase-project")
+        val wrongProjectErr = validateLocalAppCheckConfig(wrongProject, GeminiDirectDefaults.PRIMARY_MODEL)
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, wrongProjectErr?.code)
+        assertTrue(wrongProjectErr?.message.orEmpty().contains("other-firebase-project"))
+
+        val missingKey = validRelease.copy(recaptchaKeyPresent = false)
+        assertEquals(
+            GeminiErrorCode.APP_CHECK_ERROR.code,
+            validateLocalAppCheckConfig(missingKey, GeminiDirectDefaults.IMAGE_MODEL)?.code
+        )
+
+        val err401 = mapFirebaseAiException(
+            newServerException("HTTP 401 UNAUTHENTICATED: Firebase App Check token is invalid."),
+            validRelease,
+            modelName = GeminiDirectDefaults.PRIMARY_MODEL
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, err401.code)
+        assertEquals(401, err401.httpStatus)
+        assertFalse("HTTP 401 invalid App Check token must never fall over", shouldTryNextFallbackModel(err401))
+        assertTrue(err401.message.contains("UNKNOWN_ERROR"))
+
+        val err403 = mapFirebaseAiException(
+            newServerException("HTTP 403 PERMISSION_DENIED: App Check rejected."),
+            validRelease,
+            modelName = GeminiDirectDefaults.PRIMARY_MODEL
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, err403.code)
+        assertEquals(403, err403.httpStatus)
+        assertFalse("HTTP 403 App Check error must never fall over", shouldTryNextFallbackModel(err403))
+
+        // On-demand checkConnection() must still execute probeAppCheckToken() exactly once.
+        AppCheckDiagnosticState.resetForTest(validRelease)
+        var diagnosticProbeCalls = 0
+        val diagnosticService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> {
+                diagnosticProbeCalls++
+                return Result.success(Unit)
+            }
+
+            override suspend fun pingHealthModel(): String = "OK"
+        }
+        val health = diagnosticService.checkConnection()
+        assertEquals(1, diagnosticProbeCalls)
+        assertTrue(health is GeminiHealthResult.Ready)
     }
 
     @Test

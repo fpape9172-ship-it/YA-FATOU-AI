@@ -374,6 +374,46 @@ internal fun buildAppCheckGuidance(
         "Vérifiez la clé Android Fraud Defense (reCAPTCHA Enterprise) pour com.aistudio.yafatouai.x9k4mv (package, empreintes SHA-1/SHA-256 Release et API reCAPTCHA Enterprise activée) ainsi que l'activation Firebase AI Logic."
 }
 
+/**
+ * Synchronous, zero-network local guard executed before dispatching a Gemini request to
+ * firebase-ai 18.1.0. Ensures App Check is initialized, Release builds have a non-placeholder
+ * reCAPTCHA Enterprise site key, and the active Firebase projectId matches the expected project.
+ * Token acquisition itself is delegated once per attempt to firebase-ai
+ * (useLimitedUseAppCheckTokens = true) to avoid duplicate getLimitedUseAppCheckToken() calls.
+ */
+internal fun validateLocalAppCheckConfig(
+    appCheckState: AppCheckDiagnosticSnapshot,
+    modelName: String? = null
+): GeminiApiException? {
+    val reason: String? = when {
+        !appCheckState.initialized ->
+            "Initialisation Firebase App Check requise (${appCheckState.initError?.takeIf { it.isNotBlank() } ?: "non initialisé"})."
+        !appCheckState.isDebugBuild && !appCheckState.recaptchaKeyPresent ->
+            "Clé reCAPTCHA Enterprise absente ou invalide en Release."
+        appCheckState.firebaseProjectId.isNotBlank() &&
+            appCheckState.firebaseProjectId != GeminiDirectDefaults.FIREBASE_PROJECT_ID ->
+            "Projet Firebase incohérent (${appCheckState.firebaseProjectId} au lieu de ${GeminiDirectDefaults.FIREBASE_PROJECT_ID})."
+        else -> null
+    }
+    if (reason == null) return null
+    val safeReason = redactSecrets(reason)
+    val diag = formatDiagnosticContext(
+        appCheckState = appCheckState,
+        modelName = modelName,
+        endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL,
+        httpStatus = 0,
+        step = "Validation locale de la configuration App Check"
+    )
+    return GeminiApiException(
+        code = GeminiErrorCode.APP_CHECK_ERROR.code,
+        httpStatus = 0,
+        message = redactSecrets(
+            "Requête Gemini bloquée avant l'envoi : $safeReason ${buildAppCheckGuidance(appCheckState)} $diag"
+        ),
+        endpoint = GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+    )
+}
+
 internal fun mapAppCheckProbeFailure(
     e: Throwable,
     appCheckState: AppCheckDiagnosticSnapshot = AppCheckDiagnosticState.getSnapshot(),
@@ -807,22 +847,16 @@ open class YaFatouAiService(
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
         val firstModelName = attempts.firstOrNull()?.second?.first
 
-        // Strict public-API pre-flight guard acquires and validates a real limited-use App Check
-        // token (rejecting UNKNOWN_ERROR dummy tokens, error payloads, expired tokens, timeouts,
-        // and HTTP 403 attestation failures) before invoking Firebase.ai / firebasevertexai.googleapis.com.
-        val probeStartNs = System.nanoTime()
-        val probeResult = probeAppCheckToken()
-        val appCheckMs = (System.nanoTime() - probeStartNs) / 1_000_000L
-        GeminiRuntimeState.recordTiming(appCheckMs = appCheckMs)
-
-        probeResult.exceptionOrNull()?.let { probeError ->
-            val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = firstModelName)
+        // Synchronous zero-network guard only: firebase-ai 18.1.0 with
+        // useLimitedUseAppCheckTokens = true acquires the single limited-use token actually
+        // attached to X-Firebase-AppCheck, avoiding duplicate attestation / RetryManager pressure.
+        validateLocalAppCheckConfig(appCheckSnap, modelName = firstModelName)?.let { mapped ->
             runCatching {
                 Log.e(
                     TAG,
-                    "Blocking Gemini request before firebase-ai dispatch (appCheckMs=${appCheckMs}ms): " +
+                    "Blocking Gemini request locally before firebase-ai dispatch: " +
                         "provider=${appCheckSnap.providerName} model=${firstModelName ?: "unknown"} " +
-                        "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL} http=${mapped.httpStatus}"
+                        "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL}"
                 )
             }
             GeminiRuntimeState.recordError(
@@ -855,7 +889,6 @@ open class YaFatouAiService(
                 if (result.isNotBlank()) {
                     val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
                     GeminiRuntimeState.recordTiming(
-                        appCheckMs = appCheckMs,
                         ttftMs = ttftMs,
                         totalMs = totalMs
                     )
@@ -863,7 +896,7 @@ open class YaFatouAiService(
                         Log.i(
                             PERF_TAG,
                             "source=$sourceLabel model=$modelName mode=$reasoningMode " +
-                                "appCheckMs=$appCheckMs ttftMs=$ttftMs totalMs=$totalMs attempts=${index + 1}"
+                                "appCheck=sdk_limited_use ttftMs=$ttftMs totalMs=$totalMs attempts=${index + 1}"
                         )
                     }
                     GeminiRuntimeState.recordSuccess(
@@ -1183,14 +1216,15 @@ open class YaFatouAiService(
         referenceBitmap: Bitmap? = null
     ): Bitmap? {
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
-        probeAppCheckToken().exceptionOrNull()?.let { probeError ->
-            val mapped = mapAppCheckProbeFailure(probeError, appCheckSnap, modelName = imageModelName)
+        // Synchronous zero-network guard only: firebase-ai 18.1.0 handles the single limited-use
+        // token acquisition attached to X-Firebase-AppCheck for image generation.
+        validateLocalAppCheckConfig(appCheckSnap, modelName = imageModelName)?.let { mapped ->
             runCatching {
                 Log.e(
                     TAG,
-                    "Blocking image request before firebase-ai dispatch: " +
+                    "Blocking image request locally before firebase-ai dispatch: " +
                         "provider=${appCheckSnap.providerName} model=$imageModelName " +
-                        "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL} http=${mapped.httpStatus}"
+                        "endpoint=${GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL}"
                 )
             }
             GeminiRuntimeState.recordError(

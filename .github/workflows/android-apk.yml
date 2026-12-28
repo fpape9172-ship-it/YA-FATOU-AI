@@ -892,6 +892,9 @@ jobs:
                   if (aliasName) {
                     releaseConfig.keyAlias = aliasName
                   }
+                  releaseConfig.enableV1Signing = true
+                  releaseConfig.enableV2Signing = true
+                  releaseConfig.enableV3Signing = true
                 }
               }
             }
@@ -923,7 +926,19 @@ jobs:
           fi
           echo "=== RELEASE APK SIGNATURE VERIFICATION ==="
           REL_CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$REL_APK_PATH")
-          echo "$REL_CERT_OUTPUT" | head -n 20
+          echo "$REL_CERT_OUTPUT" | head -n 30
+          if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "Verified using v1 scheme (JAR signing): true"; then
+            echo "::error::La signature APK v1 (JAR signing) n'est pas active sur app-release.apk."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+            echo "::error::La signature APK v2 n'est pas active sur app-release.apk."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "Verified using v3 scheme (APK Signature Scheme v3): true"; then
+            echo "::error::La signature APK v3 n'est pas active sur app-release.apk."
+            exit 1
+          fi
           if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "$REL_SHA1_HEX"; then
             echo "::error::L'empreinte SHA-1 de app-release.apk ne correspond pas au keystore '$KEYSTORE_ALIAS'."
             exit 1
@@ -936,7 +951,7 @@ jobs:
             echo "::error::app-release.apk est signé avec la clé Debug au lieu de la clé Release."
             exit 1
           fi
-          echo "Verified app-release.apk signature matches Release alias '$KEYSTORE_ALIAS' SHA-1 & SHA-256."
+          echo "Verified app-release.apk signature (v1/v2/v3 true) matches Release alias '$KEYSTORE_ALIAS' SHA-1 & SHA-256."
 
           ZIPALIGN="$SDK_DIR/build-tools/36.0.0/zipalign"
           if [ ! -x "$ZIPALIGN" ] && [ -d "$SDK_DIR/build-tools" ]; then
@@ -953,11 +968,26 @@ jobs:
           fi
           if [ -n "${AAPT2:-}" ] && [ -x "$AAPT2" ]; then
             BADGING=$("$AAPT2" dump badging "$REL_APK_PATH")
-            echo "$BADGING" | grep -E '^(package:|sdkVersion:|targetSdkVersion:)'
+            echo "$BADGING" | grep -E '^(package:|sdkVersion:|targetSdkVersion:|native-code:|uses-feature)'
             if ! printf '%s\n' "$BADGING" | grep -q "package: name='com.aistudio.yafatouai.x9k4mv'"; then
               echo "::error::Unexpected package name in Release APK."
               exit 1
             fi
+            if ! printf '%s\n' "$BADGING" | grep -q "versionCode='2'"; then
+              echo "::error::Unexpected versionCode in Release APK (expected 2)."
+              exit 1
+            fi
+            if ! printf '%s\n' "$BADGING" | grep -q "versionName='1.1.0'"; then
+              echo "::error::Unexpected versionName in Release APK (expected 1.1.0)."
+              exit 1
+            fi
+            for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+              if ! printf '%s\n' "$BADGING" | grep -E '^native-code:' | grep -q "'${abi}'"; then
+                echo "::error::Missing ABI '${abi}' in Release APK."
+                exit 1
+              fi
+            done
+            echo "Verified Release APK universal ABIs (arm64-v8a, armeabi-v7a, x86, x86_64), package, versionCode=2, versionName=1.1.0."
           fi
 
       - name: Clean up temporary Release keystore and init script

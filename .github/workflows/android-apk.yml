@@ -895,6 +895,7 @@ jobs:
                   releaseConfig.enableV1Signing = true
                   releaseConfig.enableV2Signing = true
                   releaseConfig.enableV3Signing = true
+                  println("Configured release signing schemes: v1=${releaseConfig.enableV1Signing}, v2=${releaseConfig.enableV2Signing}, v3=${releaseConfig.enableV3Signing}")
                 }
               }
             }
@@ -909,9 +910,40 @@ jobs:
           KEYSTORE_ALIAS="$KEYSTORE_ALIAS" \
           ./gradlew --init-script "$INIT_SCRIPT" :app:lintVitalAnalyzeRelease :app:assembleRelease --no-daemon --stacktrace --info
 
+          SIGNING_VERSIONS_JSON="app/build/intermediates/signing_config_versions/release/writeReleaseSigningConfigVersions/signing-config-versions.json"
+          if [ -s "$SIGNING_VERSIONS_JSON" ]; then
+            echo "=== RELEASE SIGNING CONFIG VERSIONS ==="
+            cat "$SIGNING_VERSIONS_JSON"
+            echo ""
+            for flag in '"enableV1Signing":true' '"enableV2Signing":true' '"enableV3Signing":true'; do
+              if ! grep -q "$flag" "$SIGNING_VERSIONS_JSON"; then
+                echo "::error::signing-config-versions.json ne contient pas $flag : Gradle n'a pas activé le schéma attendu pour assembleRelease."
+                exit 1
+              fi
+            done
+          else
+            echo "::warning::Fichier $SIGNING_VERSIONS_JSON introuvable — la preuve directe par apksigner et META-INF reste obligatoire."
+          fi
+
           REL_APK_PATH="app/build/outputs/apk/release/app-release.apk"
           if [ ! -s "$REL_APK_PATH" ]; then
             echo "::error::APK Release introuvable ou vide à l'emplacement $REL_APK_PATH."
+            exit 1
+          fi
+
+          echo "=== RELEASE APK META-INF SIGNATURE ENTRIES ==="
+          META_INF_SIGS=$(unzip -l "$REL_APK_PATH" | awk '{print $4}' | grep -iE '^META-INF/.*\.(MF|SF|RSA|DSA|EC)$' || true)
+          echo "$META_INF_SIGS"
+          if ! printf '%s\n' "$META_INF_SIGS" | grep -qi '^META-INF/MANIFEST\.MF$'; then
+            echo "::error::META-INF/MANIFEST.MF absent de app-release.apk — la signature v1 (JAR signing) n'a pas été générée."
+            exit 1
+          fi
+          if ! printf '%s\n' "$META_INF_SIGS" | grep -qiE '^META-INF/[^/]+\.SF$'; then
+            echo "::error::Fichier META-INF/*.SF absent de app-release.apk — la signature v1 (JAR signing) n'a pas été générée."
+            exit 1
+          fi
+          if ! printf '%s\n' "$META_INF_SIGS" | grep -qiE '^META-INF/[^/]+\.(RSA|DSA|EC)$'; then
+            echo "::error::Fichier de certificat META-INF/*.{RSA,DSA,EC} absent de app-release.apk — la signature v1 (JAR signing) n'a pas été générée."
             exit 1
           fi
 
@@ -924,19 +956,16 @@ jobs:
             echo "::error::apksigner not found under '$SDK_DIR/build-tools'. Cannot verify Release APK signature."
             exit 1
           fi
-          echo "=== RELEASE APK SIGNATURE VERIFICATION ==="
+
+          echo "=== RELEASE APK SIGNATURE VERIFICATION (default minSdk=24) ==="
           REL_CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$REL_APK_PATH")
-          echo "$REL_CERT_OUTPUT" | head -n 30
-          if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "Verified using v1 scheme (JAR signing): true"; then
-            echo "::error::La signature APK v1 (JAR signing) n'est pas active sur app-release.apk."
-            exit 1
-          fi
+          printf '%s\n' "$REL_CERT_OUTPUT" | grep -v '^WARNING: META-INF/' | sed -n '1,30p'
           if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "Verified using v2 scheme (APK Signature Scheme v2): true"; then
-            echo "::error::La signature APK v2 n'est pas active sur app-release.apk."
+            echo "::error::La signature APK v2 n'est pas active sur app-release.apk (vérification API 24+)."
             exit 1
           fi
           if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "Verified using v3 scheme (APK Signature Scheme v3): true"; then
-            echo "::error::La signature APK v3 n'est pas active sur app-release.apk."
+            echo "::error::La signature APK v3 n'est pas active sur app-release.apk (vérification API 24+)."
             exit 1
           fi
           if ! printf '%s\n' "$REL_CERT_OUTPUT" | grep -qi "$REL_SHA1_HEX"; then
@@ -951,7 +980,42 @@ jobs:
             echo "::error::app-release.apk est signé avec la clé Debug au lieu de la clé Release."
             exit 1
           fi
-          echo "Verified app-release.apk signature (v1/v2/v3 true) matches Release alias '$KEYSTORE_ALIAS' SHA-1 & SHA-256."
+
+          echo "=== RELEASE APK SIGNATURE VERIFICATION (--min-sdk-version 21 for v1 JAR signing) ==="
+          # Par défaut, apksigner utilise minSdkVersion=24 du manifeste et ignore la vérification v1
+          # dès que v2/v3 est valide. L'option --min-sdk-version 21 force une vraie vérification
+          # cryptographique de v1 (JAR signing) en plus de v2 et v3.
+          if ! REL_CERT_V1_OUTPUT=$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "$REL_APK_PATH" 2>&1); then
+            printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -v '^WARNING: META-INF/' | sed -n '1,40p'
+            echo "::error::Échec de la vérification cryptographique v1/v2/v3 (--min-sdk-version 21) sur app-release.apk."
+            exit 1
+          fi
+          printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -v '^WARNING: META-INF/' | sed -n '1,30p'
+          if ! printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -qi "Verified using v1 scheme (JAR signing): true"; then
+            echo "::error::La signature APK v1 (JAR signing) n'est pas valide sur app-release.apk (--min-sdk-version 21)."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -qi "Verified using v2 scheme (APK Signature Scheme v2): true"; then
+            echo "::error::La signature APK v2 n'est pas valide sur app-release.apk (--min-sdk-version 21)."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -qi "Verified using v3 scheme (APK Signature Scheme v3): true"; then
+            echo "::error::La signature APK v3 n'est pas valide sur app-release.apk (--min-sdk-version 21)."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -qi "$REL_SHA1_HEX"; then
+            echo "::error::L'empreinte SHA-1 (vérification --min-sdk-version 21) ne correspond pas au keystore '$KEYSTORE_ALIAS'."
+            exit 1
+          fi
+          if ! printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -qi "$REL_SHA256_HEX"; then
+            echo "::error::L'empreinte SHA-256 (vérification --min-sdk-version 21) ne correspond pas au keystore '$KEYSTORE_ALIAS'."
+            exit 1
+          fi
+          if printf '%s\n' "$REL_CERT_V1_OUTPUT" | grep -qi "$DEBUG_SHA1_HEX"; then
+            echo "::error::app-release.apk (vérification --min-sdk-version 21) est signé avec la clé Debug."
+            exit 1
+          fi
+          echo "Verified app-release.apk signature (v1/v2/v3 true, API 21+ & API 24+) matches Release alias '$KEYSTORE_ALIAS' SHA-1 & SHA-256."
 
           ZIPALIGN="$SDK_DIR/build-tools/36.0.0/zipalign"
           if [ ! -x "$ZIPALIGN" ] && [ -d "$SDK_DIR/build-tools" ]; then

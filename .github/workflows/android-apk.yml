@@ -580,6 +580,91 @@ jobs:
           grep -q 'recaptcha_site_key' app/src/test/java/com/example/YaFatouRobolectricTest.kt || { echo "::error::app/src/test/java/com/example/YaFatouRobolectricTest.kt est obsolète (n'a pas encore été synchronisé)."; exit 1; }
           echo "All required Firebase AI Logic & test files are synced and consistent."
 
+      - name: Cache Robolectric Android 16 artifact
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7
+          key: robolectric-4.16.1-android-all-instrumented-16-robolectric-13921718-i7-v1
+
+      - name: Pre-fetch and verify Robolectric Android 16 artifact
+        run: |
+          set -euo pipefail
+          ROBO_VERSION="16-robolectric-13921718-i7"
+          ROBO_REL_PATH="org/robolectric/android-all-instrumented/${ROBO_VERSION}"
+          ROBO_DIR="${HOME}/.m2/repository/${ROBO_REL_PATH}"
+          BASE_NAME="android-all-instrumented-${ROBO_VERSION}"
+          EXPECTED_JAR_SHA512="0576318b89abb0a1c9a760a61bb68ccd2d509b33164b8265d6b1fb587a4b7629e1e805b6c7f8fbefab94fc03c8db8100b1d4856a32728803c242d2677aa7ec76"
+          EXPECTED_POM_SHA512="1638998c677480fb21c074cc66ce286123f581b6c6a9c7b82fdc13f2b1f3ae806bcadb790c8fb73c2606e63bcef71ef9e26c75e874bf94a02caf028a098333d6"
+
+          verify_dir() {
+            local dir="$1"
+            [ -s "${dir}/${BASE_NAME}.jar" ] || return 1
+            [ -s "${dir}/${BASE_NAME}.pom" ] || return 1
+            [ -s "${dir}/${BASE_NAME}.jar.sha512" ] || return 1
+            [ -s "${dir}/${BASE_NAME}.pom.sha512" ] || return 1
+            local jar_sum pom_sum
+            jar_sum=$(sha512sum "${dir}/${BASE_NAME}.jar" | awk '{print tolower($1)}')
+            pom_sum=$(sha512sum "${dir}/${BASE_NAME}.pom" | awk '{print tolower($1)}')
+            [ "$jar_sum" = "$EXPECTED_JAR_SHA512" ] || return 1
+            [ "$pom_sum" = "$EXPECTED_POM_SHA512" ] || return 1
+            return 0
+          }
+
+          if verify_dir "$ROBO_DIR"; then
+            echo "Robolectric cache hit: ${BASE_NAME} verified (SHA-512 OK) in ${ROBO_DIR}."
+            exit 0
+          fi
+
+          TMP_DIR="${RUNNER_TEMP}/robolectric-${ROBO_VERSION}"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          rm -rf "$TMP_DIR" "$ROBO_DIR"
+          mkdir -p "$TMP_DIR" "$ROBO_DIR"
+
+          MIRRORS=(
+            "https://maven-central.storage-download.googleapis.com/maven2"
+            "https://repo.maven.apache.org/maven2"
+            "https://repo1.maven.org/maven2"
+          )
+          FILES=(
+            "${BASE_NAME}.pom"
+            "${BASE_NAME}.pom.sha512"
+            "${BASE_NAME}.jar"
+            "${BASE_NAME}.jar.sha512"
+          )
+
+          FETCHED=0
+          for mirror in "${MIRRORS[@]}"; do
+            echo "Trying Robolectric artifact mirror: ${mirror}"
+            rm -f "${TMP_DIR}/"*
+            OK=1
+            for f in "${FILES[@]}"; do
+              if ! curl --fail --location --silent --show-error \
+                --retry 5 --retry-delay 5 --retry-all-errors \
+                --connect-timeout 30 --max-time 600 \
+                -o "${TMP_DIR}/${f}" \
+                "${mirror}/${ROBO_REL_PATH}/${f}"; then
+                echo "::warning::Download failed for ${f} from ${mirror}"
+                OK=0
+                break
+              fi
+            done
+            if [ "$OK" -eq 1 ] && verify_dir "$TMP_DIR"; then
+              for f in "${FILES[@]}"; do
+                mv -f "${TMP_DIR}/${f}" "${ROBO_DIR}/${f}"
+              done
+              echo "Downloaded and verified ${BASE_NAME} (SHA-512 OK) from ${mirror}."
+              FETCHED=1
+              break
+            elif [ "$OK" -eq 1 ]; then
+              echo "::warning::SHA-512 verification failed for files downloaded from ${mirror}."
+            fi
+          done
+
+          if [ "$FETCHED" -ne 1 ]; then
+            echo "::error::Impossible de récupérer et vérifier org.robolectric:android-all-instrumented:${ROBO_VERSION} depuis tous les miroirs Maven Central."
+            exit 1
+          fi
+
       - name: Run unit and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace --info
 

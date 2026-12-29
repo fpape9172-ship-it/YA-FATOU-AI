@@ -143,6 +143,7 @@ fun AdMobAdaptiveBanner(
 
         val adView = remember(adViewContext, adUnitId, availableWidthDp) {
             AdView(adViewContext).apply {
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     adaptiveHeightPx
@@ -242,7 +243,7 @@ fun AdMobAdaptiveBanner(
         }
 
         val reserveHeight = isBannerVisible && !hasLoadFailed
-        val showFrame = reserveHeight && isAdLoaded
+        val showFrame = reserveHeight
         Column(
             modifier = Modifier
                 .fillMaxWidth()

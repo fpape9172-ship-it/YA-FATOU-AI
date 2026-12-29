@@ -24,6 +24,8 @@ import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.extractAppCheckHttpStatus
+import com.example.data.isAppCheckFailureChain
 import com.example.data.isTransientFirebaseAiFailure
 import com.example.data.isTruncatedOrMalformedJsonFailure
 import com.example.data.mapAppCheckProbeFailure
@@ -1057,5 +1059,108 @@ class AiWorkspaceResilienceTest {
         val res = failoverService.checkConnection()
         assertTrue("Expected Ready via fallback after truncated JSON, got $res", res is GeminiHealthResult.Ready)
         assertEquals(listOf(GeminiDirectDefaults.FALLBACK_MODEL, GeminiDirectDefaults.PRIMARY_MODEL), tried)
+    }
+
+    @Test
+    fun appCheckChainAndInvalidTokenEnrichmentPreserveRealStatusWithoutFailover() = runTest {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true,
+            firebaseProjectId = GeminiDirectDefaults.FIREBASE_PROJECT_ID,
+            firebaseAppId = "1:37163148679:android:a07182ccbdf8f08fbbdf22",
+            recaptchaKeyLength = 40,
+            recaptchaKeySha256Prefix = "d0b6dcee555e"
+        )
+
+        // 1. Nested App Check cause inside a generic wrapper must map to APP_CHECK_ERROR with httpStatus=0 (no fake HTTP 500) and zero failover
+        val wrappedAppCheck = IllegalStateException(
+            "Something unexpected happened.",
+            RuntimeException("Firebase App Check token is invalid.")
+        )
+        assertTrue(isAppCheckFailureChain(wrappedAppCheck))
+        assertFalse(isTruncatedOrMalformedJsonFailure(wrappedAppCheck))
+        assertFalse(isTransientFirebaseAiFailure(wrappedAppCheck))
+        assertFalse(shouldTryNextFallbackModel(wrappedAppCheck))
+
+        val mappedWrapped = mapFirebaseAiException(wrappedAppCheck, releaseState, modelName = "gemini-3.5-flash-lite")
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, mappedWrapped.code)
+        assertEquals("App Check error without HTTP status must never become HTTP 500", 0, mappedWrapped.httpStatus)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, mappedWrapped.endpoint)
+        assertFalse(mappedWrapped.message.contains("HTTP 500"))
+
+        // 2. Quoted JSON error codes are accurately preserved
+        assertEquals(400, extractAppCheckHttpStatus("""{"error":{"code":400,"message":"bad"}}"""))
+        assertEquals(401, extractAppCheckHttpStatus("""{"error":{"code":401,"message":"unauth"}}"""))
+        assertEquals(403, extractAppCheckHttpStatus("""{"error":{"code":403,"message":"forbidden"}}"""))
+        assertEquals(500, extractAppCheckHttpStatus("""{"error":{"code":500,"message":"internal"}}"""))
+
+        val json403Err = mapFirebaseAiException(
+            newServerException("""Unexpected Response: {"error":{"code":403,"message":"Firebase App Check token is invalid."}}"""),
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, json403Err.code)
+        assertEquals(403, json403Err.httpStatus)
+        assertFalse(shouldTryNextFallbackModel(json403Err))
+
+        // 3. Invalid App Check token + JsonDecodingException never fails over and stays APP_CHECK_ERROR
+        val appCheckWithJsonCause = RuntimeException(
+            "Firebase App Check token is invalid.",
+            RuntimeException("JsonDecodingException: Expected end of the object '}'")
+        )
+        assertTrue(isAppCheckFailureChain(appCheckWithJsonCause))
+        assertFalse(isTruncatedOrMalformedJsonFailure(appCheckWithJsonCause))
+        assertFalse(shouldTryNextFallbackModel(appCheckWithJsonCause))
+        val mappedJsonAppCheck = mapFirebaseAiException(appCheckWithJsonCause, releaseState, modelName = "gemini-3.5-flash-lite")
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, mappedJsonAppCheck.code)
+        assertEquals(0, mappedJsonAppCheck.httpStatus)
+
+        // 4. checkConnection stops on first model when invalid App Check token occurs (no model switch)
+        AppCheckDiagnosticState.resetForTest(releaseState)
+        val tried = mutableListOf<String>()
+        val noFailoverService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String {
+                tried += modelName
+                throw newServerException("Firebase App Check token is invalid.")
+            }
+        }
+        val health = noFailoverService.checkConnection()
+        assertTrue(health is GeminiHealthResult.NotReady)
+        val notReady = health as GeminiHealthResult.NotReady
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, notReady.code)
+        assertEquals(0, notReady.httpStatus)
+        assertEquals("App Check rejection must never trigger fallback to another model", 1, tried.size)
+
+        // 5. Enrich invalid-token diagnostic surfaces upstream getLimitedUseAppCheckToken() failure without hiding real HTTP status
+        val upstreamFailingService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> =
+                Result.failure(RuntimeException("Error returned from API. code: 403 body: App attestation failed."))
+        }
+        val enrichedFail = upstreamFailingService.enrichInvalidAppCheckErrorIfNeeded(
+            json403Err,
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, enrichedFail.code)
+        assertEquals(403, enrichedFail.httpStatus)
+        assertTrue(enrichedFail.message.contains("Cause amont getLimitedUseAppCheckToken() (HTTP 403"))
+        assertTrue(enrichedFail.message.contains("App attestation failed."))
+
+        // 6. When local probe succeeds, diagnostic clarifies server-side rejection
+        val upstreamOkService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+        }
+        val enrichedOk = upstreamOkService.enrichInvalidAppCheckErrorIfNeeded(
+            json403Err,
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, enrichedOk.code)
+        assertEquals(403, enrichedOk.httpStatus)
+        assertTrue(enrichedOk.message.contains("Sonde getLimitedUseAppCheckToken() locale : OK"))
     }
 }

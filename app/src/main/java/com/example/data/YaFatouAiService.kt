@@ -164,11 +164,70 @@ internal fun isModelOnlyNotFoundFailure(e: Throwable): Boolean {
 }
 
 /**
+ * Flattens top-level and nested exception messages (bounded, cycle-safe) for accurate
+ * App Check and HTTP status classification without losing real server codes.
+ */
+internal fun collectExceptionChainText(e: Throwable, maxDepth: Int = 5): String {
+    val visited = mutableSetOf<Throwable>()
+    val parts = mutableListOf<String>()
+    var current: Throwable? = e
+    var depth = 0
+    while (current != null && depth < maxDepth && visited.add(current)) {
+        val msg = current.message.orEmpty().trim()
+        if (msg.isNotBlank()) parts += msg
+        current = current.cause
+        depth++
+    }
+    return redactSecrets(parts.joinToString(" | "))
+}
+
+/**
+ * Returns true if any throwable in the chain represents a Firebase App Check, reCAPTCHA
+ * Enterprise, Play Integrity, or attestation token failure.
+ * Such errors must NEVER fail over to another Gemini model or be mapped as HTTP 500.
+ */
+internal fun isAppCheckFailureChain(e: Throwable, maxDepth: Int = 5): Boolean {
+    val visited = mutableSetOf<Throwable>()
+    var current: Throwable? = e
+    var depth = 0
+    while (current != null && depth < maxDepth && visited.add(current)) {
+        val fqcn = current::class.java.name
+        if (
+            "RecaptchaException" in fqcn ||
+            "IntegrityServiceException" in fqcn ||
+            "com.google.android.recaptcha" in fqcn ||
+            "com.google.android.play.core.integrity" in fqcn ||
+            "com.google.firebase.appcheck" in fqcn
+        ) {
+            return true
+        }
+        val lower = current.message.orEmpty().lowercase()
+        if (
+            "app check" in lower ||
+            "appcheck" in lower ||
+            "attestation" in lower ||
+            "firebaseappcheck" in lower ||
+            "exchangerecaptcha" in lower ||
+            "exchangedebug" in lower ||
+            "no appcheckprovider installed" in lower ||
+            isReplayAppCheckMessage(lower) ||
+            isInvalidAppCheckTokenMessage(lower)
+        ) {
+            return true
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
+/**
  * Detects truncated or malformed JSON responses (e.g. SSE chunk cut off mid-object in
  * firebase-ai 18.1.0 decodeToFlow, or non-200 error body failing GRpcErrorResponse decoding).
  * App Check, authentication, and HTTP 400/401/403 failures are strictly excluded.
  */
 internal fun isTruncatedOrMalformedJsonFailure(e: Throwable): Boolean {
+    if (isAppCheckFailureChain(e)) return false
     val visited = mutableSetOf<Throwable>()
     var current: Throwable? = e
     var depth = 0
@@ -176,9 +235,6 @@ internal fun isTruncatedOrMalformedJsonFailure(e: Throwable): Boolean {
     while (current != null && depth < 5 && visited.add(current)) {
         val lowerMsg = current.message.orEmpty().lowercase()
         if (
-            "app check" in lowerMsg ||
-            "appcheck" in lowerMsg ||
-            "attestation" in lowerMsg ||
             "unauthenticated" in lowerMsg ||
             NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lowerMsg)
         ) {
@@ -204,14 +260,18 @@ internal fun isTruncatedOrMalformedJsonFailure(e: Throwable): Boolean {
  * App Check / HTTP 400 / 401 / 403 / CancellationException must never fail over.
  */
 internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
+    if (isAppCheckFailureChain(e)) return false
     if (e is RequestTimeoutException || e is QuotaExceededException) {
         return true
     }
     if (e is GeminiApiException) {
-        return e.code == GeminiErrorCode.QUOTA_EXCEEDED.code ||
-            e.code == GeminiErrorCode.UPSTREAM_TIMEOUT.code ||
-            e.httpStatus == 429 || e.httpStatus == 503 || e.httpStatus == 504 ||
-            isTruncatedOrMalformedJsonFailure(e)
+        return e.code != GeminiErrorCode.APP_CHECK_ERROR.code &&
+            (
+                e.code == GeminiErrorCode.QUOTA_EXCEEDED.code ||
+                    e.code == GeminiErrorCode.UPSTREAM_TIMEOUT.code ||
+                    e.httpStatus == 429 || e.httpStatus == 503 || e.httpStatus == 504 ||
+                    isTruncatedOrMalformedJsonFailure(e)
+                )
     }
     if (isTruncatedOrMalformedJsonFailure(e)) {
         return true
@@ -219,9 +279,6 @@ internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
     if (e is ServerException) {
         val message = e.message.orEmpty().lowercase()
         if (
-            "app check" in message ||
-            "appcheck" in message ||
-            "attestation" in message ||
             "unauthenticated" in message ||
             NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)
         ) {
@@ -238,6 +295,7 @@ internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
  * supported model. Never advances on App Check, 400/401/403, or project-level genai-config 404.
  */
 internal fun shouldTryNextFallbackModel(e: Throwable): Boolean {
+    if (isAppCheckFailureChain(e)) return false
     if (e is TimeoutCancellationException) return true
     if (e is GeminiApiException) {
         return when (e.code) {
@@ -250,8 +308,8 @@ internal fun shouldTryNextFallbackModel(e: Throwable): Boolean {
             else -> isTransientFirebaseAiFailure(e) || isModelOnlyNotFoundFailure(e)
         }
     }
-    val lower = e.message.orEmpty().lowercase()
-    if ("app check" in lower || "appcheck" in lower || "attestation" in lower || "unauthenticated" in lower || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower)) {
+    val lower = collectExceptionChainText(e).lowercase()
+    if ("unauthenticated" in lower || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower)) {
         return false
     }
     if (isGenAiConfigNotFoundMessage(lower)) return false
@@ -260,7 +318,7 @@ internal fun shouldTryNextFallbackModel(e: Throwable): Boolean {
 
 private const val MAX_DIAGNOSTIC_DETAIL_LEN = 280
 
-private val API_ERROR_CODE_REGEX = Regex("\\bcode\\s*[:=]\\s*(\\d{3})\\b", RegexOption.IGNORE_CASE)
+private val API_ERROR_CODE_REGEX = Regex("\"?\\bcode\"?\\s*[:=]\\s*(\\d{3})\\b", RegexOption.IGNORE_CASE)
 private val HTTP_STATUS_CODE_REGEX = Regex("\\bhttp\\s*[:/-]?\\s*(\\d{3})\\b", RegexOption.IGNORE_CASE)
 private val API_ERROR_BODY_REGEX = Regex("\\bbody\\s*:\\s*(.+)$", RegexOption.IGNORE_CASE)
 
@@ -529,15 +587,13 @@ internal fun mapFirebaseAiException(
     unwrapGeminiApiException(e)?.let { return it }
     val raw = redactSecrets(e.message.orEmpty().trim())
     val lower = raw.lowercase()
+    val chainText = collectExceptionChainText(e)
+    val chainLower = chainText.lowercase()
     val modelInfo = modelName?.takeIf { it.isNotBlank() }?.let { "Modèle : $it · " }.orEmpty()
-    val serverStatus = SERVER_HTTP_STATUS_REGEX.find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
-    val isAppCheckError = "app check" in lower ||
-        "appcheck" in lower ||
-        "attestation" in lower ||
-        "firebaseappcheck" in lower ||
-        isReplayAppCheckMessage(lower)
+    val serverStatus = SERVER_HTTP_STATUS_REGEX.find(chainLower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val isAppCheckError = isAppCheckFailureChain(e)
     val effectiveEndpoint = if (isAppCheckError) {
-        resolveAppCheckErrorEndpoint(raw, fromProbe = false)
+        resolveAppCheckErrorEndpoint(chainText, fromProbe = false)
     } else {
         GeminiDirectDefaults.AI_ENDPOINT_URL
     }
@@ -570,17 +626,17 @@ internal fun mapFirebaseAiException(
             )
         }
         isAppCheckError -> {
-            val status = extractAppCheckHttpStatus(raw)
-            val step = detectAppCheckFailureStep(e, raw)
-            val backendCause = extractBackendErrorBody(raw)?.let { " Cause backend : $it." }.orEmpty()
+            val status = extractAppCheckHttpStatus(chainText)
+            val step = detectAppCheckFailureStep(e, chainText)
+            val backendCause = extractBackendErrorBody(chainText)?.let { " Cause backend : $it." }.orEmpty()
             val statusHeadline = if (status > 0) "(HTTP $status)" else "(erreur SDK client, sans code HTTP)"
             val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status, step = step)
-            val replayNote = if (isReplayAppCheckMessage(lower)) {
+            val replayNote = if (isReplayAppCheckMessage(chainLower)) {
                 " Mode jeton à usage limité (Replay Protection) actif côté client."
             } else {
                 ""
             }
-            val sdkDummyNote = if (isInvalidAppCheckTokenMessage(lower) && effectiveEndpoint == GeminiDirectDefaults.AI_ENDPOINT_URL) {
+            val sdkDummyNote = if (isInvalidAppCheckTokenMessage(chainLower) && effectiveEndpoint == GeminiDirectDefaults.AI_ENDPOINT_URL) {
                 " Remarque SDK firebase-ai 18.1.0 : si la seconde acquisition interne getLimitedUseToken() a échoué transitoirement, le SDK peut transmettre le jeton factice UNKNOWN_ERROR."
             } else {
                 ""
@@ -1026,7 +1082,8 @@ open class YaFatouAiService(
                     e
                 )
                 if (index == attempts.lastIndex || !shouldTryNextFallbackModel(e)) {
-                    val mapped = mapFirebaseAiException(e, currentSnap, modelName = modelName)
+                    val baseMapped = mapFirebaseAiException(e, currentSnap, modelName = modelName)
+                    val mapped = enrichInvalidAppCheckErrorIfNeeded(baseMapped, currentSnap, modelName = modelName)
                     val endpoint = mapped.endpoint ?: GeminiDirectDefaults.AI_ENDPOINT_URL
                     GeminiRuntimeState.recordError(
                         code = mapped.code,
@@ -1058,6 +1115,53 @@ open class YaFatouAiService(
             endpoint = endpoint
         )
         throw mapped
+    }
+
+    /**
+     * When firebasevertexai.googleapis.com rejects a token with "Firebase App Check token is invalid",
+     * firebase-ai 18.1.0 may have silently replaced an upstream getLimitedUseToken() failure with
+     * its UNKNOWN_ERROR dummy token. Run a single diagnostic probe ONLY on that failure (never
+     * on normal requests, never retrying Gemini or switching models) to surface the real cause.
+     */
+    internal suspend fun enrichInvalidAppCheckErrorIfNeeded(
+        mapped: GeminiApiException,
+        appCheckSnap: AppCheckDiagnosticSnapshot,
+        modelName: String?
+    ): GeminiApiException {
+        if (mapped.code != GeminiErrorCode.APP_CHECK_ERROR.code) return mapped
+        if (mapped.endpoint != GeminiDirectDefaults.AI_ENDPOINT_URL) return mapped
+        if (!isInvalidAppCheckTokenMessage(mapped.message.lowercase())) return mapped
+        val probeResult = try {
+            probeAppCheckToken()
+        } catch (ce: CancellationException) {
+            if (ce is TimeoutCancellationException) {
+                Result.failure(ce)
+            } else {
+                throw ce
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+        val upstreamNote = probeResult.exceptionOrNull()?.let { probeErr ->
+            val probeMapped = mapAppCheckProbeFailure(probeErr, appCheckSnap, modelName = modelName)
+            val statusLabel = if (probeMapped.httpStatus > 0) "HTTP ${probeMapped.httpStatus}" else "sans code HTTP"
+            val step = detectAppCheckFailureStep(probeErr, collectExceptionChainText(probeErr))
+            "Cause amont getLimitedUseAppCheckToken() ($statusLabel, $step) : ${formatSanitizedDiagnosticDetail(probeErr, probeErr.message.orEmpty())}"
+        } ?: "Sonde getLimitedUseAppCheckToken() locale : OK (le jeton est bien généré côté client ; le rejet provient du serveur firebasevertexai.googleapis.com, de Replay Protection ou d'une divergence clé/projet dans Firebase Console)."
+        runCatching {
+            Log.e(
+                TAG,
+                "App Check invalid-token upstream diagnostic (model=${modelName ?: "unknown"}, " +
+                    "serverHttp=${mapped.httpStatus}, provider=${appCheckSnap.providerName}): $upstreamNote"
+            )
+        }
+        return GeminiApiException(
+            code = mapped.code,
+            httpStatus = mapped.httpStatus,
+            message = "${mapped.message} | $upstreamNote",
+            cause = mapped.cause,
+            endpoint = mapped.endpoint
+        )
     }
 
     /**
@@ -1176,7 +1280,7 @@ open class YaFatouAiService(
 
         val finalError = lastMapped ?: GeminiApiException(
             code = GeminiErrorCode.SERVER_ERROR.code,
-            httpStatus = 500,
+            httpStatus = 0,
             message = "Aucun modèle Gemini disponible via Firebase AI Logic."
         )
         val finalMessage = if (failedModels.size > 1) {
@@ -1362,7 +1466,8 @@ open class YaFatouAiService(
             throw e
         } catch (e: Exception) {
             val currentSnap = AppCheckDiagnosticState.getSnapshot()
-            val mapped = mapFirebaseAiException(e, currentSnap, modelName = imageModelName)
+            val baseMapped = mapFirebaseAiException(e, currentSnap, modelName = imageModelName)
+            val mapped = enrichInvalidAppCheckErrorIfNeeded(baseMapped, currentSnap, modelName = imageModelName)
             val endpoint = mapped.endpoint ?: GeminiDirectDefaults.AI_ENDPOINT_URL
             Log.e(
                 TAG,

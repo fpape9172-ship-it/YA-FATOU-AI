@@ -66,6 +66,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.core.AdConsentUiState
 import com.example.core.AdMobConfig
+import com.example.core.AdMobDiagnosticState
 import com.example.core.AdMobManager
 import com.example.core.VocationalProgressStore
 import com.example.data.YaFatouAiService
@@ -181,19 +182,6 @@ fun YaFatouAppShell(
         if (mode != null) onThemeChanged(mode)
     }
 
-    var wasOnlineForAdRetry by remember { mutableStateOf(isOnline) }
-    LaunchedEffect(isOnline, adConsentState.canRequestAds, adConsentState.isMobileAdsInitialized) {
-        val recoveredOnline = !wasOnlineForAdRetry && isOnline
-        wasOnlineForAdRetry = isOnline
-        if (isOnline && profileUiState !is UiState.Loading) {
-            val needsInitRetry = adConsentState.canRequestAds && !adConsentState.isMobileAdsInitialized
-            val needsConsentRetry = recoveredOnline && !adConsentState.canRequestAds
-            if (needsInitRetry || needsConsentRetry) {
-                onRetryAdConsent((profileUiState as? UiState.Success)?.data?.schoolLevel)
-            }
-        }
-    }
-
     LaunchedEffect(statusBanner) {
         val msg = statusBanner
         if (!msg.isNullOrBlank()) {
@@ -205,6 +193,24 @@ fun YaFatouAppShell(
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
     val currentRoute = currentDestination?.route ?: ROUTE_CHAT
+
+    var wasOnlineForAdRetry by remember { mutableStateOf(isOnline) }
+    LaunchedEffect(
+        isOnline,
+        currentRoute,
+        adConsentState.canRequestAds,
+        adConsentState.isMobileAdsInitialized
+    ) {
+        val recoveredOnline = !wasOnlineForAdRetry && isOnline
+        wasOnlineForAdRetry = isOnline
+        if (isOnline && profileUiState !is UiState.Loading) {
+            val needsInitRetry = adConsentState.canRequestAds && !adConsentState.isMobileAdsInitialized
+            val needsConsentRetry = !adConsentState.canRequestAds && (recoveredOnline || currentRoute == ROUTE_CHAT)
+            if (needsInitRetry || needsConsentRetry) {
+                onRetryAdConsent((profileUiState as? UiState.Success)?.data?.schoolLevel)
+            }
+        }
+    }
 
     fun navigateTopTab(route: String) {
         navController.navigate(route) {
@@ -367,21 +373,35 @@ fun YaFatouAppShell(
                     }
 
                     // Anchored Adaptive AdMob Banner strictly below the YA FATOU AI header
+                    val isProfileBusy = profileUiState is UiState.Loading || profileUiState is UiState.Error
+                    val isMessagesBusy = activeMessagesState is UiState.Loading || activeMessagesState is UiState.Error
+                    val isChatBusy = chatStreamState is AiStreamState.Loading ||
+                        chatStreamState is AiStreamState.Streaming ||
+                        chatStreamState is AiStreamState.Error
                     val isBannerVisible = AdMobConfig.shouldDisplayBannerAd(
                         currentRoute = currentRoute,
                         mainRoute = ROUTE_CHAT,
                         isOnline = isOnline,
                         canRequestAds = adConsentState.canRequestAds,
-                        isProfileLoadingOrError = profileUiState is UiState.Loading || profileUiState is UiState.Error,
-                        isMessagesLoadingOrError = activeMessagesState is UiState.Loading || activeMessagesState is UiState.Error,
-                        isChatBusyOrError = chatStreamState is AiStreamState.Loading ||
-                            chatStreamState is AiStreamState.Streaming ||
-                            chatStreamState is AiStreamState.Error
+                        isProfileLoadingOrError = isProfileBusy,
+                        isMessagesLoadingOrError = isMessagesBusy,
+                        isChatBusyOrError = isChatBusy
                     )
                     val shouldMountAdView = currentRoute == ROUTE_CHAT &&
                         isOnline &&
                         adConsentState.canRequestAds &&
                         adConsentState.isMobileAdsInitialized
+                    val hideStatusPair = AdMobConfig.resolveBannerHideStatus(
+                        currentRoute = currentRoute,
+                        mainRoute = ROUTE_CHAT,
+                        isOnline = isOnline,
+                        canRequestAds = adConsentState.canRequestAds,
+                        isMobileAdsInitialized = adConsentState.isMobileAdsInitialized,
+                        isProfileLoadingOrError = isProfileBusy,
+                        isMessagesLoadingOrError = isMessagesBusy,
+                        isChatBusyOrError = isChatBusy,
+                        consentErrorMessage = adConsentState.lastErrorMessage
+                    )
                     LaunchedEffect(
                         currentRoute,
                         shouldMountAdView,
@@ -389,12 +409,24 @@ fun YaFatouAppShell(
                         isOnline,
                         adConsentState.canRequestAds,
                         adConsentState.isMobileAdsInitialized,
-                        adConsentState.lastErrorMessage
+                        adConsentState.lastErrorMessage,
+                        hideStatusPair?.first,
+                        hideStatusPair?.second
                     ) {
+                        AdMobDiagnosticState.recordGatingState(
+                            hideStatus = hideStatusPair?.first,
+                            hideReason = hideStatusPair?.second,
+                            isOnline = isOnline,
+                            canRequestAds = adConsentState.canRequestAds,
+                            isMobileAdsInitialized = adConsentState.isMobileAdsInitialized,
+                            isBannerVisible = isBannerVisible,
+                            shouldMountAdView = shouldMountAdView,
+                            umpError = adConsentState.lastErrorMessage
+                        )
                         if (currentRoute == ROUTE_CHAT && !shouldMountAdView) {
                             android.util.Log.i(
                                 AdMobManager.TAG,
-                                "Banner gated (online=$isOnline, canRequestAds=${adConsentState.canRequestAds}, sdkInit=${adConsentState.isMobileAdsInitialized}, lastError=${adConsentState.lastErrorMessage ?: "none"})."
+                                "Banner gated (${hideStatusPair?.first?.name}: ${hideStatusPair?.second ?: "unknown"})."
                             )
                         }
                     }
@@ -551,6 +583,10 @@ fun YaFatouAppShell(
                                     aiService = aiService,
                                     isAdPrivacyOptionsRequired = adConsentState.isPrivacyOptionsRequired,
                                     onOpenAdPrivacyOptions = onOpenAdPrivacyOptions,
+                                    onRetryAdDiagnostic = {
+                                        onRetryAdConsent(profile.schoolLevel)
+                                        AdMobDiagnosticState.requestBannerReload()
+                                    },
                                     onSavePreferences = { name, lang, level, theme, webDef, autoTts, reasoning ->
                                         onThemeChanged(theme)
                                         userDataViewModel.updateUserPreferences(

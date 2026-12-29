@@ -16,11 +16,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Policy
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -37,6 +39,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.AdBannerDiagnosticStatus
+import com.example.core.AdMobDiagnosticState
 import com.example.data.YaFatouAiService
 import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
@@ -53,6 +58,7 @@ fun ProfileAndSettingsScreen(
     aiService: YaFatouAiService,
     isAdPrivacyOptionsRequired: Boolean = false,
     onOpenAdPrivacyOptions: () -> Unit = {},
+    onRetryAdDiagnostic: () -> Unit = {},
     onSavePreferences: (
         displayName: String,
         language: String,
@@ -78,6 +84,7 @@ fun ProfileAndSettingsScreen(
     var autoReadAloud by remember(profile.autoReadAloud) { mutableStateOf(profile.autoReadAloud) }
     var reasoningMode by remember(profile.reasoningMode) { mutableStateOf(profile.reasoningMode) }
     var showPrivacyPolicyDialog by remember { mutableStateOf(false) }
+    val adDiagnostic by AdMobDiagnosticState.state.collectAsStateWithLifecycle()
 
     val languageOptions = listOf(
         "fr" to "Français",
@@ -304,6 +311,119 @@ fun ProfileAndSettingsScreen(
                 ) {
                     Text("Gérer le consentement publicitaire")
                 }
+            }
+        }
+
+        NeonGlowCard {
+            Text(
+                text = "Diagnostic bannière AdMob",
+                style = MaterialTheme.typography.titleMedium,
+                color = glow.neonAccent
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            val diagnosticKindLabel = when {
+                adDiagnostic.status == AdBannerDiagnosticStatus.AD_RECEIVED ->
+                    "État : Annonce reçue et affichée sur l'écran Chat"
+                adDiagnostic.status == AdBannerDiagnosticStatus.AD_FAILED ->
+                    "État : Annonce non reçue (échec AdMob)"
+                adDiagnostic.status == AdBannerDiagnosticStatus.LOADING_AD ->
+                    "État : Demande envoyée (loadAd en attente)"
+                adDiagnostic.isMaskedByAppRule ->
+                    "État : Bannière masquée par l'application/consentement"
+                else -> "État : ${adDiagnostic.status.label}"
+            }
+            Text(
+                text = diagnosticKindLabel,
+                style = MaterialTheme.typography.bodyMedium,
+                color = when (adDiagnostic.status) {
+                    AdBannerDiagnosticStatus.AD_RECEIVED -> glow.neonAccent
+                    AdBannerDiagnosticStatus.AD_FAILED,
+                    AdBannerDiagnosticStatus.HIDDEN_CONSENT_ERROR -> MaterialTheme.colorScheme.error
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
+                modifier = Modifier.testTag("ad_diagnostic_status_text")
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Mode bloc : ${if (adDiagnostic.isTestUnit) "Test Debug" else "Production Release"} · Bloc : ${adDiagnostic.adUnitId}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "UMP : ${adDiagnostic.umpStatus} · canRequestAds=${adDiagnostic.canRequestAds} · SDK init=${adDiagnostic.isMobileAdsInitialized} · Classification=${adDiagnostic.maxAdContentRating}/${adDiagnostic.ageTreatment}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (adDiagnostic.measuredWidthPx > 0 || adDiagnostic.requestedSizeLabel.isNotBlank()) {
+                Text(
+                    text = "Dimensions : ${adDiagnostic.measuredWidthPx}x${adDiagnostic.measuredHeightPx}px (${adDiagnostic.requestedSizeLabel.ifBlank { "en attente" }}) · Tentatives : ${adDiagnostic.loadAttemptCount}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (!adDiagnostic.hideReason.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Raison du masquage : ${adDiagnostic.hideReason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            if (adDiagnostic.lastErrorCode != null || !adDiagnostic.lastErrorMessage.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                HorizontalDivider(color = glow.cardBorder)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = buildString {
+                        if (adDiagnostic.lastErrorCode != null) {
+                            append("Erreur AdMob code=${adDiagnostic.lastErrorCode}")
+                            adDiagnostic.lastErrorLabel?.let { append(" ($it)") }
+                        }
+                        adDiagnostic.lastErrorDomain?.takeIf { it.isNotBlank() }?.let {
+                            if (isNotEmpty()) append(" · ")
+                            append("domaine=$it")
+                        }
+                        adDiagnostic.lastErrorMessage?.takeIf { it.isNotBlank() }?.let {
+                            if (isNotEmpty()) append(" · ")
+                            append("message=$it")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.testTag("ad_diagnostic_error_text")
+                )
+            }
+            if (!adDiagnostic.lastResponseInfo.isNullOrBlank()) {
+                Text(
+                    text = "Réponse SDK : ${adDiagnostic.lastResponseInfo}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (adDiagnostic.adapterSummary.isNotBlank()) {
+                Text(
+                    text = "Adaptateurs : ${adDiagnostic.adapterSummary}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onRetryAdDiagnostic,
+                enabled = isOnline,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("ad_diagnostic_retry_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = null,
+                    tint = glow.neonAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Relancer le diagnostic / chargement pub")
             }
         }
     }

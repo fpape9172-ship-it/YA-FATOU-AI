@@ -9,7 +9,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
+import com.example.core.AdBannerDiagnosticStatus
 import com.example.core.AdMobConfig
+import com.example.core.AdMobDiagnosticState
 import com.example.data.YaFatouAiService
 import com.example.model.SchoolLevel
 import com.example.model.UserProfile
@@ -18,9 +20,12 @@ import com.example.ui.ROUTE_PROFILE
 import com.example.ui.ROUTE_TOOLS
 import com.example.ui.screens.ProfileAndSettingsScreen
 import com.example.ui.theme.YaFatouAiTheme
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,6 +38,16 @@ class AdMobIntegrationTest {
 
     @get:Rule
     val composeTestRule = createComposeRule()
+
+    @Before
+    fun setUp() {
+        AdMobDiagnosticState.resetForTest()
+    }
+
+    @After
+    fun tearDown() {
+        AdMobDiagnosticState.resetForTest()
+    }
 
     @Test
     fun configuredIdsAndDebugFallbackAreExact() {
@@ -286,5 +301,150 @@ class AdMobIntegrationTest {
             ).value,
             0.01f
         )
+    }
+
+    @Test
+    fun diagnosticDistinguishesMaskedBannerFromUnfilledOrFailedAd() {
+        // 1. Masked because consent is pending
+        val consentHide = AdMobConfig.resolveBannerHideStatus(
+            currentRoute = ROUTE_CHAT,
+            mainRoute = ROUTE_CHAT,
+            isOnline = true,
+            canRequestAds = false,
+            isMobileAdsInitialized = false,
+            isProfileLoadingOrError = false,
+            isMessagesLoadingOrError = false,
+            isChatBusyOrError = false
+        )
+        assertEquals(AdBannerDiagnosticStatus.HIDDEN_CONSENT_PENDING, consentHide?.first)
+
+        // 2. Masked because SDK is not initialized yet
+        val sdkHide = AdMobConfig.resolveBannerHideStatus(
+            currentRoute = ROUTE_CHAT,
+            mainRoute = ROUTE_CHAT,
+            isOnline = true,
+            canRequestAds = true,
+            isMobileAdsInitialized = false,
+            isProfileLoadingOrError = false,
+            isMessagesLoadingOrError = false,
+            isChatBusyOrError = false
+        )
+        assertEquals(AdBannerDiagnosticStatus.HIDDEN_SDK_NOT_INITIALIZED, sdkHide?.first)
+
+        // 3. Eligible to display returns null hide reason
+        assertNull(
+            AdMobConfig.resolveBannerHideStatus(
+                currentRoute = ROUTE_CHAT,
+                mainRoute = ROUTE_CHAT,
+                isOnline = true,
+                canRequestAds = true,
+                isMobileAdsInitialized = true,
+                isProfileLoadingOrError = false,
+                isMessagesLoadingOrError = false,
+                isChatBusyOrError = false
+            )
+        )
+
+        // 4. Error code mapping & state transitions
+        assertEquals("ERROR_CODE_NO_FILL", AdMobConfig.mapAdLoadErrorCodeLabel(3))
+        assertEquals("ERROR_CODE_NETWORK_ERROR", AdMobConfig.mapAdLoadErrorCodeLabel(2))
+        assertEquals("ERROR_CODE_INTERNAL_ERROR", AdMobConfig.mapAdLoadErrorCodeLabel(0))
+        assertTrue(AdMobConfig.isTransientAdLoadError(2))
+        assertFalse(AdMobConfig.isTransientAdLoadError(3))
+
+        AdMobDiagnosticState.recordGatingState(
+            hideStatus = consentHide?.first,
+            hideReason = consentHide?.second,
+            isOnline = true,
+            canRequestAds = false,
+            isMobileAdsInitialized = false,
+            isBannerVisible = false,
+            shouldMountAdView = false
+        )
+        assertTrue(AdMobDiagnosticState.getSnapshot().isMaskedByAppRule)
+
+        AdMobDiagnosticState.recordGatingState(
+            hideStatus = null,
+            hideReason = null,
+            isOnline = true,
+            canRequestAds = true,
+            isMobileAdsInitialized = true,
+            isBannerVisible = true,
+            shouldMountAdView = true
+        )
+        AdMobDiagnosticState.recordLoadRequested(
+            adUnitId = AdMobConfig.RELEASE_BANNER_AD_UNIT_ID,
+            isTestUnit = false,
+            attemptNumber = 1,
+            widthPx = 1080,
+            heightPx = 180,
+            sizeLabel = "360x60dp"
+        )
+        assertEquals(AdBannerDiagnosticStatus.LOADING_AD, AdMobDiagnosticState.getSnapshot().status)
+        assertFalse(AdMobDiagnosticState.getSnapshot().isMaskedByAppRule)
+
+        AdMobDiagnosticState.recordAdFailed(
+            adUnitId = AdMobConfig.RELEASE_BANNER_AD_UNIT_ID,
+            isTestUnit = false,
+            errorCode = 3,
+            errorDomain = "com.google.android.gms.ads",
+            errorMessage = "No fill.",
+            responseInfoSummary = "ResponseInfo(null)"
+        )
+        val failedSnap = AdMobDiagnosticState.getSnapshot()
+        assertEquals(AdBannerDiagnosticStatus.AD_FAILED, failedSnap.status)
+        assertFalse(failedSnap.isMaskedByAppRule)
+        assertEquals(3, failedSnap.lastErrorCode)
+        assertEquals("ERROR_CODE_NO_FILL", failedSnap.lastErrorLabel)
+
+        AdMobDiagnosticState.recordAdLoaded(
+            adUnitId = AdMobConfig.RELEASE_BANNER_AD_UNIT_ID,
+            isTestUnit = false,
+            widthPx = 1080,
+            heightPx = 180,
+            sizeLabel = "360x60dp",
+            responseId = "resp_123",
+            mediationAdapter = "com.google.ads.mediation.admob.AdMobAdapter",
+            responseInfoSummary = "resp_123"
+        )
+        val loadedSnap = AdMobDiagnosticState.getSnapshot()
+        assertEquals(AdBannerDiagnosticStatus.AD_RECEIVED, loadedSnap.status)
+        assertEquals("resp_123", loadedSnap.responseId)
+    }
+
+    @Test
+    fun profileScreenDisplaysAdMobDiagnosticCardAndRetryButton() {
+        AdMobDiagnosticState.recordAdFailed(
+            adUnitId = AdMobConfig.RELEASE_BANNER_AD_UNIT_ID,
+            isTestUnit = false,
+            errorCode = 3,
+            errorDomain = "com.google.android.gms.ads",
+            errorMessage = "No fill.",
+            responseInfoSummary = "ResponseInfo(id=none)"
+        )
+        var retried = false
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ProfileAndSettingsScreen(
+                    profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
+                    isOnline = true,
+                    aiService = YaFatouAiService(),
+                    onRetryAdDiagnostic = { retried = true },
+                    onSavePreferences = { _, _, _, _, _, _, _ -> }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("ad_diagnostic_status_text")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ad_diagnostic_error_text")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("ad_diagnostic_retry_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue(retried)
     }
 }

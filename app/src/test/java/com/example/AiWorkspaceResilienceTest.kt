@@ -25,10 +25,12 @@ import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
 import com.example.data.isTransientFirebaseAiFailure
+import com.example.data.isTruncatedOrMalformedJsonFailure
 import com.example.data.mapAppCheckProbeFailure
 import com.example.data.mapFirebaseAiException
 import com.example.data.shouldTryNextFallbackModel
 import com.example.data.validateLocalAppCheckConfig
+import java.io.EOFException
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -974,5 +976,86 @@ class AiWorkspaceResilienceTest {
         )
         assertTrue(throttleErr.message.contains("Avant l'échange Firebase (throttling client RetryManager)"))
         assertEquals(429, throttleErr.httpStatus)
+    }
+
+    @Test
+    fun truncatedJsonStreamErrorsDoNotFabricateHttp500AndFailOverSafely() = runTest {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true
+        )
+
+        // 1. Simulated firebase-ai 18.1.0 UnknownException wrapping JsonDecodingException from truncated HTTP 200 SSE stream
+        val jsonCause = RuntimeException("JsonDecodingException: Expected end of the object '}', but had EOF instead.")
+        val wrappedSseError = IllegalStateException("Something unexpected happened.", jsonCause)
+        assertTrue(isTruncatedOrMalformedJsonFailure(wrappedSseError))
+        assertTrue(isTransientFirebaseAiFailure(wrappedSseError))
+        assertTrue(shouldTryNextFallbackModel(wrappedSseError))
+
+        val mappedSse = mapFirebaseAiException(
+            wrappedSseError,
+            releaseState,
+            modelName = "gemini-3.5-flash-lite"
+        )
+        assertEquals(GeminiErrorCode.SERVER_ERROR.code, mappedSse.code)
+        assertEquals("Must not fabricate HTTP 500 when no HTTP status was returned", 0, mappedSse.httpStatus)
+        assertTrue(mappedSse.message.contains("JSON tronquée"))
+        assertTrue(mappedSse.message.contains("sans code HTTP serveur"))
+        assertTrue(mappedSse.message.contains("Réessayer"))
+        assertFalse("Formatted UI error must not show fabricated HTTP 500", AiWorkspaceViewModel.formatAiError(mappedSse, "fallback").contains("HTTP 500"))
+
+        // 2. Real EOFException in stream cause chain is also classified as truncated response
+        val eofWrapped = RuntimeException("Something unexpected happened.", EOFException("Unexpected end of stream"))
+        assertTrue(isTruncatedOrMalformedJsonFailure(eofWrapped))
+        assertEquals(0, mapFirebaseAiException(eofWrapped, releaseState, modelName = "gemini-3.5-flash-lite").httpStatus)
+
+        // 3. ServerException with non-200 HTTP 500 AND truncated JSON preserves real HTTP 500 and allows failover
+        val server500Truncated = newServerException(
+            "Unexpected Response:\n{\"error\":{\"code\":500,\"message\":\"cut\" JsonDecodingException: Expected end of the object '}'"
+        )
+        assertTrue(isTruncatedOrMalformedJsonFailure(server500Truncated))
+        assertTrue(shouldTryNextFallbackModel(server500Truncated))
+        val mapped500Truncated = mapFirebaseAiException(server500Truncated, releaseState, modelName = "gemini-3.5-flash-lite")
+        assertEquals(GeminiErrorCode.SERVER_ERROR.code, mapped500Truncated.code)
+        assertEquals(500, mapped500Truncated.httpStatus)
+        assertTrue(mapped500Truncated.message.contains("interrompue ou incomplète (HTTP 500)"))
+
+        // 4. App Check / HTTP 403 error mentioning JsonDecodingException must NEVER be retried or fail over
+        val appCheck403Json = newServerException(
+            "HTTP 403 App Check token rejected: JsonDecodingException: Expected end of the object '}'"
+        )
+        assertFalse(isTruncatedOrMalformedJsonFailure(appCheck403Json))
+        assertFalse(shouldTryNextFallbackModel(appCheck403Json))
+
+        // 5. Generic unknown exception without HTTP status must NOT fabricate HTTP 500
+        val genericUnknown = mapFirebaseAiException(IllegalStateException("boom"), releaseState, modelName = "gemini-3.5-flash-lite")
+        assertEquals(GeminiErrorCode.SERVER_ERROR.code, genericUnknown.code)
+        assertEquals(0, genericUnknown.httpStatus)
+        assertFalse(genericUnknown.message.contains("HTTP 500"))
+
+        // 6. Plain HTTP 500 remains accurately classified as HTTP 500 without changing existing semantics
+        val plain500 = mapFirebaseAiException(newServerException("HTTP 500 internal server error"), releaseState)
+        assertEquals(GeminiErrorCode.SERVER_ERROR.code, plain500.code)
+        assertEquals(500, plain500.httpStatus)
+
+        // 7. Bounded single-pass failover succeeds when gemini-3.5-flash-lite hits truncated JSON and gemini-4-hydrogen answers OK
+        AppCheckDiagnosticState.resetForTest(releaseState)
+        val tried = mutableListOf<String>()
+        val failoverService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String {
+                tried += modelName
+                if (modelName == GeminiDirectDefaults.FALLBACK_MODEL) {
+                    throw IllegalStateException("Something unexpected happened.", EOFException("Truncated SSE chunk"))
+                }
+                return "OK"
+            }
+        }
+        val res = failoverService.checkConnection()
+        assertTrue("Expected Ready via fallback after truncated JSON, got $res", res is GeminiHealthResult.Ready)
+        assertEquals(listOf(GeminiDirectDefaults.FALLBACK_MODEL, GeminiDirectDefaults.PRIMARY_MODEL), tried)
     }
 }

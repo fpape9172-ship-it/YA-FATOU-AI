@@ -37,6 +37,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.EOFException
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -77,6 +78,16 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "rate limit",
     "too many requests",
     "deadline exceeded"
+)
+private val TRUNCATED_JSON_PHRASES = listOf(
+    "expected end of the object",
+    "expected start of the object",
+    "unexpected end of input",
+    "but had 'eof'",
+    "but had eof",
+    "jsondecodingexception",
+    "unexpected json token",
+    "unexpected response:"
 )
 
 private val DEFAULT_SYSTEM_INSTRUCTION = listOf(
@@ -153,6 +164,42 @@ internal fun isModelOnlyNotFoundFailure(e: Throwable): Boolean {
 }
 
 /**
+ * Detects truncated or malformed JSON responses (e.g. SSE chunk cut off mid-object in
+ * firebase-ai 18.1.0 decodeToFlow, or non-200 error body failing GRpcErrorResponse decoding).
+ * App Check, authentication, and HTTP 400/401/403 failures are strictly excluded.
+ */
+internal fun isTruncatedOrMalformedJsonFailure(e: Throwable): Boolean {
+    val visited = mutableSetOf<Throwable>()
+    var current: Throwable? = e
+    var depth = 0
+    var matchedTruncated = false
+    while (current != null && depth < 5 && visited.add(current)) {
+        val lowerMsg = current.message.orEmpty().lowercase()
+        if (
+            "app check" in lowerMsg ||
+            "appcheck" in lowerMsg ||
+            "attestation" in lowerMsg ||
+            "unauthenticated" in lowerMsg ||
+            NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lowerMsg)
+        ) {
+            return false
+        }
+        val simpleName = current::class.java.simpleName
+        if (
+            current is EOFException ||
+            "JsonDecodingException" in simpleName ||
+            "SerializationException" in simpleName ||
+            TRUNCATED_JSON_PHRASES.any { phrase -> phrase in lowerMsg }
+        ) {
+            matchedTruncated = true
+        }
+        current = current.cause
+        depth++
+    }
+    return matchedTruncated
+}
+
+/**
  * Determines whether a Firebase AI Logic exception warrants transient model failover.
  * App Check / HTTP 400 / 401 / 403 / CancellationException must never fail over.
  */
@@ -163,7 +210,11 @@ internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
     if (e is GeminiApiException) {
         return e.code == GeminiErrorCode.QUOTA_EXCEEDED.code ||
             e.code == GeminiErrorCode.UPSTREAM_TIMEOUT.code ||
-            e.httpStatus == 429 || e.httpStatus == 503 || e.httpStatus == 504
+            e.httpStatus == 429 || e.httpStatus == 503 || e.httpStatus == 504 ||
+            isTruncatedOrMalformedJsonFailure(e)
+    }
+    if (isTruncatedOrMalformedJsonFailure(e)) {
+        return true
     }
     if (e is ServerException) {
         val message = e.message.orEmpty().lowercase()
@@ -625,6 +676,38 @@ internal fun mapFirebaseAiException(
                 cause = e
             )
         }
+        isTruncatedOrMalformedJsonFailure(e) -> {
+            val realStatus = serverStatus ?: 0
+            val diag = formatDiagnosticContext(
+                appCheckState = appCheckState,
+                modelName = modelName,
+                endpoint = effectiveEndpoint,
+                httpStatus = realStatus,
+                step = "Lecture du flux Firebase AI Logic / Gemini"
+            )
+            runCatching {
+                Log.e(
+                    TAG,
+                    "Truncated/malformed JSON from Firebase AI Logic " +
+                        "(model=${modelName ?: "unknown"}, endpoint=$effectiveEndpoint, " +
+                        "provider=${appCheckState.providerName}, http=$realStatus, " +
+                        "cause=${e::class.java.simpleName}) " +
+                        formatSanitizedDiagnosticDetail(e, raw),
+                    e
+                )
+            }
+            val headline = if (realStatus > 0) {
+                "Réponse serveur Firebase AI Logic / Gemini interrompue ou incomplète (HTTP $realStatus). Touchez Réessayer dans quelques instants."
+            } else {
+                "Flux de réponse Gemini interrompu ou incomplet (réponse JSON tronquée, sans code HTTP serveur). Vérifiez votre connexion puis touchez Réessayer."
+            }
+            GeminiApiException(
+                code = GeminiErrorCode.SERVER_ERROR.code,
+                httpStatus = realStatus,
+                message = "$headline $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                cause = e
+            )
+        }
         serverStatus != null || "internal" in lower || "bad gateway" in lower || "service unavailable" in lower -> {
             val code = serverStatus ?: 500
             val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, code)
@@ -642,11 +725,11 @@ internal fun mapFirebaseAiException(
                 cause = e
             )
         else -> {
-            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 500)
+            val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, 0)
             GeminiApiException(
                 code = GeminiErrorCode.SERVER_ERROR.code,
-                httpStatus = 500,
-                message = "Erreur Firebase AI Logic inattendue (HTTP 500). $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
+                httpStatus = 0,
+                message = "Erreur Firebase AI Logic inattendue (sans code HTTP serveur). $diag Détail : ${formatSanitizedDiagnosticDetail(e, raw)}",
                 cause = e
             )
         }

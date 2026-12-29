@@ -47,8 +47,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -128,6 +130,7 @@ fun YaFatouAppShell(
     aiViewModel: AiWorkspaceViewModel,
     aiService: YaFatouAiService,
     adMobManager: AdMobManager? = null,
+    onRetryAdConsent: (String?) -> Unit = {},
     onOpenAdPrivacyOptions: () -> Unit = {},
     onThemeChanged: (AppThemeMode) -> Unit
 ) {
@@ -176,6 +179,19 @@ fun YaFatouAppShell(
     LaunchedEffect(profile.themeMode) {
         val mode = AppThemeMode.entries.firstOrNull { it.name == profile.themeMode }
         if (mode != null) onThemeChanged(mode)
+    }
+
+    var wasOnlineForAdRetry by remember { mutableStateOf(isOnline) }
+    LaunchedEffect(isOnline, adConsentState.canRequestAds, adConsentState.isMobileAdsInitialized) {
+        val recoveredOnline = !wasOnlineForAdRetry && isOnline
+        wasOnlineForAdRetry = isOnline
+        if (isOnline && profileUiState !is UiState.Loading) {
+            val needsInitRetry = adConsentState.canRequestAds && !adConsentState.isMobileAdsInitialized
+            val needsConsentRetry = recoveredOnline && !adConsentState.canRequestAds
+            if (needsInitRetry || needsConsentRetry) {
+                onRetryAdConsent((profileUiState as? UiState.Success)?.data?.schoolLevel)
+            }
+        }
     }
 
     LaunchedEffect(statusBanner) {
@@ -366,9 +382,26 @@ fun YaFatouAppShell(
                         isOnline &&
                         adConsentState.canRequestAds &&
                         adConsentState.isMobileAdsInitialized
+                    LaunchedEffect(
+                        currentRoute,
+                        shouldMountAdView,
+                        isBannerVisible,
+                        isOnline,
+                        adConsentState.canRequestAds,
+                        adConsentState.isMobileAdsInitialized,
+                        adConsentState.lastErrorMessage
+                    ) {
+                        if (currentRoute == ROUTE_CHAT && !shouldMountAdView) {
+                            android.util.Log.i(
+                                AdMobManager.TAG,
+                                "Banner gated (online=$isOnline, canRequestAds=${adConsentState.canRequestAds}, sdkInit=${adConsentState.isMobileAdsInitialized}, lastError=${adConsentState.lastErrorMessage ?: "none"})."
+                            )
+                        }
+                    }
                     AdMobAdaptiveBanner(
                         shouldMountAdView = shouldMountAdView,
-                        isBannerVisible = isBannerVisible
+                        isBannerVisible = isBannerVisible,
+                        isOnline = isOnline
                     )
 
                     ConnectionStatusBanner(

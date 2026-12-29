@@ -330,19 +330,13 @@ fun FormattedAiText(
                         val fenceTag = if (hasLangTag) firstLine else ""
                         val fenceBody = if (hasLangTag) trimmed.substringAfter('\n') else trimmed
                         if (MathTypographyFormatter.isMathOnlyFence(fenceTag, fenceBody)) {
-                            val formattedMath = buildCleanAiAnnotatedString(
-                                raw = fenceBody,
+                            RenderMathRichBlock(
+                                blockText = fenceBody,
                                 headingColor = glow.neonAccent,
                                 inlineCodeBg = glow.codeBackground,
-                                inlineCodeColor = Color(0xFFD1FAE5)
+                                inlineCodeColor = Color(0xFFD1FAE5),
+                                forceDisplayLines = true
                             )
-                            if (formattedMath.isNotBlank()) {
-                                Text(
-                                    text = formattedMath,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
                         } else {
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -369,19 +363,271 @@ fun FormattedAiText(
                             }
                         }
                     } else {
-                        val formatted = buildCleanAiAnnotatedString(
-                            raw = trimmed,
+                        RenderMathRichBlock(
+                            blockText = trimmed,
                             headingColor = glow.neonAccent,
                             inlineCodeBg = glow.codeBackground,
-                            inlineCodeColor = Color(0xFFD1FAE5)
+                            inlineCodeColor = Color(0xFFD1FAE5),
+                            forceDisplayLines = false
                         )
-                        if (formatted.isNotBlank()) {
-                            Text(
-                                text = formatted,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private val DISPLAY_DOLLAR_BLOCK = Regex("\\$\\$([\\s\\S]+?)\\$\\$")
+
+@Composable
+private fun RenderMathRichBlock(
+    blockText: String,
+    headingColor: Color,
+    inlineCodeBg: Color,
+    inlineCodeColor: Color,
+    forceDisplayLines: Boolean
+) {
+    // Split out multi-line $$...$$ display math blocks first
+    var cursor = 0
+    val matches = DISPLAY_DOLLAR_BLOCK.findAll(blockText).toList()
+    if (matches.isEmpty()) {
+        RenderMathLines(
+            text = blockText,
+            headingColor = headingColor,
+            inlineCodeBg = inlineCodeBg,
+            inlineCodeColor = inlineCodeColor,
+            forceDisplayLines = forceDisplayLines
+        )
+        return
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (match in matches) {
+            if (match.range.first > cursor) {
+                val before = blockText.substring(cursor, match.range.first).trim()
+                if (before.isNotEmpty()) {
+                    RenderMathLines(
+                        text = before,
+                        headingColor = headingColor,
+                        inlineCodeBg = inlineCodeBg,
+                        inlineCodeColor = inlineCodeColor,
+                        forceDisplayLines = forceDisplayLines
+                    )
+                }
+            }
+            val innerFormula = match.groupValues[1].trim()
+            if (innerFormula.isNotEmpty()) {
+                MathFormulaView(
+                    expression = innerFormula,
+                    textStyle = MaterialTheme.typography.bodyLarge,
+                    textColor = MaterialTheme.colorScheme.onSurface,
+                    accentColor = headingColor,
+                    isDisplayBlock = true
+                )
+            }
+            cursor = match.range.last + 1
+        }
+        if (cursor < blockText.length) {
+            val after = blockText.substring(cursor).trim()
+            if (after.isNotEmpty()) {
+                RenderMathLines(
+                    text = after,
+                    headingColor = headingColor,
+                    inlineCodeBg = inlineCodeBg,
+                    inlineCodeColor = inlineCodeColor,
+                    forceDisplayLines = forceDisplayLines
+                )
+            }
+        }
+    }
+}
+
+private sealed interface MathBlockItem {
+    data class Prose(val text: String) : MathBlockItem
+    data class DisplayFormula(val expression: String) : MathBlockItem
+    data class InlineFormula(val expression: String) : MathBlockItem
+    data class StepWithFormula(val stepLabel: String, val expression: String, val isDisplay: Boolean) : MathBlockItem
+}
+
+private fun requiresVerticalMathAst(line: String): Boolean =
+    MathFormulaParser.containsRichVisualMath(line) &&
+        (line.contains("\\frac") ||
+            line.contains("\\dfrac") ||
+            line.contains("\\tfrac") ||
+            line.contains("\\sqrt") ||
+            line.contains("sqrt(") ||
+            line.contains("racine(") ||
+            line.contains('√') ||
+            line.contains('/'))
+
+private fun buildMathBlockItems(
+    lines: List<String>,
+    forceDisplayLines: Boolean
+): List<MathBlockItem> {
+    val items = mutableListOf<MathBlockItem>()
+    val proseBuffer = mutableListOf<String>()
+
+    fun flushProse() {
+        if (proseBuffer.isNotEmpty()) {
+            items += MathBlockItem.Prose(proseBuffer.joinToString("\n"))
+            proseBuffer.clear()
+        }
+    }
+
+    for (rawLine in lines) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) {
+            flushProse()
+            continue
+        }
+        if (MARKDOWN_RULE_LINE.matches(trimmed)) {
+            continue
+        }
+
+        val unwrappedDollar = if (trimmed.startsWith("$") && trimmed.endsWith("$") && trimmed.length > 2 && !trimmed.startsWith("$$")) {
+            trimmed.substring(1, trimmed.length - 1).trim()
+        } else {
+            trimmed
+        }
+
+        val isMathBlockLine = !trimmed.contains('`') &&
+            !MARKDOWN_HEADING_LINE.matches(trimmed) &&
+            (forceDisplayLines || isDisplayEquationLine(unwrappedDollar))
+
+        when {
+            isMathBlockLine && requiresVerticalMathAst(unwrappedDollar) -> {
+                flushProse()
+                items += MathBlockItem.DisplayFormula(unwrappedDollar)
+            }
+            isMathBlockLine -> {
+                // Keep plain algebraic lines inside ```math``` as a single Text node
+                flushProse()
+                items += MathBlockItem.Prose(unwrappedDollar)
+            }
+            !trimmed.contains('`') &&
+                !MARKDOWN_HEADING_LINE.matches(trimmed) &&
+                requiresVerticalMathAst(trimmed) -> {
+                flushProse()
+                val cleanedInline = trimmed
+                    .replace(Regex("^[-*+]\\s+"), "• ")
+                    .replace("**", "")
+                    .replace("$", "")
+                val stepMatch = MATH_STEP_PREFIX_LINE.matchEntire(cleanedInline)
+                if (stepMatch != null) {
+                    val remainder = stepMatch.groupValues[2].trim()
+                    if (remainder.isNotEmpty()) {
+                        items += MathBlockItem.StepWithFormula(
+                            stepLabel = stepMatch.groupValues[1],
+                            expression = remainder,
+                            isDisplay = isDisplayEquationLine(remainder)
+                        )
+                    } else {
+                        items += MathBlockItem.Prose(rawLine)
+                    }
+                } else {
+                    items += MathBlockItem.InlineFormula(cleanedInline)
+                }
+            }
+            else -> {
+                proseBuffer += rawLine
+            }
+        }
+    }
+    flushProse()
+    return items
+}
+
+@Composable
+private fun ProseTextBlock(
+    rawText: String,
+    headingColor: Color,
+    inlineCodeBg: Color,
+    inlineCodeColor: Color
+) {
+    val formatted = buildCleanAiAnnotatedString(
+        raw = rawText,
+        headingColor = headingColor,
+        inlineCodeBg = inlineCodeBg,
+        inlineCodeColor = inlineCodeColor
+    )
+    if (formatted.isNotBlank()) {
+        Text(
+            text = formatted,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun RenderMathLines(
+    text: String,
+    headingColor: Color,
+    inlineCodeBg: Color,
+    inlineCodeColor: Color,
+    forceDisplayLines: Boolean
+) {
+    val lines = text.lines()
+    val hasVisualLine = forceDisplayLines || lines.any { line ->
+        val t = line.trim()
+        !t.contains('`') &&
+            (isDisplayEquationLine(t) || MathFormulaParser.containsRichVisualMath(t))
+    }
+
+    if (!hasVisualLine) {
+        ProseTextBlock(
+            rawText = text,
+            headingColor = headingColor,
+            inlineCodeBg = inlineCodeBg,
+            inlineCodeColor = inlineCodeColor
+        )
+        return
+    }
+
+    val items = buildMathBlockItems(lines, forceDisplayLines)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (item in items) {
+            when (item) {
+                is MathBlockItem.Prose -> {
+                    ProseTextBlock(
+                        rawText = item.text,
+                        headingColor = headingColor,
+                        inlineCodeBg = inlineCodeBg,
+                        inlineCodeColor = inlineCodeColor
+                    )
+                }
+                is MathBlockItem.DisplayFormula -> {
+                    MathFormulaView(
+                        expression = item.expression,
+                        textStyle = MaterialTheme.typography.bodyLarge,
+                        textColor = MaterialTheme.colorScheme.onSurface,
+                        accentColor = headingColor,
+                        isDisplayBlock = true
+                    )
+                }
+                is MathBlockItem.InlineFormula -> {
+                    MathFormulaView(
+                        expression = item.expression,
+                        textStyle = MaterialTheme.typography.bodyLarge,
+                        textColor = MaterialTheme.colorScheme.onSurface,
+                        accentColor = headingColor,
+                        isDisplayBlock = false
+                    )
+                }
+                is MathBlockItem.StepWithFormula -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = item.stepLabel,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold),
+                            color = headingColor
+                        )
+                        MathFormulaView(
+                            expression = item.expression,
+                            textStyle = MaterialTheme.typography.bodyLarge,
+                            textColor = MaterialTheme.colorScheme.onSurface,
+                            accentColor = headingColor,
+                            isDisplayBlock = item.isDisplay
+                        )
                     }
                 }
             }

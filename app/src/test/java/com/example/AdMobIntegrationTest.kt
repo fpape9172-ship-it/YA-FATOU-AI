@@ -227,4 +227,64 @@ class AdMobIntegrationTest {
         composeTestRule.onNodeWithText("sans publicité", substring = true, ignoreCase = true)
             .assertDoesNotExist()
     }
+
+    @Test
+    fun adaptiveBannerHeightHelpersAlwaysReservePositiveSize() {
+        // Explicit pixel height from AdSize.getHeightInPixels
+        assertEquals(
+            180,
+            com.example.ui.components.resolveAdaptiveBannerHeightPx(
+                heightInPixels = 180,
+                heightInDp = 60,
+                density = 3f
+            )
+        )
+        assertEquals(
+            60f,
+            com.example.ui.components.resolveAdaptiveBannerHeightDp(
+                heightInPixels = 180,
+                heightInDp = 60,
+                density = 3f
+            ).value,
+            0.01f
+        )
+
+        // Fallback when SDK returns 0px before layout
+        assertEquals(
+            150,
+            com.example.ui.components.resolveAdaptiveBannerHeightPx(
+                heightInPixels = 0,
+                heightInDp = 50,
+                density = 3f
+            )
+        )
+        assertEquals(
+            50f,
+            com.example.ui.components.resolveAdaptiveBannerHeightDp(
+                heightInPixels = 0,
+                heightInDp = 50,
+                density = 3f
+            ).value,
+            0.01f
+        )
+
+        // Defensive fallback when both pixel and dp heights are 0/negative
+        assertEquals(
+            120,
+            com.example.ui.components.resolveAdaptiveBannerHeightPx(
+                heightInPixels = 0,
+                heightInDp = -1,
+                density = 2f
+            )
+        )
+        assertEquals(
+            60f,
+            com.example.ui.components.resolveAdaptiveBannerHeightDp(
+                heightInPixels = 0,
+                heightInDp = -1,
+                density = 2f
+            ).value,
+            0.01f
+        )
+    }
 }

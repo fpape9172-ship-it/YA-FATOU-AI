@@ -57,6 +57,12 @@ class MainActivity : ComponentActivity() {
                         schoolLevelName = schoolLevelName
                     )
                 },
+                onRetryAdConsent = { schoolLevelName ->
+                    adMobManager.retryConsentIfNeeded(
+                        activity = this@MainActivity,
+                        schoolLevelName = schoolLevelName
+                    )
+                },
                 onShowAdPrivacyOptions = { onDone ->
                     adMobManager.showPrivacyOptionsForm(
                         activity = this@MainActivity,
@@ -72,6 +78,7 @@ class MainActivity : ComponentActivity() {
 fun YaFatouRootApp(
     adMobManager: AdMobManager? = null,
     onRequestAdConsent: (String?) -> Unit = {},
+    onRetryAdConsent: (String?) -> Unit = {},
     onShowAdPrivacyOptions: ((String?) -> Unit) -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -145,6 +152,7 @@ fun YaFatouRootApp(
                 aiViewModel = aiViewModel,
                 aiService = aiService,
                 adMobManager = resolvedAdMobManager,
+                onRetryAdConsent = onRetryAdConsent,
                 onOpenAdPrivacyOptions = { onShowAdPrivacyOptions {} },
                 onThemeChanged = { activeTheme = it }
             )

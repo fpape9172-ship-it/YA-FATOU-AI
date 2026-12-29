@@ -107,6 +107,7 @@ class AdMobManager(context: Context) {
     private val appContext = context.applicationContext
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mobileAdsInitStarted = AtomicBoolean(false)
+    private val consentRequestInFlight = AtomicBoolean(false)
 
     private val _state = MutableStateFlow(
         AdConsentUiState(
@@ -133,6 +134,7 @@ class AdMobManager(context: Context) {
                 .setAgeRestrictedTreatment(treatment)
                 .build()
             MobileAds.setRequestConfiguration(requestConfig)
+            Log.i(TAG, "Applied RequestConfiguration (maxRating=G, ageTreatment=$treatment, isUnderAge=$isUnderAgeProfile).")
         }.onFailure { err ->
             Log.w(TAG, "Unable to apply AdMob RequestConfiguration: ${err.localizedMessage}")
         }
@@ -146,12 +148,18 @@ class AdMobManager(context: Context) {
         activity: Activity,
         schoolLevelName: String? = null
     ) {
+        if (!consentRequestInFlight.compareAndSet(false, true)) {
+            Log.i(TAG, "Consent request already in flight; skipping duplicate call.")
+            return
+        }
+
         val isUnderAgeProfile = schoolLevelName != null && AdMobConfig.isUnderAgeSchoolLevel(schoolLevelName)
         applyMinorSafeRequestConfiguration(schoolLevelName)
 
         val info = runCatching {
             UserMessagingPlatform.getConsentInformation(appContext)
         }.onFailure { err ->
+            consentRequestInFlight.set(false)
             Log.w(TAG, "UMP unavailable: ${err.localizedMessage}")
             _state.update {
                 it.copy(
@@ -162,6 +170,10 @@ class AdMobManager(context: Context) {
         }.getOrNull() ?: return
 
         consentInformation = info
+        Log.i(
+            TAG,
+            "Starting UMP consent update (testUnit=${BuildConfig.DEBUG}, cachedCanRequest=${safeCanRequestAds(info)}, status=${safeConsentStatus(info)}, formAvailable=${safeFormAvailable(info)})."
+        )
 
         val params = ConsentRequestParameters.Builder()
             .setTagForUnderAgeOfConsent(isUnderAgeProfile)
@@ -172,8 +184,17 @@ class AdMobManager(context: Context) {
                 activity,
                 params,
                 {
-                    if (activity.isFinishing || activity.isDestroyed) return@requestConsentInfoUpdate
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        consentRequestInFlight.set(false)
+                        Log.i(TAG, "Activity finishing/destroyed before showing UMP form.")
+                        return@requestConsentInfoUpdate
+                    }
+                    Log.i(
+                        TAG,
+                        "UMP consent update succeeded (canRequest=${safeCanRequestAds(info)}, status=${safeConsentStatus(info)}, formAvailable=${safeFormAvailable(info)})."
+                    )
                     UserMessagingPlatform.loadAndShowConsentFormIfRequired(activity) { formError ->
+                        consentRequestInFlight.set(false)
                         if (formError != null) {
                             Log.w(TAG, "UMP consent form error (${formError.errorCode}): ${formError.message}")
                         }
@@ -181,19 +202,40 @@ class AdMobManager(context: Context) {
                     }
                 },
                 { requestError ->
+                    consentRequestInFlight.set(false)
                     Log.w(TAG, "UMP consent update error (${requestError.errorCode}): ${requestError.message}")
                     syncConsentStateAndInitIfAllowed(info, requestError.message)
                 }
             )
         }.onFailure { err ->
+            consentRequestInFlight.set(false)
             Log.w(TAG, "UMP requestConsentInfoUpdate failed: ${err.localizedMessage}")
             syncConsentStateAndInitIfAllowed(info, err.localizedMessage)
         }
 
         // If a valid prior consent decision is already cached on device, start initializing right away.
-        if (runCatching { info.canRequestAds() }.getOrDefault(false)) {
+        if (safeCanRequestAds(info)) {
             syncConsentStateAndInitIfAllowed(info, null)
         }
+    }
+
+    /**
+     * Retries UMP consent update or Mobile Ads initialization after connectivity recovery if ads
+     * are not yet permitted or initialized. Safe to call repeatedly; no-op once ready or in flight.
+     */
+    fun retryConsentIfNeeded(
+        activity: Activity,
+        schoolLevelName: String? = null
+    ) {
+        val current = _state.value
+        if (current.canRequestAds && current.isMobileAdsInitialized) return
+        if (current.canRequestAds && !current.isMobileAdsInitialized) {
+            Log.i(TAG, "Retrying Mobile Ads initialization (consent already granted).")
+            initializeMobileAdsOnce()
+            return
+        }
+        Log.i(TAG, "Retrying UMP consent update after connectivity/state recovery (lastError=${current.lastErrorMessage}).")
+        requestConsentAndInitialize(activity = activity, schoolLevelName = schoolLevelName)
     }
 
     /**
@@ -227,11 +269,16 @@ class AdMobManager(context: Context) {
         info: ConsentInformation,
         errorMessage: String?
     ) {
-        val canRequest = runCatching { info.canRequestAds() }.getOrDefault(false)
+        val canRequest = safeCanRequestAds(info)
         val privacyRequired = runCatching {
             info.privacyOptionsRequirementStatus ==
                 ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
         }.getOrDefault(false)
+
+        Log.i(
+            TAG,
+            "UMP state synced (canRequestAds=$canRequest, status=${safeConsentStatus(info)}, privacyOptionsRequired=$privacyRequired, error=${errorMessage ?: "none"})."
+        )
 
         _state.update {
             it.copy(
@@ -248,11 +295,15 @@ class AdMobManager(context: Context) {
 
     private fun initializeMobileAdsOnce() {
         if (!mobileAdsInitStarted.compareAndSet(false, true)) return
+        Log.i(TAG, "Initializing Google Mobile Ads asynchronously (testUnit=${BuildConfig.DEBUG})...")
         initScope.launch {
             runCatching {
-                MobileAds.initialize(appContext) {
+                MobileAds.initialize(appContext) { initStatus ->
+                    val adapterSummary = initStatus.adapterStatusMap.entries.joinToString { (name, status) ->
+                        "$name=${status.initializationState}(${status.latency}ms)"
+                    }
                     _state.update { it.copy(isMobileAdsInitialized = true) }
-                    Log.i(TAG, "Google Mobile Ads initialized (testUnit=${BuildConfig.DEBUG}).")
+                    Log.i(TAG, "Google Mobile Ads initialized (testUnit=${BuildConfig.DEBUG}, adapters=[$adapterSummary]).")
                 }
             }.onFailure { err ->
                 mobileAdsInitStarted.set(false)
@@ -267,7 +318,16 @@ class AdMobManager(context: Context) {
         }
     }
 
+    private fun safeCanRequestAds(info: ConsentInformation): Boolean =
+        runCatching { info.canRequestAds() }.getOrDefault(false)
+
+    private fun safeConsentStatus(info: ConsentInformation): String =
+        runCatching { info.consentStatus.toString() }.getOrDefault("UNKNOWN")
+
+    private fun safeFormAvailable(info: ConsentInformation): Boolean =
+        runCatching { info.isConsentFormAvailable }.getOrDefault(false)
+
     companion object {
-        private const val TAG = "YaFatouAdMob"
+        const val TAG = "YaFatouAdMob"
     }
 }

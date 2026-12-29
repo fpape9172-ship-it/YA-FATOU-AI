@@ -24,12 +24,16 @@ import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.describeExceptionClassChain
 import com.example.data.extractAppCheckHttpStatus
+import com.example.data.formatSafeDiagnosticLogFields
 import com.example.data.isAppCheckFailureChain
 import com.example.data.isTransientFirebaseAiFailure
 import com.example.data.isTruncatedOrMalformedJsonFailure
 import com.example.data.mapAppCheckProbeFailure
 import com.example.data.mapFirebaseAiException
+import com.example.data.newAttemptId
+import com.example.data.recordImageGenerationOutcome
 import com.example.data.shouldTryNextFallbackModel
 import com.example.data.validateLocalAppCheckConfig
 import java.io.EOFException
@@ -68,6 +72,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
@@ -294,7 +299,7 @@ class AiWorkspaceResilienceTest {
 
         val quota = mapFirebaseAiException(newQuotaExceeded("Resource exhausted"))
         assertEquals(GeminiErrorCode.QUOTA_EXCEEDED.code, quota.code)
-        assertEquals(429, quota.httpStatus)
+        assertEquals("Keyword-only quota error must not fabricate HTTP 429", 0, quota.httpStatus)
 
         val dns = mapFirebaseAiException(UnknownHostException("offline"))
         assertEquals(GeminiErrorCode.NETWORK_ERROR.code, dns.code)
@@ -884,12 +889,12 @@ class AiWorkspaceResilienceTest {
         assertTrue(exchangeErr.message.contains("Cause backend : App attestation failed."))
         assertTrue(exchangeErr.message.contains("HTTP 403"))
 
-        // 3. RetryManager throttle maps to 429 (not 403)
+        // 3. RetryManager throttle without HTTP status keeps httpStatus=0 (no fake HTTP 429)
         val throttleErr = mapAppCheckProbeFailure(
             RuntimeException("Too many attempts."),
             releaseState
         )
-        assertEquals(429, throttleErr.httpStatus)
+        assertEquals(0, throttleErr.httpStatus)
         assertTrue(throttleErr.message.contains("Limitation locale RetryManager"))
 
         // 4. Disabled Firebase AI Logic API with HTTP 403 classifies as GENAI_CONFIG_NOT_FOUND
@@ -977,7 +982,7 @@ class AiWorkspaceResilienceTest {
             releaseStateWithMeta
         )
         assertTrue(throttleErr.message.contains("Avant l'échange Firebase (throttling client RetryManager)"))
-        assertEquals(429, throttleErr.httpStatus)
+        assertEquals(0, throttleErr.httpStatus)
     }
 
     @Test
@@ -1162,5 +1167,352 @@ class AiWorkspaceResilienceTest {
         assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, enrichedOk.code)
         assertEquals(403, enrichedOk.httpStatus)
         assertTrue(enrichedOk.message.contains("Sonde getLimitedUseAppCheckToken() locale : OK"))
+    }
+
+    @Test
+    fun safeDiagnosticLogsAndContextForwardingPreserveRealStatus() = runTest {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true,
+            firebaseProjectId = GeminiDirectDefaults.FIREBASE_PROJECT_ID,
+            firebaseAppId = "1:37163148679:android:a07182ccbdf8f08fbbdf22",
+            recaptchaKeyLength = 40,
+            recaptchaKeySha256Prefix = "d0b6dcee555e"
+        )
+        AppCheckDiagnosticState.resetForTest(releaseState)
+
+        // 1. newAttemptId() produces non-blank 8-char correlation IDs
+        val attemptId = newAttemptId()
+        assertEquals(8, attemptId.length)
+        assertTrue(attemptId.isNotBlank())
+
+        // 2. describeExceptionClassChain() lists exact FQCNs and terminates on cycles
+        val nested = IllegalStateException(
+            "outer",
+            RuntimeException("middle", EOFException("eof"))
+        )
+        assertEquals(
+            "java.lang.IllegalStateException -> java.lang.RuntimeException -> java.io.EOFException",
+            describeExceptionClassChain(nested)
+        )
+        val cyclicA = IllegalStateException("a")
+        val cyclicB = RuntimeException("b", cyclicA)
+        cyclicA.initCause(cyclicB)
+        val cyclicChain = describeExceptionClassChain(cyclicA)
+        assertEquals("java.lang.IllegalStateException -> java.lang.RuntimeException", cyclicChain)
+
+        // 3. formatSafeDiagnosticLogFields() emits required fields, preserves real status vs none, and redacts secrets
+        val fakeJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123"
+        val fakeApiKey = "AIzaSyFAKEKEY1234567890ABCDEFGHIJKLMN"
+        val fakeDebugToken = "12345678-90ab-cdef-1234-567890abcdef"
+        val leakyErr = IllegalStateException(
+            "key=$fakeApiKey token=$fakeJwt debug_token=$fakeDebugToken",
+            RuntimeException("cause")
+        )
+        val formattedNoHttp = formatSafeDiagnosticLogFields(
+            e = leakyErr,
+            attemptId = attemptId,
+            requestSource = "Chat IA",
+            attemptIndex = "1/3",
+            durationMs = 42L,
+            modelName = GeminiDirectDefaults.FALLBACK_MODEL,
+            endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+            providerName = "reCAPTCHA Enterprise",
+            httpStatus = 0,
+            errorCode = GeminiErrorCode.SERVER_ERROR.code,
+            status = "retrying_next_model"
+        )
+        assertTrue(formattedNoHttp.contains("attemptId=$attemptId"))
+        assertTrue(formattedNoHttp.contains("requestSource=Chat IA"))
+        assertTrue(formattedNoHttp.contains("attemptIndex=1/3"))
+        assertTrue(formattedNoHttp.contains("status=retrying_next_model"))
+        assertTrue(formattedNoHttp.contains("durationMs=42"))
+        assertTrue(formattedNoHttp.contains("model=${GeminiDirectDefaults.FALLBACK_MODEL}"))
+        assertTrue(formattedNoHttp.contains("endpoint=${GeminiDirectDefaults.AI_ENDPOINT_URL}"))
+        assertTrue(formattedNoHttp.contains("provider=reCAPTCHA Enterprise"))
+        assertTrue(formattedNoHttp.contains("errorCode=${GeminiErrorCode.SERVER_ERROR.code}"))
+        assertTrue(formattedNoHttp.contains("httpStatus=none"))
+        assertTrue(formattedNoHttp.contains("exceptionClass=java.lang.IllegalStateException"))
+        assertTrue(formattedNoHttp.contains("causeChain=[java.lang.IllegalStateException -> java.lang.RuntimeException]"))
+        assertTrue(formattedNoHttp.contains("messageLength=${leakyErr.message!!.length}"))
+        assertFalse("JWT must be redacted", formattedNoHttp.contains(fakeJwt))
+        assertFalse("API key must be redacted", formattedNoHttp.contains(fakeApiKey))
+        assertFalse("Debug token must be redacted", formattedNoHttp.contains(fakeDebugToken))
+
+        val formatted403 = formatSafeDiagnosticLogFields(
+            e = RuntimeException("forbidden"),
+            httpStatus = 403,
+            errorCode = GeminiErrorCode.APP_CHECK_ERROR.code,
+            status = "failed_final"
+        )
+        assertTrue(formatted403.contains("httpStatus=403"))
+        assertTrue(formatted403.contains("status=failed_final"))
+
+        // 4. mapFirebaseAiException() attaches model, endpoint, and attestationProvider across branches
+        val elseMapped = mapFirebaseAiException(
+            RuntimeException("boom without status"),
+            releaseState,
+            modelName = GeminiDirectDefaults.PRIMARY_MODEL
+        )
+        assertEquals(0, elseMapped.httpStatus)
+        assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, elseMapped.model)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, elseMapped.endpoint)
+        assertEquals("reCAPTCHA Enterprise", elseMapped.attestationProvider)
+
+        val appCheckMapped = mapFirebaseAiException(
+            newServerException("""Unexpected Response: {"error":{"code":403,"message":"Firebase App Check token is invalid."}}"""),
+            releaseState,
+            modelName = GeminiDirectDefaults.FALLBACK_MODEL
+        )
+        assertEquals(403, appCheckMapped.httpStatus)
+        assertEquals(GeminiDirectDefaults.FALLBACK_MODEL, appCheckMapped.model)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, appCheckMapped.endpoint)
+        assertEquals("reCAPTCHA Enterprise", appCheckMapped.attestationProvider)
+
+        val server500Mapped = mapFirebaseAiException(
+            newServerException("HTTP 500 internal server error"),
+            releaseState,
+            modelName = GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL
+        )
+        assertEquals(500, server500Mapped.httpStatus)
+        assertEquals(GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL, server500Mapped.model)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, server500Mapped.endpoint)
+        assertEquals("reCAPTCHA Enterprise", server500Mapped.attestationProvider)
+
+        // 5. AiWorkspaceViewModel.recordAndFormatAiError() forwards model, endpoint, attestationProvider and never fabricates HTTP 500
+        val vm = createViewModel(
+            aiService = YaFatouAiService(),
+            repository = FakeUserDataRepository()
+        )
+        val noStatusApiError = GeminiApiException(
+            code = GeminiErrorCode.SERVER_ERROR.code,
+            httpStatus = 0,
+            message = "Erreur inattendue sans statut HTTP",
+            endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+            model = GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL,
+            attestationProvider = "reCAPTCHA Enterprise"
+        )
+        vm.recordAndFormatAiError(noStatusApiError, "fallback", "Études")
+        val snap = GeminiRuntimeState.getSnapshot()
+        assertEquals(GeminiErrorCode.SERVER_ERROR.code, snap.lastErrorCode)
+        assertEquals("Must not fabricate HTTP 500", 0, snap.lastHttpStatus)
+        assertEquals(GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL, snap.activeModel)
+        assertEquals(GeminiDirectDefaults.AI_ENDPOINT_URL, snap.lastEndpoint)
+        assertEquals("reCAPTCHA Enterprise", snap.lastAttestationProvider)
+
+        // 6. Health check EMPTY_RESPONSE must not fabricate HTTP 500
+        val emptyProbeService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String = ""
+        }
+        val emptyHealth = emptyProbeService.checkConnection()
+        assertTrue(emptyHealth is GeminiHealthResult.NotReady)
+        val emptyNotReady = emptyHealth as GeminiHealthResult.NotReady
+        assertEquals(GeminiErrorCode.EMPTY_RESPONSE.code, emptyNotReady.code)
+        assertEquals("EMPTY_RESPONSE must not fabricate HTTP 500", 0, emptyNotReady.httpStatus)
+    }
+
+    @Test
+    fun auditRemediationVerifiesNoThrowableLeaksNoFakeHttpAndFullCorrelation() = runTest {
+        val releaseState = AppCheckDiagnosticSnapshot(
+            providerName = "reCAPTCHA Enterprise",
+            isDebugBuild = false,
+            debugTokenFromIntent = false,
+            recaptchaKeyPresent = true,
+            initialized = true,
+            firebaseProjectId = GeminiDirectDefaults.FIREBASE_PROJECT_ID,
+            firebaseAppId = "1:37163148679:android:a07182ccbdf8f08fbbdf22",
+            recaptchaKeyLength = 40,
+            recaptchaKeySha256Prefix = "d0b6dcee555e"
+        )
+        AppCheckDiagnosticState.resetForTest(releaseState)
+        ShadowLog.clear()
+
+        // 1. No raw Throwable attached to Log.* and no secret leaks in Logcat messages
+        val fakeJwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.secretSig999"
+        val fakeApiKey = "AIzaSyAUDITSECRETKEY1234567890ABCDEF"
+        val fakeDebugToken = "deadbeef-1234-5678-90ab-cdef12345678"
+        val leakyException = IllegalStateException(
+            "App Check token rejected key=$fakeApiKey token=$fakeJwt debug_token=$fakeDebugToken",
+            RuntimeException("inner debug_token=$fakeDebugToken")
+        )
+        val mappedLeaky = mapFirebaseAiException(
+            e = leakyException,
+            appCheckState = releaseState,
+            modelName = GeminiDirectDefaults.FALLBACK_MODEL,
+            attemptId = "abcd1234",
+            requestSource = "Chat Gemini",
+            attemptIndex = "1/3",
+            durationMs = 55L
+        )
+        assertEquals("abcd1234", mappedLeaky.attemptId)
+        assertEquals("Chat Gemini", mappedLeaky.requestSource)
+        assertEquals("1/3", mappedLeaky.attemptIndex)
+        assertTrue(ShadowLog.getLogs().isNotEmpty())
+        ShadowLog.getLogs().forEach { entry ->
+            assertNull("Log entry must never attach raw Throwable (stack trace leak risk): ${entry.msg}", entry.throwable)
+            assertFalse("JWT leaked in log: ${entry.msg}", entry.msg.contains(fakeJwt))
+            assertFalse("API key leaked in log: ${entry.msg}", entry.msg.contains(fakeApiKey))
+            assertFalse("Debug token leaked in log: ${entry.msg}", entry.msg.contains(fakeDebugToken))
+        }
+
+        // 2. Client timeouts and keyword-only errors MUST NEVER fabricate HTTP 500/504/4xx
+        val timeoutCases = listOf(
+            SocketTimeoutException("Read timed out"),
+            newRequestTimeout("Request timed out locally")
+        )
+        timeoutCases.forEach { timeoutErr ->
+            val mapped = mapFirebaseAiException(timeoutErr, releaseState, modelName = GeminiDirectDefaults.PRIMARY_MODEL)
+            assertEquals(GeminiErrorCode.UPSTREAM_TIMEOUT.code, mapped.code)
+            assertEquals("Timeout must never fabricate HTTP 504", 0, mapped.httpStatus)
+            assertFalse(mapped.message.contains("HTTP 504"))
+            assertTrue(mapped.message.contains("sans code HTTP confirmé"))
+
+            val probeMapped = mapAppCheckProbeFailure(timeoutErr, releaseState)
+            assertEquals("Probe timeout must never fabricate HTTP 504", 0, probeMapped.httpStatus)
+            assertFalse(probeMapped.message.contains("HTTP 504"))
+        }
+
+        val keywordOnlyErrors = listOf(
+            "internal server error" to GeminiErrorCode.SERVER_ERROR.code,
+            "bad gateway" to GeminiErrorCode.SERVER_ERROR.code,
+            "service unavailable" to GeminiErrorCode.SERVER_ERROR.code,
+            "unauthenticated caller" to GeminiErrorCode.PERMISSION_DENIED.code,
+            "permission_denied by backend" to GeminiErrorCode.PERMISSION_DENIED.code,
+            "model not found" to GeminiErrorCode.MODEL_NOT_FOUND.code,
+            "invalid argument supplied" to GeminiErrorCode.BAD_REQUEST.code,
+            "rate limit reached" to GeminiErrorCode.QUOTA_EXCEEDED.code
+        )
+        keywordOnlyErrors.forEach { (msg, expectedCode) ->
+            val mapped = mapFirebaseAiException(newServerException(msg), releaseState, modelName = GeminiDirectDefaults.FALLBACK_MODEL)
+            assertEquals("Error type mismatch for '$msg'", expectedCode, mapped.code)
+            assertEquals("Keyword-only '$msg' must never fabricate HTTP status", 0, mapped.httpStatus)
+            assertTrue("Message must state unconfirmed status for '$msg': ${mapped.message}", mapped.message.contains("sans code HTTP confirmé"))
+        }
+
+        // Confirmed explicit HTTP statuses are preserved accurately
+        assertEquals(500, mapFirebaseAiException(newServerException("HTTP 500 internal error"), releaseState).httpStatus)
+        assertEquals(503, mapFirebaseAiException(newServerException("HTTP 503 service unavailable"), releaseState).httpStatus)
+        assertEquals(403, mapFirebaseAiException(newServerException("""{"error":{"code":403,"message":"denied"}}"""), releaseState).httpStatus)
+        assertEquals(401, mapFirebaseAiException(newServerException("Auth failed (401)"), releaseState).httpStatus)
+
+        // 3. Full correlation between retrying_next_model and succeeded_after_retry via ShadowLog
+        ShadowLog.clear()
+        val retryService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String {
+                if (modelName == GeminiDirectDefaults.FALLBACK_MODEL) {
+                    throw IllegalStateException("Something unexpected happened.", EOFException("Truncated chunk"))
+                }
+                return "OK"
+            }
+        }
+        val retryRes = retryService.checkConnection()
+        assertTrue(retryRes is GeminiHealthResult.Ready)
+        val logsAfterRetry = ShadowLog.getLogs()
+        val retryLog = logsAfterRetry.firstOrNull { it.msg.contains("status=retrying_next_model") }
+        val successLog = logsAfterRetry.firstOrNull { it.msg.contains("status=succeeded_after_retry") }
+        assertTrue("Expected retrying_next_model log", retryLog != null)
+        assertTrue("Expected succeeded_after_retry log", successLog != null)
+        val attemptIdRegex = Regex("attemptId=([0-9a-f]{8})")
+        val retryAttemptId = attemptIdRegex.find(retryLog!!.msg)?.groupValues?.get(1)
+        val successAttemptId = attemptIdRegex.find(successLog!!.msg)?.groupValues?.get(1)
+        assertTrue(!retryAttemptId.isNullOrBlank())
+        assertEquals("retrying_next_model and succeeded_after_retry must share the exact same attemptId", retryAttemptId, successAttemptId)
+        assertTrue(retryLog.msg.contains("attemptIndex=1/3"))
+        assertTrue(successLog.msg.contains("attemptIndex=2/3"))
+        assertTrue(retryLog.msg.contains("httpStatus=none"))
+        logsAfterRetry.forEach { entry -> assertNull("No raw Throwable allowed: ${entry.msg}", entry.throwable) }
+
+        // 4. EMPTY_RESPONSE in checkConnection logs failed_final, attemptId, httpStatus=none, throwable==null
+        ShadowLog.clear()
+        val emptyService = object : YaFatouAiService() {
+            override suspend fun probeAppCheckToken(): Result<Unit> = Result.success(Unit)
+            override suspend fun pingModel(modelName: String): String = ""
+        }
+        val emptyRes = emptyService.checkConnection()
+        assertTrue(emptyRes is GeminiHealthResult.NotReady)
+        assertEquals(0, (emptyRes as GeminiHealthResult.NotReady).httpStatus)
+        val emptyLog = ShadowLog.getLogs().firstOrNull { it.msg.contains("errorCode=EMPTY_RESPONSE") }
+        assertTrue("Expected EMPTY_RESPONSE structured log", emptyLog != null)
+        assertTrue(emptyLog!!.msg.contains("status=failed_final"))
+        assertTrue(emptyLog.msg.contains("httpStatus=none"))
+        assertTrue(attemptIdRegex.containsMatchIn(emptyLog.msg))
+        assertNull(emptyLog.throwable)
+
+        // 5. bitmap == null in recordImageGenerationOutcome logs failed_final, EMPTY_IMAGE, httpStatus=none, throwable==null
+        ShadowLog.clear()
+        recordImageGenerationOutcome(
+            bitmap = null,
+            attemptId = "img01234",
+            requestSource = "Image IA",
+            durationMs = 123L,
+            imageModelName = GeminiDirectDefaults.IMAGE_MODEL,
+            providerName = "reCAPTCHA Enterprise"
+        )
+        val imgSnap = GeminiRuntimeState.getSnapshot()
+        assertEquals(GeminiErrorCode.EMPTY_IMAGE.code, imgSnap.lastErrorCode)
+        assertEquals(0, imgSnap.lastHttpStatus)
+        assertEquals("img01234", imgSnap.lastAttemptId)
+        assertEquals("Image IA", imgSnap.lastRequestSource)
+        assertEquals("1/1", imgSnap.lastAttemptIndex)
+        val imgLog = ShadowLog.getLogs().firstOrNull { it.msg.contains("errorCode=EMPTY_IMAGE") }
+        assertTrue("Expected EMPTY_IMAGE structured log", imgLog != null)
+        assertTrue(imgLog!!.msg.contains("attemptId=img01234"))
+        assertTrue(imgLog.msg.contains("status=failed_final"))
+        assertTrue(imgLog.msg.contains("httpStatus=none"))
+        assertNull(imgLog.throwable)
+
+        // 6. Direct ViewModel timeout & non-GeminiApiException never reuse stale context from previous request
+        GeminiRuntimeState.recordSuccess(
+            source = "Ancienne requête",
+            model = "old-model-xyz",
+            attestationProvider = "OldProvider",
+            endpoint = "https://old.endpoint.example",
+            attemptId = "old00001",
+            attemptIndex = "1/1"
+        )
+        val vm = createViewModel(aiService = YaFatouAiService(), repository = FakeUserDataRepository())
+        ShadowLog.clear()
+        val timeoutEx = runCatching {
+            withTimeout(1L) { kotlinx.coroutines.delay(500L) }
+        }.exceptionOrNull()!!
+        vm.recordTimeoutError(timeoutEx, "Délai dépassé (Études).", "Études")
+        val timeoutSnap = GeminiRuntimeState.getSnapshot()
+        assertEquals(GeminiErrorCode.UPSTREAM_TIMEOUT.code, timeoutSnap.lastErrorCode)
+        assertEquals("Direct timeout must never fabricate HTTP 504", 0, timeoutSnap.lastHttpStatus)
+        assertEquals("Études", timeoutSnap.lastRequestSource)
+        assertEquals("vm_timeout", timeoutSnap.lastAttemptIndex)
+        assertTrue(!timeoutSnap.lastAttemptId.isNullOrBlank() && timeoutSnap.lastAttemptId != "old00001")
+        assertNull("Must not reuse stale model from previous request", timeoutSnap.activeModel)
+        assertNull("Must not reuse stale endpoint from previous request", timeoutSnap.lastEndpoint)
+        assertEquals("reCAPTCHA Enterprise", timeoutSnap.lastAttestationProvider)
+        ShadowLog.getLogs().forEach { entry -> assertNull("No raw Throwable in VM timeout log", entry.throwable) }
+
+        // Non-GeminiApiException in recordAndFormatAiError also never reuses stale context
+        GeminiRuntimeState.recordSuccess(
+            source = "Ancienne requête",
+            model = "stale-model",
+            attestationProvider = "OldProvider",
+            endpoint = "https://stale.endpoint.example",
+            attemptId = "old00002",
+            attemptIndex = "1/1"
+        )
+        ShadowLog.clear()
+        vm.recordAndFormatAiError(RuntimeException("boom token=$fakeJwt"), "fallback", "Code")
+        val errSnap = GeminiRuntimeState.getSnapshot()
+        assertEquals(0, errSnap.lastHttpStatus)
+        assertEquals("Code", errSnap.lastRequestSource)
+        assertNull("Must not reuse stale model", errSnap.activeModel)
+        assertNull("Must not reuse stale endpoint", errSnap.lastEndpoint)
+        assertNull("Must not reuse stale attemptId", errSnap.lastAttemptId)
+        assertEquals("reCAPTCHA Enterprise", errSnap.lastAttestationProvider)
+        ShadowLog.getLogs().forEach { entry ->
+            assertNull("No raw Throwable in VM error log", entry.throwable)
+            assertFalse("JWT leaked in VM error log", entry.msg.contains(fakeJwt))
+        }
     }
 }

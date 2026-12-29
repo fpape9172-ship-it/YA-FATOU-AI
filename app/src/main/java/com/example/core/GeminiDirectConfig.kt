@@ -52,7 +52,10 @@ data class GeminiRuntimeSnapshot(
     val lastAppCheckMs: Long = 0L,
     val lastTtftMs: Long = 0L,
     val lastTotalMs: Long = 0L,
-    val lastWebSearchMs: Long = 0L
+    val lastWebSearchMs: Long = 0L,
+    val lastAttemptId: String? = null,
+    val lastRequestSource: String? = null,
+    val lastAttemptIndex: String? = null
 )
 
 object GeminiRuntimeState {
@@ -107,19 +110,24 @@ object GeminiRuntimeState {
         source: String,
         model: String = "",
         attestationProvider: String? = null,
-        endpoint: String = GeminiDirectDefaults.AI_ENDPOINT_URL
+        endpoint: String = GeminiDirectDefaults.AI_ENDPOINT_URL,
+        attemptId: String? = null,
+        attemptIndex: String? = null
     ) {
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = true,
             lastSuccessSource = source,
-            activeModel = model.ifBlank { _stateFlow.value.activeModel },
-            lastAttestationProvider = attestationProvider ?: _stateFlow.value.lastAttestationProvider,
-            lastEndpoint = endpoint,
+            activeModel = model.takeIf { it.isNotBlank() },
+            lastAttestationProvider = attestationProvider?.takeIf { it.isNotBlank() },
+            lastEndpoint = endpoint.takeIf { it.isNotBlank() },
             primaryModel = _stateFlow.value.primaryModel,
             lastErrorCode = null,
             lastErrorMessage = null,
             lastHttpStatus = 200,
-            lastCheckedAtMs = System.currentTimeMillis()
+            lastCheckedAtMs = System.currentTimeMillis(),
+            lastAttemptId = attemptId?.takeIf { it.isNotBlank() },
+            lastRequestSource = source.takeIf { it.isNotBlank() },
+            lastAttemptIndex = attemptIndex?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -129,20 +137,26 @@ object GeminiRuntimeState {
         httpStatus: Int = 0,
         model: String? = null,
         attestationProvider: String? = null,
-        endpoint: String? = null
+        endpoint: String? = null,
+        attemptId: String? = null,
+        requestSource: String? = null,
+        attemptIndex: String? = null
     ) {
         val blocksReachability = code == GeminiErrorCode.APP_CHECK_ERROR.code ||
             code == GeminiErrorCode.PERMISSION_DENIED.code ||
             code == GeminiErrorCode.GENAI_CONFIG_NOT_FOUND.code
         _stateFlow.value = _stateFlow.value.copy(
             apiReachable = if (blocksReachability) false else _stateFlow.value.apiReachable,
-            activeModel = model?.takeIf { it.isNotBlank() } ?: _stateFlow.value.activeModel,
-            lastAttestationProvider = attestationProvider ?: _stateFlow.value.lastAttestationProvider,
-            lastEndpoint = endpoint ?: _stateFlow.value.lastEndpoint,
+            activeModel = model?.takeIf { it.isNotBlank() },
+            lastAttestationProvider = attestationProvider?.takeIf { it.isNotBlank() },
+            lastEndpoint = endpoint?.takeIf { it.isNotBlank() },
             lastErrorCode = code,
             lastErrorMessage = redactSecrets(message),
             lastHttpStatus = httpStatus,
-            lastCheckedAtMs = System.currentTimeMillis()
+            lastCheckedAtMs = System.currentTimeMillis(),
+            lastAttemptId = attemptId?.takeIf { it.isNotBlank() },
+            lastRequestSource = requestSource?.takeIf { it.isNotBlank() },
+            lastAttemptIndex = attemptIndex?.takeIf { it.isNotBlank() }
         )
     }
 
@@ -174,8 +188,52 @@ class GeminiApiException(
     val httpStatus: Int = 0,
     override val message: String,
     cause: Throwable? = null,
-    val endpoint: String? = null
-) : Exception(message, cause)
+    val endpoint: String? = null,
+    val model: String? = null,
+    val attestationProvider: String? = null,
+    val attemptId: String? = null,
+    val requestSource: String? = null,
+    val attemptIndex: String? = null
+) : Exception(message, cause) {
+    fun withContextIfMissing(
+        model: String? = null,
+        endpoint: String? = null,
+        attestationProvider: String? = null,
+        attemptId: String? = null,
+        requestSource: String? = null,
+        attemptIndex: String? = null
+    ): GeminiApiException {
+        val resolvedModel = this.model ?: model
+        val resolvedEndpoint = this.endpoint ?: endpoint
+        val resolvedProvider = this.attestationProvider ?: attestationProvider
+        val resolvedAttemptId = this.attemptId ?: attemptId
+        val resolvedRequestSource = this.requestSource ?: requestSource
+        val resolvedAttemptIndex = this.attemptIndex ?: attemptIndex
+        return if (
+            resolvedModel == this.model &&
+            resolvedEndpoint == this.endpoint &&
+            resolvedProvider == this.attestationProvider &&
+            resolvedAttemptId == this.attemptId &&
+            resolvedRequestSource == this.requestSource &&
+            resolvedAttemptIndex == this.attemptIndex
+        ) {
+            this
+        } else {
+            GeminiApiException(
+                code = code,
+                httpStatus = httpStatus,
+                message = message,
+                cause = cause,
+                endpoint = resolvedEndpoint,
+                model = resolvedModel,
+                attestationProvider = resolvedProvider,
+                attemptId = resolvedAttemptId,
+                requestSource = resolvedRequestSource,
+                attemptIndex = resolvedAttemptIndex
+            )
+        }
+    }
+}
 
 fun redactSecrets(text: String): String = text
     .replace(Regex("AIza[0-9A-Za-z_-]{20,}"), "[CLÉ_MASQUÉE]")

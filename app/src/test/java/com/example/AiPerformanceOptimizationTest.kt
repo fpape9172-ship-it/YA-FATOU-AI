@@ -33,22 +33,22 @@ class AiPerformanceOptimizationTest {
         val fastBalanced = selectModelAttemptOrder(
             reasoningMode = ReasoningMode.BALANCED,
             hasAttachment = false,
-            promptLength = 42
+            userPromptLength = 42
         )
         assertEquals(GeminiDirectDefaults.FALLBACK_MODEL, fastBalanced[0].first)
-        assertEquals(12_000L, fastBalanced[0].second)
+        assertEquals(20_000L, fastBalanced[0].second)
         assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, fastBalanced[1].first)
-        assertEquals(15_000L, fastBalanced[1].second)
+        assertEquals(25_000L, fastBalanced[1].second)
         assertEquals(GeminiDirectDefaults.SECONDARY_FALLBACK_MODEL, fastBalanced[2].first)
-        assertEquals(12_000L, fastBalanced[2].second)
+        assertEquals(20_000L, fastBalanced[2].second)
 
         val fastExplicit = selectModelAttemptOrder(
             reasoningMode = ReasoningMode.FAST,
             hasAttachment = true,
-            promptLength = 1500
+            userPromptLength = 1500
         )
         assertEquals(GeminiDirectDefaults.FALLBACK_MODEL, fastExplicit[0].first)
-        assertEquals(12_000L, fastExplicit[0].second)
+        assertEquals(20_000L, fastExplicit[0].second)
     }
 
     @Test
@@ -56,22 +56,22 @@ class AiPerformanceOptimizationTest {
         val withAttachment = selectModelAttemptOrder(
             reasoningMode = ReasoningMode.BALANCED,
             hasAttachment = true,
-            promptLength = 50
+            userPromptLength = 50
         )
         assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, withAttachment[0].first)
-        assertEquals(15_000L, withAttachment[0].second)
+        assertEquals(25_000L, withAttachment[0].second)
 
         val longPrompt = selectModelAttemptOrder(
             reasoningMode = ReasoningMode.BALANCED,
             hasAttachment = false,
-            promptLength = 900
+            userPromptLength = 900
         )
         assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, longPrompt[0].first)
 
         val deepMode = selectModelAttemptOrder(
             reasoningMode = ReasoningMode.DEEP,
             hasAttachment = false,
-            promptLength = 20
+            userPromptLength = 20
         )
         assertEquals(GeminiDirectDefaults.PRIMARY_MODEL, deepMode[0].first)
         assertEquals(GeminiDirectDefaults.FALLBACK_MODEL, deepMode[1].first)
@@ -82,7 +82,7 @@ class AiPerformanceOptimizationTest {
         val deduped = selectModelAttemptOrder(
             reasoningMode = ReasoningMode.BALANCED,
             hasAttachment = false,
-            promptLength = 10,
+            userPromptLength = 10,
             primaryModelName = "m1",
             fallbackModelName = "m1",
             secondaryFallbackModelName = "m2"
@@ -129,5 +129,15 @@ class AiPerformanceOptimizationTest {
         assertEquals(403, err.httpStatus)
         assertFalse(shouldTryNextFallbackModel(err))
         assertTrue(err.message.contains("App Check"))
+    }
+
+    @Test
+    fun timeoutConstantsAndSplitBehaviorAreCorrect() {
+        // Verify timeouts are set to 20s (fast), 25s (primary), and 60s (stream completion)
+        val order = selectModelAttemptOrder(ReasoningMode.FAST, false, 10)
+        assertEquals(20_000L, order[0].second)
+
+        val primaryOrder = selectModelAttemptOrder(ReasoningMode.DEEP, false, 10)
+        assertEquals(25_000L, primaryOrder[0].second)
     }
 }

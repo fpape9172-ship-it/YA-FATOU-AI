@@ -127,7 +127,7 @@ class StrictAppCheckTokenGuardTest {
             modelName = GeminiDirectDefaults.PRIMARY_MODEL
         )
         assertEquals(GeminiErrorCode.APP_CHECK_ERROR.code, mapped.code)
-        assertEquals(504, mapped.httpStatus)
+        assertEquals("Client timeout must not fabricate HTTP 504", 0, mapped.httpStatus)
     }
 
     @Test

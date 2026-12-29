@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.AppCheckDiagnosticState
 import com.example.core.GeminiApiException
 import com.example.core.GeminiErrorCode
 import com.example.core.GeminiRuntimeState
@@ -20,6 +21,8 @@ import com.example.data.VocationalPromptBuilder
 import com.example.data.WebSearchBundle
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.describeExceptionClassChain
+import com.example.data.newAttemptId
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.VocationalActivity
@@ -35,6 +38,7 @@ import com.example.model.ReasoningMode
 import com.example.model.SchoolLevel
 import com.example.model.StudyMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -169,7 +173,7 @@ class AiWorkspaceViewModel(
                             webSearchEnabled = false
                         )
                         created.onFailure { err ->
-                            Log.e(TAG, "createConversation failed for local schematic turn", err)
+                            Log.e(TAG, "createConversation failed for local schematic turn ${safeErrSummary(err)}")
                         }
                         val newId = created.getOrNull()
                         if (newId != null) {
@@ -190,7 +194,7 @@ class AiWorkspaceViewModel(
                             space = AiSpace.CHAT,
                             newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
                         ).onFailure { err ->
-                            Log.e(TAG, "Failed to persist user schematic prompt for convId=$convId", err)
+                            Log.e(TAG, "Failed to persist user schematic prompt for convId=$convId ${safeErrSummary(err)}")
                         }
                     }
 
@@ -201,7 +205,7 @@ class AiWorkspaceViewModel(
                             content = localReply,
                             space = AiSpace.CHAT
                         ).onFailure { err ->
-                            Log.e(TAG, "Failed to persist local schematic reply for convId=$convId", err)
+                            Log.e(TAG, "Failed to persist local schematic reply for convId=$convId ${safeErrSummary(err)}")
                         }
                     }
 
@@ -265,7 +269,7 @@ class AiWorkspaceViewModel(
                         )
                         created.onFailure { err ->
                             // Never let a local history write failure abort the AI request.
-                            Log.e(TAG, "createConversation failed; continuing Gemini call without persistence", err)
+                            Log.e(TAG, "createConversation failed; continuing Gemini call without persistence ${safeErrSummary(err)}")
                         }
                         val newId = created.getOrNull()
                         if (newId != null) {
@@ -300,7 +304,7 @@ class AiWorkspaceViewModel(
                             webGrounded = useWebSearch,
                             newTitleIfFirst = if (history.isEmpty()) cleanText.take(60) else null
                         ).onFailure { err ->
-                            Log.e(TAG, "Failed to persist user message for convId=$convId", err)
+                            Log.e(TAG, "Failed to persist user message for convId=$convId ${safeErrSummary(err)}")
                         }
                     }
                 } else {
@@ -331,6 +335,8 @@ class AiWorkspaceViewModel(
                     return@launch
                 }
 
+
+
                 // Surface completed answer & start TTS immediately; flush local SQLite writes asynchronously
                 // while waiting for persistUserJob first to preserve strict user->model ordering.
                 lastFailedChatTurn = null
@@ -352,7 +358,7 @@ class AiWorkspaceViewModel(
                             webGrounded = useWebSearch,
                             sourcesSummary = webBundle?.sourcesSummary
                         ).onFailure { err ->
-                            Log.e(TAG, "Failed to persist model reply for convId=$convId", err)
+                            Log.e(TAG, "Failed to persist model reply for convId=$convId ${safeErrSummary(err)}")
                         }
                     }
                     if (useWebSearch) {
@@ -361,15 +367,15 @@ class AiWorkspaceViewModel(
                             summary = reply.take(1500),
                             space = AiSpace.WEB
                         ).onFailure { err ->
-                            Log.w(TAG, "Failed to save chat web search history", err)
+                            Log.w(TAG, "Failed to save chat web search history ${safeErrSummary(err)}")
                         }
                     }
                 }
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Chat timed out (convId=$resolvedConversationId)", e)
-                GeminiRuntimeState.recordError(
-                    GeminiErrorCode.UPSTREAM_TIMEOUT.code,
-                    "Le serveur Gemini met trop de temps à répondre."
+                recordTimeoutError(
+                    e = e,
+                    message = "Le serveur Gemini met trop de temps à répondre.",
+                    source = "Chat Gemini"
                 )
                 _chatStreamState.value = AiStreamState.Error(
                     "Le serveur Gemini met trop de temps à répondre. Réessayez ou activez le mode Rapide."
@@ -377,7 +383,6 @@ class AiWorkspaceViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Chat failed [${e::class.java.simpleName}]", e)
                 _chatStreamState.value = AiStreamState.Error(
                     recordAndFormatAiError(e, "Impossible d'obtenir une réponse de l'IA.", "Chat Gemini")
                 )
@@ -422,18 +427,17 @@ class AiWorkspaceViewModel(
                     GeminiRuntimeState.recordSuccess("Recherche Web")
                     _webSearchState.value = AiStreamState.Success(answer, bundle.sourcesSummary)
                     userDataRepository.addSearchHistory(clean, answer.take(2000), AiSpace.WEB)
-                        .onFailure { err -> Log.w(TAG, "Failed to save web search history", err) }
+                        .onFailure { err -> Log.w(TAG, "Failed to save web search history ${safeErrSummary(err)}") }
                     if (autoReadAloud) voiceManager.speak(answer, language)
                 } else {
                     _webSearchState.value = AiStreamState.Error("Aucun résultat généré.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Recherche Web expirée.")
+                recordTimeoutError(e, "Recherche Web expirée.", "Recherche Web")
                 _webSearchState.value = AiStreamState.Error("Recherche Web expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Web search failed [${e::class.java.simpleName}]", e)
                 _webSearchState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de recherche Web.", "Recherche Web"))
             }
         }
@@ -491,18 +495,17 @@ class AiWorkspaceViewModel(
                         "[${level.label} · $subject] $clean",
                         answer.take(2000),
                         AiSpace.STUDIES
-                    ).onFailure { err -> Log.w(TAG, "Failed to save study history", err) }
+                    ).onFailure { err -> Log.w(TAG, "Failed to save study history ${safeErrSummary(err)}") }
                     if (autoReadAloud) voiceManager.speak(answer, language)
                 } else {
                     _studyState.value = AiStreamState.Error("Réponse pédagogique vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Études).")
+                recordTimeoutError(e, "Délai dépassé (Études).", "Études")
                 _studyState.value = AiStreamState.Error("Délai dépassé pour l'espace Études. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Study request failed [${e::class.java.simpleName}]", e)
                 _studyState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur dans l'espace Études.", "Études"))
             }
         }
@@ -548,19 +551,18 @@ class AiWorkspaceViewModel(
                         "[${level.label} · ${domain.shortLabel} · ${activity.shortLabel}] $clean",
                         answer.take(2000),
                         AiSpace.PRO_TRAINING
-                    ).onFailure { err -> Log.w(TAG, "Failed to save vocational training history", err) }
+                    ).onFailure { err -> Log.w(TAG, "Failed to save vocational training history ${safeErrSummary(err)}") }
                     onCompleted()
                     if (autoReadAloud) voiceManager.speak(answer, language)
                 } else {
                     _vocationalState.value = AiStreamState.Error("Réponse de formation vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Formation Pro).")
+                recordTimeoutError(e, "Délai dépassé (Formation Pro).", "Formation Pro")
                 _vocationalState.value = AiStreamState.Error("Délai dépassé pour la Formation Professionnelle. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Vocational training request failed [${e::class.java.simpleName}]", e)
                 _vocationalState.value = AiStreamState.Error(
                     recordAndFormatAiError(e, "Erreur dans le module Formation Professionnelle.", "Formation Pro")
                 )
@@ -614,17 +616,16 @@ class AiWorkspaceViewModel(
                         "[${codeLanguage.label}] ${clean.take(120)}",
                         answer.take(2000),
                         AiSpace.CODE
-                    ).onFailure { err -> Log.w(TAG, "Failed to save code history", err) }
+                    ).onFailure { err -> Log.w(TAG, "Failed to save code history ${safeErrSummary(err)}") }
                 } else {
                     _codeState.value = AiStreamState.Error("Réponse de code vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Délai dépassé (Code).")
+                recordTimeoutError(e, "Délai dépassé (Code).", "Code")
                 _codeState.value = AiStreamState.Error("Délai dépassé. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Code assistant failed [${e::class.java.simpleName}]", e)
                 _codeState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de l'assistant code.", "Code"))
             }
         }
@@ -663,12 +664,11 @@ class AiWorkspaceViewModel(
                     _translateState.value = AiStreamState.Error("Traduction vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Traduction expirée.")
+                recordTimeoutError(e, "Traduction expirée.", "Traduction")
                 _translateState.value = AiStreamState.Error("Traduction expirée. Réessayez.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Translation failed [${e::class.java.simpleName}]", e)
                 _translateState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de traduction.", "Traduction"))
             }
         }
@@ -706,18 +706,17 @@ class AiWorkspaceViewModel(
                         "[${attachment.kind.label}] ${attachment.displayName}",
                         result.take(2000),
                         AiSpace.DOCS
-                    ).onFailure { err -> Log.w(TAG, "Failed to save docs history", err) }
+                    ).onFailure { err -> Log.w(TAG, "Failed to save docs history ${safeErrSummary(err)}") }
                     if (autoReadAloud) voiceManager.speak(result, language)
                 } else {
                     _docAnalyzerState.value = AiStreamState.Error("Analyse vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Analyse expirée.")
+                recordTimeoutError(e, "Analyse expirée.", "Analyse Doc/Photo")
                 _docAnalyzerState.value = AiStreamState.Error("L'analyse a expiré. Essayez un extrait plus court.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Document analysis failed [${e::class.java.simpleName}]", e)
                 _docAnalyzerState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur lors de l'analyse.", "Analyse Doc/Photo"))
             }
         }
@@ -748,12 +747,11 @@ class AiWorkspaceViewModel(
                     _voiceAssistantState.value = AiStreamState.Error("Réponse vocale vide.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Temps de réponse dépassé (Vocal).")
+                recordTimeoutError(e, "Temps de réponse dépassé (Vocal).", "Assistant Vocal")
                 _voiceAssistantState.value = AiStreamState.Error("Temps de réponse dépassé.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Voice assistant failed [${e::class.java.simpleName}]", e)
                 _voiceAssistantState.value = AiStreamState.Error(recordAndFormatAiError(e, "Erreur de l'assistant vocal.", "Assistant Vocal"))
             }
         }
@@ -782,12 +780,11 @@ class AiWorkspaceViewModel(
                     _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le serveur.")
                 }
             } catch (e: TimeoutCancellationException) {
-                GeminiRuntimeState.recordError(GeminiErrorCode.UPSTREAM_TIMEOUT.code, "Génération d'image expirée.")
+                recordTimeoutError(e, "Génération d'image expirée.", "Image IA")
                 _imageGenState.value = ImageGenUiState.Error("Génération d'image expirée après 60 secondes.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Image generation failed [${e::class.java.simpleName}]", e)
                 _imageGenState.value = ImageGenUiState.Error(
                     recordAndFormatAiError(e, "Échec de la génération d'image.", "Image IA")
                 )
@@ -800,6 +797,42 @@ class AiWorkspaceViewModel(
         voiceManager.release()
     }
 
+    private fun safeErrSummary(err: Throwable): String {
+        val redactedMsg = redactSecrets(err.message.orEmpty().replace(Regex("\\s+"), " ").trim()).take(200)
+        return "exceptionClass=${err::class.java.name} causeChain=[${describeExceptionClassChain(err)}] msg=\"$redactedMsg\""
+    }
+
+    internal fun recordTimeoutError(e: Throwable, message: String, source: String) {
+        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        val attemptId = (e as? GeminiApiException)?.attemptId?.takeIf { it.isNotBlank() } ?: newAttemptId()
+        val requestSource = (e as? GeminiApiException)?.requestSource?.takeIf { it.isNotBlank() } ?: source
+        val attemptIndex = (e as? GeminiApiException)?.attemptIndex?.takeIf { it.isNotBlank() } ?: "vm_timeout"
+        val provider = (e as? GeminiApiException)?.attestationProvider?.takeIf { it.isNotBlank() }
+            ?: appCheckSnap.providerName.takeIf { it.isNotBlank() }
+        val model = (e as? GeminiApiException)?.model?.takeIf { it.isNotBlank() }
+        val endpoint = (e as? GeminiApiException)?.endpoint?.takeIf { it.isNotBlank() }
+        GeminiRuntimeState.recordError(
+            code = GeminiErrorCode.UPSTREAM_TIMEOUT.code,
+            message = message,
+            httpStatus = 0,
+            model = model,
+            attestationProvider = provider,
+            endpoint = endpoint,
+            attemptId = attemptId,
+            requestSource = requestSource,
+            attemptIndex = attemptIndex
+        )
+        runCatching {
+            Log.e(
+                TAG,
+                "AI timeout attemptId=$attemptId requestSource=$requestSource attemptIndex=$attemptIndex " +
+                    "code=${GeminiErrorCode.UPSTREAM_TIMEOUT.code} httpStatus=none " +
+                    "model=${model ?: "none"} endpoint=${endpoint ?: "none"} provider=${provider ?: "unknown"} " +
+                    safeErrSummary(e)
+            )
+        }
+    }
+
     internal fun recordAndFormatAiError(e: Throwable, fallback: String, source: String): String {
         val code = when (e) {
             is GeminiApiException -> e.code
@@ -809,10 +842,39 @@ class AiWorkspaceViewModel(
             is IOException -> GeminiErrorCode.NETWORK_ERROR.code
             else -> GeminiErrorCode.SERVER_ERROR.code
         }
-        val httpStatus = (e as? GeminiApiException)?.httpStatus ?: 0
+        val apiEx = e as? GeminiApiException
+        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        val httpStatus = apiEx?.httpStatus ?: 0
+        val model = apiEx?.model?.takeIf { it.isNotBlank() }
+        val endpoint = apiEx?.endpoint?.takeIf { it.isNotBlank() }
+        val attestationProvider = apiEx?.attestationProvider?.takeIf { it.isNotBlank() }
+            ?: appCheckSnap.providerName.takeIf { it.isNotBlank() }
+        val attemptId = apiEx?.attemptId?.takeIf { it.isNotBlank() }
+        val requestSource = apiEx?.requestSource?.takeIf { it.isNotBlank() } ?: source
+        val attemptIndex = apiEx?.attemptIndex?.takeIf { it.isNotBlank() }
         val formatted = formatAiError(e, fallback)
-        GeminiRuntimeState.recordError(code, formatted, httpStatus = httpStatus)
-        Log.e(TAG, "AI failure [$source] code=$code http=$httpStatus msg=$formatted", e)
+        GeminiRuntimeState.recordError(
+            code = code,
+            message = formatted,
+            httpStatus = httpStatus,
+            model = model,
+            attestationProvider = attestationProvider,
+            endpoint = endpoint,
+            attemptId = attemptId,
+            requestSource = requestSource,
+            attemptIndex = attemptIndex
+        )
+        runCatching {
+            Log.e(
+                TAG,
+                "AI failure attemptId=${attemptId ?: "none"} requestSource=$requestSource " +
+                    "attemptIndex=${attemptIndex ?: "none"} code=$code " +
+                    "httpStatus=${if (httpStatus > 0) httpStatus else "none"} " +
+                    "model=${model ?: "none"} endpoint=${endpoint ?: "none"} " +
+                    "provider=${attestationProvider ?: "unknown"} exceptionClass=${e::class.java.name} " +
+                    "causeChain=[${describeExceptionClassChain(e)}] msg=\"${redactSecrets(formatted)}\""
+            )
+        }
         return formatted
     }
 

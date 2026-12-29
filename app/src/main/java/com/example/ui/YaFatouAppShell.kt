@@ -62,12 +62,17 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.core.AdConsentUiState
+import com.example.core.AdMobConfig
+import com.example.core.AdMobManager
 import com.example.core.VocationalProgressStore
 import com.example.data.YaFatouAiService
 import com.example.model.AiSpace
+import com.example.model.AiStreamState
 import com.example.model.UiState
 import com.example.model.UserProfile
 import com.example.model.VocationalProgressSnapshot
+import com.example.ui.components.AdMobAdaptiveBanner
 import com.example.ui.components.ConnectionStatusBanner
 import com.example.ui.components.YaFatouBrandBadge
 import com.example.ui.screens.ChatScreen
@@ -122,6 +127,8 @@ fun YaFatouAppShell(
     userDataViewModel: UserDataViewModel,
     aiViewModel: AiWorkspaceViewModel,
     aiService: YaFatouAiService,
+    adMobManager: AdMobManager? = null,
+    onOpenAdPrivacyOptions: () -> Unit = {},
     onThemeChanged: (AppThemeMode) -> Unit
 ) {
     val navController = rememberNavController()
@@ -160,6 +167,9 @@ fun YaFatouAppShell(
     val partialTranscript by aiViewModel.voiceManager.partialTranscript.collectAsStateWithLifecycle()
     val isSpeaking by aiViewModel.voiceManager.isSpeaking.collectAsStateWithLifecycle()
     val voiceError by aiViewModel.voiceManager.voiceError.collectAsStateWithLifecycle()
+
+    val fallbackConsentFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(AdConsentUiState()) }
+    val adConsentState by (adMobManager?.state ?: fallbackConsentFlow).collectAsStateWithLifecycle()
 
     val profile = (profileUiState as? UiState.Success)?.data ?: UserProfile(userId = sessionKey)
 
@@ -340,6 +350,27 @@ fun YaFatouAppShell(
                         }
                     }
 
+                    // Anchored Adaptive AdMob Banner strictly below the YA FATOU AI header
+                    val isBannerVisible = AdMobConfig.shouldDisplayBannerAd(
+                        currentRoute = currentRoute,
+                        mainRoute = ROUTE_CHAT,
+                        isOnline = isOnline,
+                        canRequestAds = adConsentState.canRequestAds,
+                        isProfileLoadingOrError = profileUiState is UiState.Loading || profileUiState is UiState.Error,
+                        isMessagesLoadingOrError = activeMessagesState is UiState.Loading || activeMessagesState is UiState.Error,
+                        isChatBusyOrError = chatStreamState is AiStreamState.Loading ||
+                            chatStreamState is AiStreamState.Streaming ||
+                            chatStreamState is AiStreamState.Error
+                    )
+                    val shouldMountAdView = currentRoute == ROUTE_CHAT &&
+                        isOnline &&
+                        adConsentState.canRequestAds &&
+                        adConsentState.isMobileAdsInitialized
+                    AdMobAdaptiveBanner(
+                        shouldMountAdView = shouldMountAdView,
+                        isBannerVisible = isBannerVisible
+                    )
+
                     ConnectionStatusBanner(
                         isOnline = isOnline,
                         useEmeraldPalette = currentRoute == ROUTE_TOOL_PRO_TRAINING
@@ -485,6 +516,8 @@ fun YaFatouAppShell(
                                     profile = profile,
                                     isOnline = isOnline,
                                     aiService = aiService,
+                                    isAdPrivacyOptionsRequired = adConsentState.isPrivacyOptionsRequired,
+                                    onOpenAdPrivacyOptions = onOpenAdPrivacyOptions,
                                     onSavePreferences = { name, lang, level, theme, webDef, autoTts, reasoning ->
                                         onThemeChanged(theme)
                                         userDataViewModel.updateUserPreferences(

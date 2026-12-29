@@ -51,6 +51,8 @@ fun ProfileAndSettingsScreen(
     profile: UserProfile,
     isOnline: Boolean,
     aiService: YaFatouAiService,
+    isAdPrivacyOptionsRequired: Boolean = false,
+    onOpenAdPrivacyOptions: () -> Unit = {},
     onSavePreferences: (
         displayName: String,
         language: String,
@@ -291,6 +293,18 @@ fun ProfileAndSettingsScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Consulter la politique de confidentialité")
             }
+            if (isAdPrivacyOptionsRequired) {
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onOpenAdPrivacyOptions,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("ad_privacy_options_button")
+                ) {
+                    Text("Gérer le consentement publicitaire")
+                }
+            }
         }
     }
 
@@ -304,7 +318,7 @@ private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
     val glow = LocalYaFatouGlow.current
     val sections = listOf(
         "1. Mode invité & principe général" to
-            "YA FATOU AI fonctionne sans compte obligatoire, sans clé API Gemini personnelle, sans publicité et sans vente de données.",
+            "YA FATOU AI fonctionne sans compte obligatoire, sans clé API Gemini personnelle et sans vente de données personnelles. L'accès gratuit peut être financé par une bannière publicitaire Google AdMob sur l'écran principal.",
         "2. Intelligence artificielle (Gemini / Firebase)" to
             "Lorsque vous posez une question, votre message, l'historique récent de la discussion active et la pièce jointe sélectionnée sont envoyés en HTTPS chiffré vers Google / Firebase (Firebase AI Logic) uniquement pour générer votre réponse.",
         "3. Caméra, galerie & documents" to
@@ -318,7 +332,9 @@ private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
         "7. Stockage local & sauvegarde Android" to
             "Vos conversations et préférences sont enregistrées sur cet appareil (Room / DataStore). Les caches photo et les préférences techniques App Check / Firebase sont exclus des sauvegardes Android.",
         "8. Suppression & droits" to
-            "Vous pouvez supprimer vos conversations, favoris et historiques dans l'application, ou effacer toutes les données locales en désinstallant l'application. Pour les traitements Google / Firebase : policies.google.com/privacy."
+            "Vous pouvez supprimer vos conversations, favoris et historiques dans l'application, ou effacer toutes les données locales en désinstallant l'application. Pour les traitements Google / Firebase : policies.google.com/privacy.",
+        "9. Publicité & consentement (Google AdMob)" to
+            "Une bannière adaptative Google AdMob peut être affichée sous l'en-tête de l'écran principal uniquement hors chargement critique et hors erreur. Le SDK Google UMP gère votre consentement lorsque la réglementation l'exige (et le bouton « Gérer le consentement publicitaire » apparaît ici si requis). Les annonces sont filtrées en classification tout public (G) ; les profils scolaires Collège activent le mode mineur afin de limiter la personnalisation publicitaire."
     )
 
     AlertDialog(
@@ -339,7 +355,7 @@ private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "YA FATOU AI · Mise à jour : 27 décembre 2026",
+                    text = "YA FATOU AI · Mise à jour : 29 décembre 2026",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -52,12 +52,22 @@ android {
     release {
       isCrunchPngs = false
       isMinifyEnabled = false
+      buildConfigField(
+        "String",
+        "ADMOB_BANNER_AD_UNIT_ID",
+        "\"ca-app-pub-8288709684987923/6011428741\""
+      )
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      buildConfigField(
+        "String",
+        "ADMOB_BANNER_AD_UNIT_ID",
+        "\"ca-app-pub-3940256099942544/9214589741\""
+      )
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -206,6 +216,8 @@ dependencies {
   implementation(libs.firebase.appcheck.recaptcha)
   debugImplementation(libs.firebase.appcheck.debug)
   implementation(libs.okhttp)
+  implementation(libs.play.services.ads)
+  implementation(libs.user.messaging.platform)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import java.io.File
 
 private const val TAG = "CameraPhotoHelper"
@@ -55,7 +56,7 @@ fun rememberCameraPhotoLauncher(
         val uriString = pendingPhotoUriString
         pendingPhotoUriString = null
         if (success && !uriString.isNullOrBlank()) {
-            val capturedUri = Uri.parse(uriString)
+            val capturedUri = uriString.toUri()
             Log.d(TAG, "Camera photo captured successfully: $capturedUri")
             currentOnPhotoCaptured(capturedUri)
         } else {
@@ -109,7 +110,7 @@ fun rememberCameraPhotoLauncher(
 private fun cleanupTempUriIfPossible(context: Context, uriString: String?) {
     if (uriString.isNullOrBlank()) return
     runCatching {
-        val uri = Uri.parse(uriString)
+        val uri = uriString.toUri()
         val fileName = uri.lastPathSegment ?: return
         val file = File(File(context.cacheDir, "camera_photos"), fileName)
         if (file.exists() && file.length() == 0L) {

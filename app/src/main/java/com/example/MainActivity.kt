@@ -1,6 +1,7 @@
 package com.example
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -153,7 +154,13 @@ fun YaFatouRootApp(
                 aiService = aiService,
                 adMobManager = resolvedAdMobManager,
                 onRetryAdConsent = onRetryAdConsent,
-                onOpenAdPrivacyOptions = { onShowAdPrivacyOptions {} },
+                onOpenAdPrivacyOptions = {
+                    onShowAdPrivacyOptions { errMsg ->
+                        if (!errMsg.isNullOrBlank()) {
+                            Toast.makeText(context, errMsg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
                 onThemeChanged = { activeTheme = it }
             )
         }

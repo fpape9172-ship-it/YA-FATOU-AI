@@ -45,6 +45,7 @@ import com.example.ui.screens.ImageGeneratorScreen
 import com.example.ui.screens.ProfileAndSettingsScreen
 import com.example.ui.screens.StudiesAndCodeScreen
 import com.example.ui.screens.ToolsHubScreen
+import com.example.ui.screens.createSharedImageUri
 import com.example.ui.theme.AppThemeMode
 import com.example.ui.theme.YaFatouAiTheme
 import com.example.viewmodel.AiWorkspaceViewModel
@@ -79,11 +80,21 @@ class YaFatouRobolectricTest {
     @Before
     fun setUp() {
         GeminiRuntimeState.resetForTest()
+        clearFileProviderCacheForRobolectric()
     }
 
     @After
     fun tearDown() {
         GeminiRuntimeState.resetForTest()
+        clearFileProviderCacheForRobolectric()
+    }
+
+    private fun clearFileProviderCacheForRobolectric() {
+        runCatching {
+            val field = androidx.core.content.FileProvider::class.java.getDeclaredField("sCache")
+            field.isAccessible = true
+            (field.get(null) as? MutableMap<*, *>)?.clear()
+        }
     }
 
     @Test
@@ -484,6 +495,37 @@ class YaFatouRobolectricTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("image_gallery_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("image_camera_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun imageGeneratorSuccessExposesSaveAndShareButtonsAndCreatesSharedFileProviderUri() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sampleBmp = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        try {
+            val sharedUri = createSharedImageUri(context, sampleBmp)
+            assertEquals("content", sharedUri.scheme)
+            assertEquals("${context.packageName}.fileprovider", sharedUri.authority)
+            assertTrue(sharedUri.toString().contains("shared_images"))
+
+            composeTestRule.setContent {
+                YaFatouAiTheme {
+                    ImageGeneratorScreen(
+                        imageState = ImageGenUiState.Success(
+                            bitmap = sampleBmp,
+                            prompt = "Architecture émeraude"
+                        ),
+                        onGenerate = { _, _ -> },
+                        onBack = {}
+                    )
+                }
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("image_generated_preview").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("image_save_button").performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithTag("image_share_button").performScrollTo().assertIsDisplayed()
+        } finally {
+            sampleBmp.recycle()
+        }
     }
 
     @Test

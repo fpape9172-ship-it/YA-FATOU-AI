@@ -9,9 +9,12 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.AppCheckDiagnosticState
 import com.example.core.GeminiApiException
+import com.example.core.GeminiDirectDefaults
 import com.example.core.GeminiErrorCode
 import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
+import com.example.data.ImageErrorCategory
+import com.example.data.ImageQuotaRetryPolicy
 import com.example.data.SchematicIntentDetector
 import com.example.data.SchematicIntentResult
 import com.example.data.SchematicMessageCodec
@@ -74,7 +77,9 @@ class AiWorkspaceViewModel(
     private val webSearchService: WebSearchService,
     private val userDataRepository: UserDataRepository,
     val voiceManager: VoiceAssistantManager,
-    private val networkMonitor: NetworkMonitor
+    private val networkMonitor: NetworkMonitor,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val jitterProvider: () -> Double = { kotlin.random.Random.nextDouble() }
 ) : ViewModel() {
 
     private val _chatStreamState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
@@ -107,8 +112,14 @@ class AiWorkspaceViewModel(
     private val _imageGenState = MutableStateFlow<ImageGenUiState>(ImageGenUiState.Idle)
     val imageGenState: StateFlow<ImageGenUiState> = _imageGenState.asStateFlow()
 
+    private val _imageDraftReferenceBitmap = MutableStateFlow<Bitmap?>(null)
+    val imageDraftReferenceBitmap: StateFlow<Bitmap?> = _imageDraftReferenceBitmap.asStateFlow()
+
     private var lastFailedChatTurn: PendingChatTurn? = null
     private var activeChatJob: Job? = null
+    private var activeImageJob: Job? = null
+    private var consecutiveTemporaryImageFailures: Int = 0
+    private var imageCooldownUntilMs: Long = 0L
 
     fun retryLastChatTurn() {
         val pending = lastFailedChatTurn ?: return
@@ -757,6 +768,10 @@ class AiWorkspaceViewModel(
         }
     }
 
+    fun updateImageDraftReferenceBitmap(bitmap: Bitmap?) {
+        _imageDraftReferenceBitmap.value = bitmap
+    }
+
     fun generateAiImage(
         prompt: String,
         referenceBitmap: Bitmap? = null,
@@ -764,32 +779,180 @@ class AiWorkspaceViewModel(
     ) {
         val clean = prompt.trim()
         if (clean.isBlank()) return
-        if (!networkMonitor.isCurrentlyOnline()) {
-            _imageGenState.value = ImageGenUiState.Error("Connexion Internet requise pour générer une image.")
+        if (activeImageJob?.isActive == true) {
+            Log.w(TAG, "generateAiImage ignored: an image generation request is already active.")
             return
         }
-        viewModelScope.launch {
+        val nowMs = clockMs()
+        if (nowMs < imageCooldownUntilMs) {
+            val remainingMs = (imageCooldownUntilMs - nowMs).coerceAtLeast(1L)
+            val remainingSec = ((remainingMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+            val currentError = _imageGenState.value as? ImageGenUiState.Error
+            val attemptId = newAttemptId()
+            GeminiRuntimeState.recordImageTelemetry(
+                incrementCooldownBlocked = true,
+                retryDelayMs = remainingMs,
+                cooldownUntilMs = imageCooldownUntilMs
+            )
+            runCatching {
+                Log.w(
+                    TAG,
+                    ImageQuotaRetryPolicy.formatSafeImageTelemetry(
+                        attemptId = attemptId,
+                        status = "blocked_cooldown",
+                        category = currentError?.errorCode ?: GeminiErrorCode.QUOTA_EXCEEDED.code,
+                        errorCode = currentError?.errorCode ?: GeminiErrorCode.QUOTA_EXCEEDED.code,
+                        httpStatus = currentError?.httpStatus ?: 0,
+                        retryDelayMs = remainingMs,
+                        temporary = true,
+                        cooldownBlocked = true
+                    )
+                )
+            }
+            _imageGenState.value = (currentError ?: ImageGenUiState.Error(
+                message = com.example.data.IMAGE_QUOTA_EXCEEDED_USER_MESSAGE,
+                errorCode = GeminiErrorCode.QUOTA_EXCEEDED.code,
+                httpStatus = 429,
+                isQuotaError = true,
+                isTemporary = true
+            )).copy(
+                retryAfterSeconds = remainingSec,
+                cooldownUntilMs = imageCooldownUntilMs
+            )
+            return
+        }
+        if (!networkMonitor.isCurrentlyOnline()) {
+            _imageGenState.value = ImageGenUiState.Error(
+                message = "Connexion Internet requise pour générer une image.",
+                errorCode = GeminiErrorCode.NETWORK_ERROR.code,
+                isQuotaError = false,
+                isTemporary = false
+            )
+            return
+        }
+        activeImageJob = viewModelScope.launch {
+            val attemptId = newAttemptId()
+            GeminiRuntimeState.recordImageTelemetry(incrementAttempt = true)
             _imageGenState.value = ImageGenUiState.Loading
             try {
+                // Single controlled attempt per user action; never auto-retry billable image generation.
                 val bitmap = aiService.generateImage(clean, referenceBitmap)
                 if (bitmap != null) {
-                    GeminiRuntimeState.recordSuccess("Image IA")
+                    consecutiveTemporaryImageFailures = 0
+                    imageCooldownUntilMs = 0L
+                    GeminiRuntimeState.recordImageTelemetry(
+                        errorCategory = "SUCCESS",
+                        retryDelayMs = 0L,
+                        cooldownUntilMs = 0L
+                    )
+                    GeminiRuntimeState.recordSuccess(
+                        source = "Image IA",
+                        model = GeminiDirectDefaults.IMAGE_MODEL,
+                        attemptId = attemptId,
+                        attemptIndex = "1/1"
+                    )
                     onSuccess()
                     _imageGenState.value = ImageGenUiState.Success(bitmap, clean)
                 } else {
-                    _imageGenState.value = ImageGenUiState.Error("Aucune image n'a été retournée par le serveur.")
+                    val emptyEx = GeminiApiException(
+                        code = GeminiErrorCode.EMPTY_IMAGE.code,
+                        httpStatus = 0,
+                        message = "Aucune image retournée par le serveur.",
+                        endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+                        model = GeminiDirectDefaults.IMAGE_MODEL,
+                        attemptId = attemptId,
+                        requestSource = "Image IA",
+                        attemptIndex = "1/1"
+                    )
+                    handleImageGenerationFailure(emptyEx, attemptId)
                 }
             } catch (e: TimeoutCancellationException) {
-                recordTimeoutError(e, "Génération d'image expirée.", "Image IA")
-                _imageGenState.value = ImageGenUiState.Error("Génération d'image expirée après 60 secondes.")
+                handleImageGenerationFailure(e, attemptId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _imageGenState.value = ImageGenUiState.Error(
-                    recordAndFormatAiError(e, "Échec de la génération d'image.", "Image IA")
-                )
+                handleImageGenerationFailure(e, attemptId)
             }
         }
+    }
+
+    private fun handleImageGenerationFailure(e: Throwable, fallbackAttemptId: String) {
+        val apiEx = e as? GeminiApiException
+        val attemptId = apiEx?.attemptId?.takeIf { it.isNotBlank() } ?: fallbackAttemptId
+        val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        val decision = ImageQuotaRetryPolicy.classify(
+            e = e,
+            consecutiveTemporaryFailures = consecutiveTemporaryImageFailures,
+            appCheckState = appCheckSnap,
+            modelName = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
+            jitterFactorProvider = jitterProvider
+        )
+        val nowMs = clockMs()
+        if (decision.isTemporary) {
+            consecutiveTemporaryImageFailures = decision.nextTemporaryFailureCount
+            imageCooldownUntilMs = nowMs + decision.retryDelayMs
+        } else {
+            consecutiveTemporaryImageFailures = 0
+            imageCooldownUntilMs = 0L
+        }
+        val retryAfterSec = if (decision.retryDelayMs > 0L) {
+            ((decision.retryDelayMs + 999L) / 1000L).toInt().coerceAtLeast(1)
+        } else {
+            0
+        }
+        val cooldownTargetMs = if (decision.retryDelayMs > 0L) imageCooldownUntilMs else 0L
+        val endpoint = apiEx?.endpoint?.takeIf { it.isNotBlank() }
+            ?: if (decision.category == ImageErrorCategory.APP_CHECK) {
+                GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+            } else {
+                GeminiDirectDefaults.AI_ENDPOINT_URL
+            }
+        val provider = apiEx?.attestationProvider?.takeIf { it.isNotBlank() }
+            ?: appCheckSnap.providerName.takeIf { it.isNotBlank() }
+
+        GeminiRuntimeState.recordImageTelemetry(
+            incrementQuotaExceeded = decision.category == ImageErrorCategory.QUOTA_EXCEEDED,
+            errorCategory = decision.category.name,
+            retryDelayMs = decision.retryDelayMs,
+            cooldownUntilMs = cooldownTargetMs
+        )
+        GeminiRuntimeState.recordError(
+            code = decision.code,
+            message = decision.userMessage,
+            httpStatus = decision.httpStatus,
+            model = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
+            attestationProvider = provider,
+            endpoint = endpoint,
+            attemptId = attemptId,
+            requestSource = "Image IA",
+            attemptIndex = apiEx?.attemptIndex?.takeIf { it.isNotBlank() } ?: "1/1"
+        )
+        runCatching {
+            Log.e(
+                TAG,
+                ImageQuotaRetryPolicy.formatSafeImageTelemetry(
+                    attemptId = attemptId,
+                    status = "failed_final",
+                    category = decision.category.name,
+                    errorCode = decision.code,
+                    httpStatus = decision.httpStatus,
+                    retryDelayMs = decision.retryDelayMs,
+                    temporary = decision.isTemporary,
+                    cooldownBlocked = false,
+                    modelName = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
+                    endpoint = endpoint
+                )
+            )
+        }
+        _imageGenState.value = ImageGenUiState.Error(
+            message = decision.userMessage,
+            errorCode = decision.code,
+            httpStatus = decision.httpStatus,
+            isQuotaError = decision.category == ImageErrorCategory.QUOTA_EXCEEDED,
+            isTemporary = decision.isTemporary,
+            retryAfterSeconds = retryAfterSec,
+            cooldownUntilMs = cooldownTargetMs
+        )
     }
 
     override fun onCleared() {

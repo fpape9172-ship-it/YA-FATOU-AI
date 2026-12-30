@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -27,10 +26,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Public
@@ -52,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
 import com.example.data.WebSearchBundle
@@ -87,7 +88,7 @@ fun WebSearchScreen(
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val glow = LocalYaFatouGlow.current
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -151,7 +152,7 @@ fun WebSearchScreen(
                 Surface(
                     onClick = {
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(snippet.url)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, snippet.url.toUri()))
                         }
                     },
                     shape = MaterialTheme.shapes.medium,
@@ -185,7 +186,7 @@ fun WebSearchScreen(
                             )
                         }
                         Icon(
-                            imageVector = Icons.Default.OpenInNew,
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = "Ouvrir le lien",
                             tint = glow.neonAccent,
                             modifier = Modifier.size(18.dp)
@@ -218,9 +219,9 @@ fun TranslatorScreen(
         "Français", "Anglais", "Espagnol", "Arabe", "Wolof",
         "Allemand", "Portugais", "Italien", "Chinois", "Japonais"
     )
-    var sourceLang by remember { mutableStateOf("Français") }
-    var targetLang by remember { mutableStateOf("Anglais") }
-    var inputText by remember { mutableStateOf("") }
+    var sourceLang by rememberSaveable { mutableStateOf("Français") }
+    var targetLang by rememberSaveable { mutableStateOf("Anglais") }
+    var inputText by rememberSaveable { mutableStateOf("") }
 
     val audioPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -376,7 +377,7 @@ fun DocumentAnalyzerScreen(
     val glow = LocalYaFatouGlow.current
 
     var selectedAttachment by remember { mutableStateOf<MediaAttachment?>(null) }
-    var instruction by remember { mutableStateOf("Résume les points clés et analyse la structure en détail.") }
+    var instruction by rememberSaveable { mutableStateOf("Résume les points clés et analyse la structure en détail.") }
 
     val quickPresets = listOf(
         "Résume les points clés et conclusions",

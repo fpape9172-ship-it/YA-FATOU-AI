@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.BookmarkAdd
@@ -52,7 +53,6 @@ import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -70,6 +70,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -128,13 +129,13 @@ fun ChatScreen(
     val glow = LocalYaFatouGlow.current
     val listState = rememberLazyListState()
 
-    var inputText by remember { mutableStateOf("") }
+    var inputText by rememberSaveable { mutableStateOf("") }
     var pendingAttachment by remember { mutableStateOf<MediaAttachment?>(null) }
     var isLoadingAttachment by remember { mutableStateOf(false) }
 
-    var webSearchOn by remember(profile.webSearchDefault) { mutableStateOf(profile.webSearchDefault) }
-    var autoReadOn by remember(profile.autoReadAloud) { mutableStateOf(profile.autoReadAloud) }
-    var reasoningMode by remember(profile.reasoningMode) {
+    var webSearchOn by rememberSaveable(profile.webSearchDefault) { mutableStateOf(profile.webSearchDefault) }
+    var autoReadOn by rememberSaveable(profile.autoReadAloud) { mutableStateOf(profile.autoReadAloud) }
+    var reasoningMode by rememberSaveable(profile.reasoningMode) {
         mutableStateOf(
             ReasoningMode.entries.firstOrNull { it.name == profile.reasoningMode }
                 ?: ReasoningMode.BALANCED
@@ -258,7 +259,7 @@ fun ChatScreen(
                 onClick = { autoReadOn = !autoReadOn },
                 label = { Text("Lecture Auto") },
                 leadingIcon = {
-                    Icon(Icons.Default.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(16.dp))
                 },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -893,7 +894,7 @@ private fun ChatBubble(
                                 onClick = { if (isSpeaking) onStopSpeak() else onSpeak(displayContent) }
                             ) {
                                 Icon(
-                                    imageVector = if (isSpeaking) Icons.Default.Stop else Icons.Default.VolumeUp,
+                                    imageVector = if (isSpeaking) Icons.Default.Stop else Icons.AutoMirrored.Filled.VolumeUp,
                                     contentDescription = "Écouter",
                                     modifier = Modifier.size(18.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant

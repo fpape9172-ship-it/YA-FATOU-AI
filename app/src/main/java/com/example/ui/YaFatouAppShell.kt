@@ -166,6 +166,7 @@ fun YaFatouAppShell(
     val docAnalyzerState by aiViewModel.docAnalyzerState.collectAsStateWithLifecycle()
     val voiceAssistantState by aiViewModel.voiceAssistantState.collectAsStateWithLifecycle()
     val imageGenState by aiViewModel.imageGenState.collectAsStateWithLifecycle()
+    val imageDraftReferenceBitmap by aiViewModel.imageDraftReferenceBitmap.collectAsStateWithLifecycle()
 
     val isListening by aiViewModel.voiceManager.isListening.collectAsStateWithLifecycle()
     val partialTranscript by aiViewModel.voiceManager.partialTranscript.collectAsStateWithLifecycle()
@@ -611,7 +612,11 @@ fun YaFatouAppShell(
                                             referenceBitmap = refBmp
                                         )
                                     },
-                                    onBack = { navController.popBackStack() }
+                                    onBack = { navController.popBackStack() },
+                                    initialReferenceBitmap = imageDraftReferenceBitmap,
+                                    onReferenceBitmapChanged = { bmp ->
+                                        aiViewModel.updateImageDraftReferenceBitmap(bmp)
+                                    }
                                 )
                             }
 

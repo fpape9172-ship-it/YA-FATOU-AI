@@ -3,9 +3,11 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.widget.Toast
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -40,14 +43,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -60,10 +64,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +84,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
 import com.example.model.AiStreamState
@@ -84,22 +92,75 @@ import com.example.model.ImageGenUiState
 import com.example.ui.components.NeonGlowCard
 import com.example.ui.components.StreamingAiOutputCard
 import com.example.ui.theme.LocalYaFatouGlow
+import java.io.File
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
 fun ImageGeneratorScreen(
     imageState: ImageGenUiState,
     onGenerate: (String, Bitmap?) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    initialReferenceBitmap: Bitmap? = null,
+    onReferenceBitmapChanged: (Bitmap?) -> Unit = {},
+    clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val glow = LocalYaFatouGlow.current
 
-    var prompt by remember { mutableStateOf("") }
-    var selectedStyle by remember { mutableStateOf("Futuriste Émeraude") }
-    var referenceBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var selectedStyle by rememberSaveable { mutableStateOf("Futuriste Émeraude") }
+    var referenceBitmap by remember(initialReferenceBitmap) { mutableStateOf<Bitmap?>(initialReferenceBitmap) }
+    var pendingSaveBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+    val saveDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/png")
+    ) { uri ->
+        val bmp = pendingSaveBitmap
+        pendingSaveBitmap = null
+        if (uri != null && bmp != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        "Compression PNG impossible."
+                    }
+                } ?: throw IllegalStateException("Flux de destination indisponible.")
+                Toast.makeText(context, "Image enregistrée avec succès.", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    err.localizedMessage ?: "Échec de l'enregistrement",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    var remainingCooldownSec by remember(imageState) {
+        mutableIntStateOf(
+            if (imageState is ImageGenUiState.Error && imageState.cooldownUntilMs > 0L) {
+                ((imageState.cooldownUntilMs - clockMs() + 999L) / 1000L).toInt().coerceAtLeast(0)
+            } else {
+                0
+            }
+        )
+    }
+
+    LaunchedEffect(imageState) {
+        val cooldownUntil = (imageState as? ImageGenUiState.Error)?.cooldownUntilMs ?: 0L
+        if (cooldownUntil > 0L) {
+            while (true) {
+                val left = ((cooldownUntil - clockMs() + 999L) / 1000L).toInt().coerceAtLeast(0)
+                remainingCooldownSec = left
+                if (left <= 0) break
+                delay(1000L)
+            }
+        } else {
+            remainingCooldownSec = 0
+        }
+    }
 
     val styles = listOf(
         "Futuriste Émeraude",
@@ -118,7 +179,9 @@ fun ImageGeneratorScreen(
                     .onSuccess { att ->
                         val bytes = att.inlineBytes
                         if (bytes != null) {
-                            referenceBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            referenceBitmap = decoded
+                            onReferenceBitmapChanged(decoded)
                         }
                     }
                     .onFailure {
@@ -136,7 +199,9 @@ fun ImageGeneratorScreen(
                     .onSuccess { att ->
                         val bytes = att.inlineBytes
                         if (bytes != null) {
-                            referenceBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            referenceBitmap = decoded
+                            onReferenceBitmapChanged(decoded)
                         }
                     }
                     .onFailure {
@@ -217,7 +282,13 @@ fun ImageGeneratorScreen(
                     Text("Caméra")
                 }
                 if (referenceBitmap != null) {
-                    IconButton(onClick = { referenceBitmap = null }) {
+                    IconButton(
+                        onClick = {
+                            referenceBitmap = null
+                            onReferenceBitmapChanged(null)
+                        },
+                        modifier = Modifier.testTag("image_clear_reference_button")
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = "Retirer l'image de référence")
                     }
                 }
@@ -232,6 +303,7 @@ fun ImageGeneratorScreen(
                     modifier = Modifier
                         .size(96.dp)
                         .clip(MaterialTheme.shapes.small)
+                        .testTag("image_reference_preview")
                 )
             }
 
@@ -241,7 +313,7 @@ fun ImageGeneratorScreen(
                     val fullPrompt = "$prompt. Style: $selectedStyle"
                     onGenerate(fullPrompt, referenceBitmap)
                 },
-                enabled = prompt.isNotBlank() && imageState !is ImageGenUiState.Loading,
+                enabled = prompt.isNotBlank() && imageState !is ImageGenUiState.Loading && remainingCooldownSec <= 0,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
@@ -249,7 +321,13 @@ fun ImageGeneratorScreen(
             ) {
                 Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(if (referenceBitmap != null) "Retoucher avec YA FATOU AI" else "Générer l'image")
+                Text(
+                    when {
+                        remainingCooldownSec > 0 -> "Patientez ${remainingCooldownSec}s avant de réessayer"
+                        referenceBitmap != null -> "Retoucher avec YA FATOU AI"
+                        else -> "Générer l'image"
+                    }
+                )
             }
         }
 
@@ -283,15 +361,41 @@ fun ImageGeneratorScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(MaterialTheme.shapes.medium)
+                            .testTag("image_generated_preview")
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = { saveBitmapToGallery(context, imageState.bitmap) },
-                        modifier = Modifier.fillMaxWidth()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Enregistrer dans la galerie")
+                        Button(
+                            onClick = {
+                                val savedToGallery = saveBitmapToGallery(context, imageState.bitmap)
+                                if (!savedToGallery) {
+                                    pendingSaveBitmap = imageState.bitmap
+                                    saveDocumentLauncher.launch("yafatou_ai_${System.currentTimeMillis()}.png")
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("image_save_button")
+                        ) {
+                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Enregistrer")
+                        }
+                        OutlinedButton(
+                            onClick = { shareGeneratedBitmap(context, imageState.bitmap) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("image_share_button")
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Partager")
+                        }
                     }
                 }
             }
@@ -301,14 +405,27 @@ fun ImageGeneratorScreen(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.errorContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("image_error_card")
                 ) {
-                    Text(
-                        text = imageState.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(16.dp)
-                    )
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = imageState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.testTag("image_error_message")
+                        )
+                        if (remainingCooldownSec > 0) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Nouvelle tentative manuelle possible dans ${remainingCooldownSec} s.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.testTag("image_cooldown_hint")
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -335,8 +452,8 @@ fun VoiceAssistantScreen(
     val context = LocalContext.current
     val glow = LocalYaFatouGlow.current
 
-    var manualTranscript by remember { mutableStateOf("") }
-    var autoSpeakReply by remember { mutableStateOf(true) }
+    var manualTranscript by rememberSaveable { mutableStateOf("") }
+    var autoSpeakReply by rememberSaveable { mutableStateOf(true) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -466,7 +583,7 @@ fun VoiceAssistantScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.VolumeUp, contentDescription = null, tint = glow.neonAccent)
+                    Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, tint = glow.neonAccent)
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Lire automatiquement la réponse", style = MaterialTheme.typography.bodyMedium)
                 }
@@ -509,29 +626,69 @@ fun VoiceAssistantScreen(
     }
 }
 
-private fun saveBitmapToGallery(context: Context, bitmap: Bitmap) {
-    runCatching {
+private fun saveBitmapToGallery(context: Context, bitmap: Bitmap): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        // Android 7–9 uses zero-permission SAF CreateDocument picker rather than requesting WRITE_EXTERNAL_STORAGE.
+        return false
+    }
+    return runCatching {
         val filename = "yafatou_ai_${System.currentTimeMillis()}.png"
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, filename)
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/YaFatouAI")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/YaFatouAI")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw IllegalStateException("Impossible d'accéder à la galerie.")
         context.contentResolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            context.contentResolver.update(uri, values, null, null)
-        }
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                "Compression PNG impossible."
+            }
+        } ?: throw IllegalStateException("Flux galerie indisponible.")
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        context.contentResolver.update(uri, values, null, null)
         Toast.makeText(context, "Image enregistrée dans Pictures/YaFatouAI", Toast.LENGTH_LONG).show()
-    }.onFailure {
-        Toast.makeText(context, it.localizedMessage ?: "Échec de l'enregistrement", Toast.LENGTH_LONG).show()
+        true
+    }.getOrElse { false }
+}
+
+internal fun createSharedImageUri(context: Context, bitmap: Bitmap): Uri {
+    val shareDir = File(context.cacheDir, "shared_images").apply {
+        if (!exists()) mkdirs()
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            listFiles()?.forEach { file ->
+                if (file.isFile && file.lastModified() in 1 until cutoff) {
+                    file.delete()
+                }
+            }
+        }
+    }
+    val outFile = File(shareDir, "yafatou_share_${System.currentTimeMillis()}.png")
+    outFile.outputStream().use { out ->
+        check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+            "Compression PNG impossible."
+        }
+    }
+    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+}
+
+private fun shareGeneratedBitmap(context: Context, bitmap: Bitmap) {
+    runCatching {
+        val uri = createSharedImageUri(context, bitmap)
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Partager l'image YA FATOU AI"))
+    }.onFailure { err ->
+        Toast.makeText(
+            context,
+            err.localizedMessage ?: "Impossible de partager l'image.",
+            Toast.LENGTH_LONG
+        ).show()
     }
 }

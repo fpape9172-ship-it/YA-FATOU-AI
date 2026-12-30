@@ -55,7 +55,13 @@ data class GeminiRuntimeSnapshot(
     val lastWebSearchMs: Long = 0L,
     val lastAttemptId: String? = null,
     val lastRequestSource: String? = null,
-    val lastAttemptIndex: String? = null
+    val lastAttemptIndex: String? = null,
+    val imageAttemptCount: Int = 0,
+    val imageQuotaExceededCount: Int = 0,
+    val imageCooldownBlockedCount: Int = 0,
+    val lastImageErrorCategory: String? = null,
+    val lastImageRetryDelayMs: Long = 0L,
+    val lastImageCooldownUntilMs: Long = 0L
 )
 
 object GeminiRuntimeState {
@@ -157,6 +163,25 @@ object GeminiRuntimeState {
             lastAttemptId = attemptId?.takeIf { it.isNotBlank() },
             lastRequestSource = requestSource?.takeIf { it.isNotBlank() },
             lastAttemptIndex = attemptIndex?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    fun recordImageTelemetry(
+        incrementAttempt: Boolean = false,
+        incrementQuotaExceeded: Boolean = false,
+        incrementCooldownBlocked: Boolean = false,
+        errorCategory: String? = null,
+        retryDelayMs: Long? = null,
+        cooldownUntilMs: Long? = null
+    ) {
+        val current = _stateFlow.value
+        _stateFlow.value = current.copy(
+            imageAttemptCount = current.imageAttemptCount + if (incrementAttempt) 1 else 0,
+            imageQuotaExceededCount = current.imageQuotaExceededCount + if (incrementQuotaExceeded) 1 else 0,
+            imageCooldownBlockedCount = current.imageCooldownBlockedCount + if (incrementCooldownBlocked) 1 else 0,
+            lastImageErrorCategory = errorCategory ?: current.lastImageErrorCategory,
+            lastImageRetryDelayMs = retryDelayMs ?: current.lastImageRetryDelayMs,
+            lastImageCooldownUntilMs = cooldownUntilMs ?: current.lastImageCooldownUntilMs
         )
     }
 

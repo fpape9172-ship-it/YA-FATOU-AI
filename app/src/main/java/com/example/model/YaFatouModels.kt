@@ -169,5 +169,13 @@ sealed interface ImageGenUiState {
         val bitmap: android.graphics.Bitmap,
         val prompt: String
     ) : ImageGenUiState
-    data class Error(val message: String) : ImageGenUiState
+    data class Error(
+        val message: String,
+        val errorCode: String? = null,
+        val httpStatus: Int = 0,
+        val isQuotaError: Boolean = false,
+        val isTemporary: Boolean = false,
+        val retryAfterSeconds: Int = 0,
+        val cooldownUntilMs: Long = 0L
+    ) : ImageGenUiState
 }

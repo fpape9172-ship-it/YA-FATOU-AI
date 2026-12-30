@@ -248,6 +248,7 @@ internal fun collectExceptionChainText(e: Throwable, maxDepth: Int = 5): String 
  * Such errors must NEVER fail over to another Gemini model or be mapped as HTTP 500.
  */
 internal fun isAppCheckFailureChain(e: Throwable, maxDepth: Int = 5): Boolean {
+    if (hasQuotaExceededInChain(e, maxDepth)) return false
     val visited = mutableSetOf<Throwable>()
     var current: Throwable? = e
     var depth = 0
@@ -322,7 +323,7 @@ internal fun isTruncatedOrMalformedJsonFailure(e: Throwable): Boolean {
  */
 internal fun isTransientFirebaseAiFailure(e: Throwable): Boolean {
     if (isAppCheckFailureChain(e)) return false
-    if (e is RequestTimeoutException || e is QuotaExceededException) {
+    if (e is RequestTimeoutException || e is QuotaExceededException || hasQuotaExceededInChain(e)) {
         return true
     }
     if (e is GeminiApiException) {
@@ -757,10 +758,33 @@ internal fun mapFirebaseAiException(
                 attestationProvider = appCheckState.providerName
             )
         }
-        e is QuotaExceededException || explicitHttpStatus == 429 || "quota" in lower || "resource_exhausted" in lower || "rate limit" in lower -> {
+        hasQuotaExceededInChain(e) ||
+            explicitHttpStatus == 429 ||
+            "quota" in chainLower ||
+            "resource_exhausted" in chainLower ||
+            "rate limit" in chainLower ||
+            "too many requests" in chainLower -> {
             val status = explicitHttpStatus
             val diag = formatDiagnosticContext(appCheckState, modelName, effectiveEndpoint, status, step = "Appel Firebase AI Logic / Gemini")
             val statusLabel = if (status > 0) "(HTTP $status confirmé)" else "(quota dépassé détecté, sans code HTTP confirmé)"
+            runCatching {
+                Log.w(
+                    TAG,
+                    "Gemini quota exceeded mapped " + formatSafeDiagnosticLogFields(
+                        e = e,
+                        attemptId = attemptId,
+                        requestSource = requestSource,
+                        attemptIndex = attemptIndex,
+                        durationMs = durationMs,
+                        modelName = modelName,
+                        endpoint = effectiveEndpoint,
+                        providerName = appCheckState.providerName,
+                        httpStatus = status,
+                        errorCode = GeminiErrorCode.QUOTA_EXCEEDED.code,
+                        status = "mapped_quota_exceeded"
+                    )
+                )
+            }
             GeminiApiException(
                 code = GeminiErrorCode.QUOTA_EXCEEDED.code,
                 httpStatus = status,

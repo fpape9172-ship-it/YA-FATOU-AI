@@ -30,7 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -60,7 +60,7 @@ fun StudiesAndCodeScreen(
     onRunCodeWithDepth: ((prompt: String, lang: CodeLanguage, taskMode: CodeTaskMode, deepReasoning: Boolean) -> Unit)? = null
 ) {
     val glow = LocalYaFatouGlow.current
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TabRow(
@@ -125,10 +125,10 @@ private fun StudiesTabContent(
     onSaveFavorite: (String, String) -> Unit
 ) {
     val glow = LocalYaFatouGlow.current
-    var level by remember(defaultLevel) { mutableStateOf(defaultLevel) }
-    var subject by remember { mutableStateOf("Mathématiques") }
-    var studyMode by remember { mutableStateOf(StudyMode.COURSE) }
-    var topic by remember { mutableStateOf("") }
+    var level by rememberSaveable(defaultLevel) { mutableStateOf(defaultLevel) }
+    var subject by rememberSaveable { mutableStateOf("Mathématiques") }
+    var studyMode by rememberSaveable { mutableStateOf(StudyMode.COURSE) }
+    var topic by rememberSaveable { mutableStateOf("") }
 
     val subjects = listOf(
         "Mathématiques", "Physique-Chimie", "SVT", "Histoire-Géo",
@@ -263,10 +263,10 @@ private fun CodeAssistantTabContent(
     onSaveFavorite: (String, String) -> Unit
 ) {
     val glow = LocalYaFatouGlow.current
-    var codeLang by remember { mutableStateOf(CodeLanguage.KOTLIN) }
-    var taskMode by remember { mutableStateOf(CodeTaskMode.GENERATE) }
-    var prompt by remember { mutableStateOf("") }
-    var deepReasoning by remember { mutableStateOf(false) }
+    var codeLang by rememberSaveable { mutableStateOf(CodeLanguage.KOTLIN) }
+    var taskMode by rememberSaveable { mutableStateOf(CodeTaskMode.GENERATE) }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var deepReasoning by rememberSaveable { mutableStateOf(false) }
 
     val quickCodePrompts = listOf(
         "Crée un ViewModel Android avec StateFlow et gestion d'erreurs",

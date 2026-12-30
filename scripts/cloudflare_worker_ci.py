@@ -42,6 +42,7 @@ WORKERS_DEV_URL_REGEX = re.compile(
     r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.workers\.dev(?:/[^\s\"'`<>)]*)?",
     flags=re.IGNORECASE,
 )
+ANSI_ESCAPE_REGEX = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 DEFAULT_WORKER_NAME = "yafatou-ai-image-worker"
 
 
@@ -153,8 +154,8 @@ def is_workers_dev_url(url: str) -> bool:
 
 
 def cmd_extract_deploy_url(args: argparse.Namespace) -> int:
-    primary_raw = os.environ.get(args.deploy_url_env, "").strip()
-    stdout_raw = os.environ.get(args.command_output_env, "")
+    primary_raw = ANSI_ESCAPE_REGEX.sub("", os.environ.get(args.deploy_url_env, "")).strip()
+    stdout_raw = ANSI_ESCAPE_REGEX.sub("", os.environ.get(args.command_output_env, ""))
     worker_prefix = f"https://{args.worker_name.lower()}."
 
     candidates: list[str] = []
@@ -287,6 +288,7 @@ def cmd_inject_strings(args: argparse.Namespace) -> int:
         else:
             print("Aucune URL Cloudflare CI fournie : conservation de la valeur existante dans strings.xml.")
         write_github_output("configured", "true" if existing else "false")
+        write_github_output("source", "existing" if existing else "none")
         return 0
 
     try:
@@ -314,6 +316,7 @@ def cmd_inject_strings(args: argparse.Namespace) -> int:
         return 1
 
     write_github_output("configured", "true")
+    write_github_output("source", source)
     if source == "secret":
         print(f"Configured cloudflare_image_worker_url in {strings_path} from GitHub Secret (valeur masquée).")
     elif source == "deploy":

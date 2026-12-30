@@ -234,9 +234,12 @@ jobs:
         id: deploy_worker
         if: steps.cf_secrets.outputs.can_deploy == 'true'
         uses: cloudflare/wrangler-action@v3
+        env:
+          NO_COLOR: '1'
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4'
           workingDirectory: cloudflare-image-worker
           command: deploy
 
@@ -261,6 +264,24 @@ jobs:
           CF_WORKER_URL_VAR: ${{ vars.CLOUDFLARE_IMAGE_WORKER_URL }}
           CF_WORKER_URL_SECRET: ${{ secrets.CLOUDFLARE_IMAGE_WORKER_URL }}
         run: python3 scripts/cloudflare_worker_ci.py inject-strings --strings-path app/src/main/res/values/strings.xml
+
+      - name: Record Studio Images configuration status in job summary (no secrets)
+        env:
+          CF_CONFIGURED: ${{ steps.configure_worker_url.outputs.configured }}
+          CF_SOURCE: ${{ steps.configure_worker_url.outputs.source }}
+          CF_DEPLOYED_URL: ${{ steps.validate_deploy_url.outputs.worker_url }}
+        run: |
+          {
+            echo "### Studio Images (Cloudflare Workers AI)"
+            echo "- **URL injectée dans \`strings.xml\` :** \`${CF_CONFIGURED:-false}\` (source : \`${CF_SOURCE:-none}\`)"
+            if [ "${CF_SOURCE:-none}" = "deploy" ] && [ -n "${CF_DEPLOYED_URL:-}" ]; then
+              echo "- **URL réelle vérifiée (/health HTTP 200) :** \`${CF_DEPLOYED_URL}\`"
+            elif [ "${CF_SOURCE:-none}" = "secret" ]; then
+              echo "- **URL réelle :** fournie via secret GitHub (valeur masquée)."
+            elif [ "${CF_CONFIGURED:-false}" = "false" ]; then
+              echo "- **Statut :** non configuré (\`SERVICE_NOT_CONFIGURED\`). Ajoutez \`CLOUDFLARE_API_TOKEN\` et \`CLOUDFLARE_ACCOUNT_ID\` dans les secrets GitHub Actions et activez \`*.workers.dev\` sur Cloudflare."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew

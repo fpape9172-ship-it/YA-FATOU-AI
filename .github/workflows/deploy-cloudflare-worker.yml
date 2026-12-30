@@ -45,9 +45,12 @@ jobs:
       - name: Deploy cloudflare-image-worker with wrangler-action@v3
         id: deploy_worker
         uses: cloudflare/wrangler-action@v3
+        env:
+          NO_COLOR: '1'
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: '4'
           workingDirectory: cloudflare-image-worker
           command: deploy
 

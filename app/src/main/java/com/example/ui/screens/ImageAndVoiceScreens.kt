@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
@@ -103,6 +102,10 @@ fun ImageGeneratorScreen(
     onBack: () -> Unit,
     initialReferenceBitmap: Bitmap? = null,
     onReferenceBitmapChanged: (Bitmap?) -> Unit = {},
+    initialPrompt: String = "",
+    onPromptChanged: (String) -> Unit = {},
+    initialStyle: String = "Futuriste Émeraude",
+    onStyleChanged: (String) -> Unit = {},
     clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     BackHandler(onBack = onBack)
@@ -110,9 +113,10 @@ fun ImageGeneratorScreen(
     val scope = rememberCoroutineScope()
     val glow = LocalYaFatouGlow.current
 
-    var prompt by rememberSaveable { mutableStateOf("") }
-    var selectedStyle by rememberSaveable { mutableStateOf("Futuriste Émeraude") }
+    var prompt by rememberSaveable { mutableStateOf(initialPrompt) }
+    var selectedStyle by rememberSaveable { mutableStateOf(initialStyle) }
     var referenceBitmap by remember(initialReferenceBitmap) { mutableStateOf<Bitmap?>(initialReferenceBitmap) }
+    var isDecodingReference by remember { mutableStateOf(false) }
     var pendingSaveBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     val saveDocumentLauncher = rememberLauncherForActivityResult(
@@ -152,10 +156,11 @@ fun ImageGeneratorScreen(
         val cooldownUntil = (imageState as? ImageGenUiState.Error)?.cooldownUntilMs ?: 0L
         if (cooldownUntil > 0L) {
             while (true) {
-                val left = ((cooldownUntil - clockMs() + 999L) / 1000L).toInt().coerceAtLeast(0)
+                val leftMs = cooldownUntil - clockMs()
+                val left = ((leftMs + 999L) / 1000L).toInt().coerceAtLeast(0)
                 remainingCooldownSec = left
                 if (left <= 0) break
-                delay(1000L)
+                delay(minOf(1000L, leftMs.coerceAtLeast(50L)))
             }
         } else {
             remainingCooldownSec = 0
@@ -175,18 +180,20 @@ fun ImageGeneratorScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                AttachmentProcessor.loadAttachment(context, uri)
-                    .onSuccess { att ->
-                        val bytes = att.inlineBytes
-                        if (bytes != null) {
-                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            referenceBitmap = decoded
-                            onReferenceBitmapChanged(decoded)
-                        }
+                isDecodingReference = true
+                AttachmentProcessor.loadStudioReferenceBitmap(context, uri)
+                    .onSuccess { decoded ->
+                        referenceBitmap = decoded
+                        onReferenceBitmapChanged(decoded)
                     }
                     .onFailure {
-                        Toast.makeText(context, it.localizedMessage ?: "Image invalide", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            it.localizedMessage ?: "Format d'image invalide (JPEG, PNG ou WebP requis).",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
+                isDecodingReference = false
             }
         }
     }
@@ -195,18 +202,20 @@ fun ImageGeneratorScreen(
         context = context,
         onPhotoCaptured = { uri ->
             scope.launch {
-                AttachmentProcessor.loadAttachment(context, uri)
-                    .onSuccess { att ->
-                        val bytes = att.inlineBytes
-                        if (bytes != null) {
-                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            referenceBitmap = decoded
-                            onReferenceBitmapChanged(decoded)
-                        }
+                isDecodingReference = true
+                AttachmentProcessor.loadStudioReferenceBitmap(context, uri)
+                    .onSuccess { decoded ->
+                        referenceBitmap = decoded
+                        onReferenceBitmapChanged(decoded)
                     }
                     .onFailure {
-                        Toast.makeText(context, it.localizedMessage ?: "Photo caméra illisible", Toast.LENGTH_LONG).show()
+                        Toast.makeText(
+                            context,
+                            it.localizedMessage ?: "Photo caméra illisible.",
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
+                isDecodingReference = false
             }
         },
         onError = { message ->
@@ -232,7 +241,10 @@ fun ImageGeneratorScreen(
         NeonGlowCard(highlighted = true) {
             OutlinedTextField(
                 value = prompt,
-                onValueChange = { prompt = it },
+                onValueChange = {
+                    prompt = it
+                    onPromptChanged(it)
+                },
                 label = { Text("Décrivez l'image à créer ou modifier") },
                 placeholder = { Text("Ex : Une ville africaine futuriste éclairée par des tours vert émeraude la nuit") },
                 minLines = 3,
@@ -251,7 +263,10 @@ fun ImageGeneratorScreen(
                 styles.forEach { style ->
                     FilterChip(
                         selected = selectedStyle == style,
-                        onClick = { selectedStyle = style },
+                        onClick = {
+                            selectedStyle = style
+                            onStyleChanged(style)
+                        },
                         label = { Text(style) }
                     )
                 }
@@ -313,7 +328,10 @@ fun ImageGeneratorScreen(
                     val fullPrompt = "$prompt. Style: $selectedStyle"
                     onGenerate(fullPrompt, referenceBitmap)
                 },
-                enabled = prompt.isNotBlank() && imageState !is ImageGenUiState.Loading && remainingCooldownSec <= 0,
+                enabled = prompt.isNotBlank() &&
+                    imageState !is ImageGenUiState.Loading &&
+                    remainingCooldownSec <= 0 &&
+                    !isDecodingReference,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
@@ -323,6 +341,7 @@ fun ImageGeneratorScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     when {
+                        isDecodingReference -> "Préparation de l'image..."
                         remainingCooldownSec > 0 -> "Patientez ${remainingCooldownSec}s avant de réessayer"
                         referenceBitmap != null -> "Retoucher avec YA FATOU AI"
                         else -> "Générer l'image"
@@ -416,6 +435,15 @@ fun ImageGeneratorScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.testTag("image_error_message")
                         )
+                        if (!imageState.detailHint.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = imageState.detailHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.testTag("image_error_detail_hint")
+                            )
+                        }
                         if (remainingCooldownSec > 0) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
@@ -423,6 +451,14 @@ fun ImageGeneratorScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                                 modifier = Modifier.testTag("image_cooldown_hint")
+                            )
+                        } else if (imageState.canRetryImmediately) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Vous pouvez réessayer dès maintenant.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.testTag("image_retry_ready_hint")
                             )
                         }
                     }

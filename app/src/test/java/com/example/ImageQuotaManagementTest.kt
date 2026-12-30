@@ -1,27 +1,36 @@
 package com.example
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.core.AppCheckDiagnosticSnapshot
 import com.example.core.AppCheckDiagnosticState
+import com.example.core.GeminiApiException
 import com.example.core.GeminiDirectDefaults
 import com.example.core.GeminiErrorCode
 import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
+import com.example.core.rememberCameraPhotoLauncher
+import com.example.data.AttachmentProcessor
 import com.example.data.IMAGE_QUOTA_EXCEEDED_USER_MESSAGE
 import com.example.data.ImageErrorCategory
 import com.example.data.ImageQuotaRetryPolicy
@@ -29,8 +38,11 @@ import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.executeImageCallWithBoundedRetry
+import com.example.data.extractImageGenerationResultFromParts
 import com.example.data.isAppCheckFailureChain
 import com.example.data.mapFirebaseAiException
+import com.example.data.parseServerRetryAfterMs
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -46,10 +58,14 @@ import com.example.model.UserProfile
 import com.example.ui.screens.ImageGeneratorScreen
 import com.example.ui.theme.YaFatouAiTheme
 import com.example.viewmodel.AiWorkspaceViewModel
+import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.TextPart
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -57,9 +73,11 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -73,6 +91,8 @@ import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
+import java.io.ByteArrayOutputStream
+import java.net.UnknownHostException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -515,5 +535,388 @@ class ImageQuotaManagementTest {
         assertEquals("Réponse Chat normale.", (vm.chatStreamState.value as AiStreamState.Success).text)
         assertTrue(vm.studyState.value is AiStreamState.Success)
         assertEquals("Cours Études normal.", (vm.studyState.value as AiStreamState.Success).text)
+    }
+
+    @Test
+    fun serverRetryAfterAndGoogleRetryDelayHeadersAreHonoredWhenPresent() {
+        val decisionHeader = ImageQuotaRetryPolicy.classify(
+            e = newServerException("HTTP 429 Too Many Requests. Retry-After: 45"),
+            consecutiveTemporaryFailures = 0,
+            appCheckState = releaseAppCheck,
+            jitterFactorProvider = { 0.5 }
+        )
+        assertEquals(ImageErrorCategory.QUOTA_EXCEEDED, decisionHeader.category)
+        assertEquals(45_000L, decisionHeader.serverRetryAfterMs)
+        assertEquals(45_000L, decisionHeader.retryDelayMs)
+        assertFalse(decisionHeader.canRetryImmediately)
+
+        val decisionRpc = ImageQuotaRetryPolicy.classify(
+            e = newQuotaExceeded("""Quota exceeded {"retryDelay": "38s"}"""),
+            consecutiveTemporaryFailures = 1,
+            appCheckState = releaseAppCheck,
+            jitterFactorProvider = { 0.5 }
+        )
+        assertEquals(38_000L, decisionRpc.serverRetryAfterMs)
+        assertEquals(38_000L, decisionRpc.retryDelayMs)
+
+        val decisionFractional = parseServerRetryAfterMs("Please retry in 22.5s.")
+        assertEquals(22_500L, decisionFractional)
+
+        // Billing/plan quota message adds clear detailHint explaining Blaze/plan cause without exposing keys
+        val billingDecision = ImageQuotaRetryPolicy.classify(
+            e = newQuotaExceeded("You exceeded your current quota, please check your plan and billing details."),
+            appCheckState = releaseAppCheck,
+            jitterFactorProvider = { 0.5 }
+        )
+        assertTrue(billingDecision.detailHint.orEmpty().contains("Blaze", ignoreCase = true))
+        assertFalse(billingDecision.canRetryImmediately)
+    }
+
+    @Test
+    fun networkTimeoutAndEmptyImageErrorsDoNotLockOutGenerateButton() = runTest {
+        var nowMs = 3_000_000L
+        var calls = 0
+        var mode = "network"
+        val okBmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val fakeService = object : YaFatouAiService() {
+            override suspend fun generateImage(prompt: String, referenceBitmap: Bitmap?): Bitmap? {
+                calls++
+                return when (mode) {
+                    "network" -> throw UnknownHostException("Unable to resolve host")
+                    "timeout" -> withTimeout(1L) { kotlinx.coroutines.delay(500L); okBmp }
+                    "text_only" -> throw GeminiApiException(
+                        code = GeminiErrorCode.EMPTY_IMAGE.code,
+                        httpStatus = 0,
+                        message = "Le modèle a répondu uniquement par du texte sans image : « Précisez la scène ». Précisez votre description visuelle."
+                    )
+                    else -> okBmp
+                }
+            }
+        }
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = AiWorkspaceViewModel(
+            aiService = fakeService,
+            webSearchService = WebSearchService(),
+            userDataRepository = NoOpUserDataRepository(),
+            voiceManager = VoiceAssistantManager(context),
+            networkMonitor = NetworkMonitor(context),
+            clockMs = { nowMs },
+            jitterProvider = { 0.5 }
+        )
+
+        // 1. Network drop -> 0 ms cooldown, user can retry immediately
+        vm.generateAiImage("Paysage de Saint-Louis")
+        advanceUntilIdle()
+        val netErr = vm.imageGenState.value as ImageGenUiState.Error
+        assertEquals(GeminiErrorCode.NETWORK_ERROR.code, netErr.errorCode)
+        assertEquals(0L, netErr.cooldownUntilMs)
+        assertEquals(0, netErr.retryAfterSeconds)
+        assertTrue(netErr.canRetryImmediately)
+
+        // 2. Timeout -> immediate retry allowed (nowMs unchanged)
+        mode = "timeout"
+        vm.generateAiImage("Paysage de Saint-Louis")
+        advanceUntilIdle()
+        assertEquals(2, calls)
+        val timeoutErr = vm.imageGenState.value as ImageGenUiState.Error
+        assertEquals(GeminiErrorCode.UPSTREAM_TIMEOUT.code, timeoutErr.errorCode)
+        assertEquals(0L, timeoutErr.cooldownUntilMs)
+        assertTrue(timeoutErr.canRetryImmediately)
+
+        // 3. Text-only / empty image -> keeps clear message, 0 ms cooldown
+        mode = "text_only"
+        vm.generateAiImage("Paysage de Saint-Louis")
+        advanceUntilIdle()
+        assertEquals(3, calls)
+        val emptyErr = vm.imageGenState.value as ImageGenUiState.Error
+        assertEquals(GeminiErrorCode.EMPTY_IMAGE.code, emptyErr.errorCode)
+        assertTrue(emptyErr.message.contains("sans image"))
+        assertEquals(0L, emptyErr.cooldownUntilMs)
+        assertTrue(emptyErr.canRetryImmediately)
+
+        // 4. Immediate retry succeeds
+        mode = "ok"
+        vm.generateAiImage("Paysage de Saint-Louis")
+        advanceUntilIdle()
+        assertEquals(4, calls)
+        assertTrue(vm.imageGenState.value is ImageGenUiState.Success)
+    }
+
+    @Test
+    fun bounded5xxRetryRetriesOnceAndNeverAutoRetriesQuotaOrAuth() = runTest {
+        var calls503 = 0
+        val recordedDelays = mutableListOf<Long>()
+        val recovered = executeImageCallWithBoundedRetry(
+            maxRetries = 1,
+            delayFn = { recordedDelays += it }
+        ) {
+            calls503++
+            if (calls503 == 1) throw newServerException("HTTP 503 Service Unavailable")
+            "image-ok"
+        }
+        assertEquals("image-ok", recovered)
+        assertEquals(2, calls503)
+        assertEquals(1, recordedDelays.size)
+        assertTrue(recordedDelays.first() in 500L..5_000L)
+
+        // Persistent 503 stops cleanly after maxRetries=1 (2 total calls, no infinite loop)
+        var persistent503Calls = 0
+        val err503 = runCatching {
+            executeImageCallWithBoundedRetry(maxRetries = 1, delayFn = {}) {
+                persistent503Calls++
+                throw newServerException("HTTP 500 Internal Server Error")
+            }
+        }.exceptionOrNull()
+        assertNotNull(err503)
+        assertEquals(2, persistent503Calls)
+
+        // QuotaExceededException, HTTP 429, HTTP 401, HTTP 403, App Check NEVER auto-retry
+        listOf<Exception>(
+            newQuotaExceeded("Quota exceeded"),
+            newServerException("HTTP 429 Too Many Requests"),
+            newServerException("HTTP 401 UNAUTHENTICATED"),
+            newServerException("HTTP 403 PERMISSION_DENIED"),
+            newServerException("HTTP 403 Firebase App Check token is invalid.")
+        ).forEach { nonRetryable ->
+            var attempts = 0
+            runCatching {
+                executeImageCallWithBoundedRetry(maxRetries = 1, delayFn = {}) {
+                    attempts++
+                    throw nonRetryable
+                }
+            }
+            assertEquals("Must never auto-retry ${nonRetryable.message}", 1, attempts)
+        }
+    }
+
+    @Test
+    fun textToImageAndImageToImageTransmitReferenceAndHandleDoubleClicks() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val calls = mutableListOf<Pair<String, Bitmap?>>()
+        val outBmp = Bitmap.createBitmap(12, 12, Bitmap.Config.ARGB_8888)
+        val fakeService = object : YaFatouAiService() {
+            override suspend fun generateImage(prompt: String, referenceBitmap: Bitmap?): Bitmap? {
+                calls += prompt to referenceBitmap
+                gate.await()
+                return outBmp
+            }
+        }
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = AiWorkspaceViewModel(
+            aiService = fakeService,
+            webSearchService = WebSearchService(),
+            userDataRepository = NoOpUserDataRepository(),
+            voiceManager = VoiceAssistantManager(context),
+            networkMonitor = NetworkMonitor(context)
+        )
+
+        // Rapid double-click while in flight -> strictly 1 call dispatched
+        val refBmp = Bitmap.createBitmap(6, 6, Bitmap.Config.ARGB_8888)
+        vm.generateAiImage("Transformer en peinture nocturne", refBmp)
+        vm.generateAiImage("Transformer en peinture nocturne", refBmp)
+        assertEquals(ImageGenUiState.Loading, vm.imageGenState.value)
+        testDispatcher.scheduler.runCurrent()
+        assertEquals(ImageGenUiState.Loading, vm.imageGenState.value)
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals(1, calls.size)
+        assertEquals(refBmp, calls.first().second)
+        val success = vm.imageGenState.value as ImageGenUiState.Success
+        assertEquals(outBmp, success.bitmap)
+    }
+
+    @Test
+    fun studioScreenAutoReenablesButtonAfterCooldownAndPreservesDraftState() {
+        var fakeNow = 10_000_000L
+        var generatedCount = 0
+        var screenState by mutableStateOf<ImageGenUiState>(
+            ImageGenUiState.Error(
+                message = IMAGE_QUOTA_EXCEEDED_USER_MESSAGE,
+                errorCode = GeminiErrorCode.QUOTA_EXCEEDED.code,
+                httpStatus = 429,
+                isQuotaError = true,
+                isTemporary = true,
+                retryAfterSeconds = 2,
+                cooldownUntilMs = fakeNow + 2_000L,
+                canRetryImmediately = false
+            )
+        )
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ImageGeneratorScreen(
+                    imageState = screenState,
+                    onGenerate = { _, _ -> generatedCount++ },
+                    onBack = {},
+                    initialPrompt = "Architecture émeraude Dakar",
+                    initialStyle = "Architecture Cyber",
+                    clockMs = { fakeNow }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("Architecture émeraude Dakar", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("generate_image_button").assertIsNotEnabled()
+
+        // Advance time past cooldown expiration and trigger ticker wakeup
+        fakeNow += 2_500L
+        composeTestRule.mainClock.advanceTimeBy(1_500L)
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("generate_image_button")
+            .performScrollTo()
+            .assertIsEnabled()
+            .performClick()
+        assertEquals(1, generatedCount)
+    }
+
+    @Test
+    fun galleryImportClearAndStatePersistenceInViewModelWorkCleanly() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = AiWorkspaceViewModel(
+            aiService = object : YaFatouAiService() {},
+            webSearchService = WebSearchService(),
+            userDataRepository = NoOpUserDataRepository(),
+            voiceManager = VoiceAssistantManager(context),
+            networkMonitor = NetworkMonitor(context)
+        )
+        val refBmp = Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888)
+        vm.updateImageDraftPrompt("Coucher de soleil sur Gorée")
+        vm.updateImageDraftStyle("Photoréaliste 8K")
+        vm.updateImageDraftReferenceBitmap(refBmp)
+
+        var clearedInVm = false
+        var activeBmp by mutableStateOf<Bitmap?>(vm.imageDraftReferenceBitmap.value)
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ImageGeneratorScreen(
+                    imageState = ImageGenUiState.Idle,
+                    onGenerate = { _, _ -> },
+                    onBack = {},
+                    initialReferenceBitmap = activeBmp,
+                    onReferenceBitmapChanged = {
+                        vm.updateImageDraftReferenceBitmap(it)
+                        activeBmp = it
+                        if (it == null) clearedInVm = true
+                    },
+                    initialPrompt = vm.imageDraftPrompt.value,
+                    onPromptChanged = { vm.updateImageDraftPrompt(it) },
+                    initialStyle = vm.imageDraftStyle.value,
+                    onStyleChanged = { vm.updateImageDraftStyle(it) }
+                )
+            }
+        }
+
+        // Restored prompt & reference image displayed + "Changer" & "Retoucher avec YA FATOU AI"
+        composeTestRule.onNodeWithText("Coucher de soleil sur Gorée").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("image_reference_preview").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Changer").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Retoucher avec YA FATOU AI").performScrollTo().assertIsDisplayed()
+
+        // Clear reference image -> returns to "Galerie" and "Générer l'image"
+        composeTestRule.onNodeWithTag("image_clear_reference_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(clearedInVm)
+        assertNull(vm.imageDraftReferenceBitmap.value)
+        composeTestRule.onNodeWithText("Galerie").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Générer l'image").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun inMemoryImageDecodingSupportsJpegPngWebpAndDownscalesLargeBitmaps() {
+        // Test PNG, JPEG, WebP decoding via AttachmentProcessor without temp files
+        val src = Bitmap.createBitmap(120, 80, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.argb(200, 16, 185, 129))
+        }
+        val formats = buildList {
+            add(Bitmap.CompressFormat.PNG)
+            add(Bitmap.CompressFormat.JPEG)
+            @Suppress("DEPRECATION")
+            val webpFmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                Bitmap.CompressFormat.WEBP
+            }
+            add(webpFmt)
+        }
+        formats.forEach { fmt ->
+            val baos = ByteArrayOutputStream()
+            assertTrue(src.compress(fmt, 90, baos))
+            val decoded = AttachmentProcessor.decodeSampledOrientedBitmap(baos.toByteArray(), maxEdgePx = 1600)
+            assertNotNull("Expected format $fmt to decode cleanly", decoded)
+            assertEquals(120, decoded!!.width)
+            assertEquals(80, decoded.height)
+        }
+
+        // Oversized bitmap downscales cleanly in memory <= 1600 px while preserving aspect ratio
+        val oversized = Bitmap.createBitmap(3200, 1600, Bitmap.Config.ARGB_8888)
+        val downscaled = AttachmentProcessor.downscaleBitmapInMemory(oversized, maxEdgePx = 1600)
+        assertEquals(1600, downscaled.width)
+        assertEquals(800, downscaled.height)
+
+        // Empty payload safely returns null without throwing
+        assertNull(AttachmentProcessor.decodeSampledOrientedBitmap(byteArrayOf(), maxEdgePx = 1600))
+    }
+
+    @Test
+    fun extractImageResultHandlesImagePartAndTextOnlyResponsesAndEnforcesImageModel() {
+        val generatedBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+
+        // ImagePart + TextPart
+        val mixed = extractImageGenerationResultFromParts(
+            listOf(TextPart("Image prête."), ImagePart(generatedBmp))
+        )
+        assertEquals(generatedBmp, mixed.bitmap)
+        assertEquals("Image prête.", mixed.companionText)
+
+        // Text-only without ImagePart -> bitmap null + clear companion text preserved
+        val textOnly = extractImageGenerationResultFromParts(
+            listOf(TextPart("Veuillez préciser le décor."))
+        )
+        assertNull(textOnly.bitmap)
+        assertEquals("Veuillez préciser le décor.", textOnly.companionText)
+
+        // Dedicated image model only (never silent text-model fallback)
+        assertEquals("gemini-nano-banana-2.1", GeminiDirectDefaults.IMAGE_MODEL)
+    }
+
+    @Test
+    fun cameraDenialAndAndroid7To16ManifestPermissionsAreCompliant() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = context as android.app.Application
+        Shadows.shadowOf(app).denyPermissions(Manifest.permission.CAMERA)
+
+        var cameraError: String? = null
+        var launcher: (() -> Unit)? = null
+        composeTestRule.setContent {
+            launcher = rememberCameraPhotoLauncher(
+                context = context,
+                onPhotoCaptured = {},
+                onError = { cameraError = it }
+            )
+        }
+        // Triggering launcher with CAMERA denied safely requests permission without crashing
+        composeTestRule.runOnIdle {
+            launcher?.invoke()
+        }
+        assertNull("Permission launcher request does not throw", cameraError)
+
+        // Android 7-16 manifest must NOT request legacy/broad external storage or media permissions
+        @Suppress("DEPRECATION")
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS
+        )
+        val declared = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertFalse(declared.contains("android.permission.READ_EXTERNAL_STORAGE"))
+        assertFalse(declared.contains("android.permission.WRITE_EXTERNAL_STORAGE"))
+        assertFalse(declared.contains("android.permission.READ_MEDIA_IMAGES"))
+        assertFalse(declared.contains("android.permission.READ_MEDIA_VIDEO"))
+        assertFalse(declared.contains("android.permission.READ_MEDIA_AUDIO"))
+        assertTrue(declared.contains(Manifest.permission.CAMERA))
+        assertTrue(declared.contains(Manifest.permission.INTERNET))
     }
 }

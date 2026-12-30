@@ -167,6 +167,8 @@ fun YaFatouAppShell(
     val voiceAssistantState by aiViewModel.voiceAssistantState.collectAsStateWithLifecycle()
     val imageGenState by aiViewModel.imageGenState.collectAsStateWithLifecycle()
     val imageDraftReferenceBitmap by aiViewModel.imageDraftReferenceBitmap.collectAsStateWithLifecycle()
+    val imageDraftPrompt by aiViewModel.imageDraftPrompt.collectAsStateWithLifecycle()
+    val imageDraftStyle by aiViewModel.imageDraftStyle.collectAsStateWithLifecycle()
 
     val isListening by aiViewModel.voiceManager.isListening.collectAsStateWithLifecycle()
     val partialTranscript by aiViewModel.voiceManager.partialTranscript.collectAsStateWithLifecycle()
@@ -616,6 +618,14 @@ fun YaFatouAppShell(
                                     initialReferenceBitmap = imageDraftReferenceBitmap,
                                     onReferenceBitmapChanged = { bmp ->
                                         aiViewModel.updateImageDraftReferenceBitmap(bmp)
+                                    },
+                                    initialPrompt = imageDraftPrompt,
+                                    onPromptChanged = { p ->
+                                        aiViewModel.updateImageDraftPrompt(p)
+                                    },
+                                    initialStyle = imageDraftStyle,
+                                    onStyleChanged = { s ->
+                                        aiViewModel.updateImageDraftStyle(s)
                                     }
                                 )
                             }

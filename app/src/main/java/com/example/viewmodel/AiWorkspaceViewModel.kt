@@ -55,6 +55,7 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 
 private const val TAG = "AiWorkspaceVM"
@@ -115,9 +116,16 @@ class AiWorkspaceViewModel(
     private val _imageDraftReferenceBitmap = MutableStateFlow<Bitmap?>(null)
     val imageDraftReferenceBitmap: StateFlow<Bitmap?> = _imageDraftReferenceBitmap.asStateFlow()
 
+    private val _imageDraftPrompt = MutableStateFlow("")
+    val imageDraftPrompt: StateFlow<String> = _imageDraftPrompt.asStateFlow()
+
+    private val _imageDraftStyle = MutableStateFlow("Futuriste Émeraude")
+    val imageDraftStyle: StateFlow<String> = _imageDraftStyle.asStateFlow()
+
     private var lastFailedChatTurn: PendingChatTurn? = null
     private var activeChatJob: Job? = null
     private var activeImageJob: Job? = null
+    private val imageRequestInFlight = AtomicBoolean(false)
     private var consecutiveTemporaryImageFailures: Int = 0
     private var imageCooldownUntilMs: Long = 0L
 
@@ -772,6 +780,14 @@ class AiWorkspaceViewModel(
         _imageDraftReferenceBitmap.value = bitmap
     }
 
+    fun updateImageDraftPrompt(prompt: String) {
+        _imageDraftPrompt.value = prompt
+    }
+
+    fun updateImageDraftStyle(style: String) {
+        _imageDraftStyle.value = style
+    }
+
     fun generateAiImage(
         prompt: String,
         referenceBitmap: Bitmap? = null,
@@ -779,7 +795,7 @@ class AiWorkspaceViewModel(
     ) {
         val clean = prompt.trim()
         if (clean.isBlank()) return
-        if (activeImageJob?.isActive == true) {
+        if (imageRequestInFlight.get() || activeImageJob?.isActive == true) {
             Log.w(TAG, "generateAiImage ignored: an image generation request is already active.")
             return
         }
@@ -817,7 +833,8 @@ class AiWorkspaceViewModel(
                 isTemporary = true
             )).copy(
                 retryAfterSeconds = remainingSec,
-                cooldownUntilMs = imageCooldownUntilMs
+                cooldownUntilMs = imageCooldownUntilMs,
+                canRetryImmediately = false
             )
             return
         }
@@ -826,14 +843,20 @@ class AiWorkspaceViewModel(
                 message = "Connexion Internet requise pour générer une image.",
                 errorCode = GeminiErrorCode.NETWORK_ERROR.code,
                 isQuotaError = false,
-                isTemporary = false
+                isTemporary = true,
+                detailHint = "Vous pouvez relancer immédiatement dès le retour d’Internet.",
+                canRetryImmediately = true
             )
             return
         }
+        if (!imageRequestInFlight.compareAndSet(false, true)) {
+            Log.w(TAG, "generateAiImage ignored: concurrent click suppressed.")
+            return
+        }
+        val attemptId = newAttemptId()
+        GeminiRuntimeState.recordImageTelemetry(incrementAttempt = true)
+        _imageGenState.value = ImageGenUiState.Loading
         activeImageJob = viewModelScope.launch {
-            val attemptId = newAttemptId()
-            GeminiRuntimeState.recordImageTelemetry(incrementAttempt = true)
-            _imageGenState.value = ImageGenUiState.Loading
             try {
                 // Single controlled attempt per user action; never auto-retry billable image generation.
                 val bitmap = aiService.generateImage(clean, referenceBitmap)
@@ -872,6 +895,9 @@ class AiWorkspaceViewModel(
                 throw e
             } catch (e: Exception) {
                 handleImageGenerationFailure(e, attemptId)
+            } finally {
+                activeImageJob = null
+                imageRequestInFlight.set(false)
             }
         }
     }
@@ -880,15 +906,16 @@ class AiWorkspaceViewModel(
         val apiEx = e as? GeminiApiException
         val attemptId = apiEx?.attemptId?.takeIf { it.isNotBlank() } ?: fallbackAttemptId
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
+        val nowMs = clockMs()
         val decision = ImageQuotaRetryPolicy.classify(
             e = e,
             consecutiveTemporaryFailures = consecutiveTemporaryImageFailures,
             appCheckState = appCheckSnap,
             modelName = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
-            jitterFactorProvider = jitterProvider
+            jitterFactorProvider = jitterProvider,
+            nowMs = nowMs
         )
-        val nowMs = clockMs()
-        if (decision.isTemporary) {
+        if (decision.retryDelayMs > 0L) {
             consecutiveTemporaryImageFailures = decision.nextTemporaryFailureCount
             imageCooldownUntilMs = nowMs + decision.retryDelayMs
         } else {
@@ -951,7 +978,9 @@ class AiWorkspaceViewModel(
             isQuotaError = decision.category == ImageErrorCategory.QUOTA_EXCEEDED,
             isTemporary = decision.isTemporary,
             retryAfterSeconds = retryAfterSec,
-            cooldownUntilMs = cooldownTargetMs
+            cooldownUntilMs = cooldownTargetMs,
+            detailHint = decision.detailHint,
+            canRetryImmediately = decision.canRetryImmediately
         )
     }
 

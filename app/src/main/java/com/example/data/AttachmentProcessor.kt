@@ -75,11 +75,11 @@ object AttachmentProcessor {
                         MediaAttachment(
                             uriString = uri.toString(),
                             displayName = fileName,
-                            mimeType = "image/jpeg",
-                            sizeBytes = compressed.size.toLong(),
+                            mimeType = compressed.second,
+                            sizeBytes = compressed.first.size.toLong(),
                             kind = AttachmentKind.IMAGE,
                             extractedText = null,
-                            inlineBytes = compressed
+                            inlineBytes = compressed.first
                         )
                     }
 
@@ -103,6 +103,88 @@ object AttachmentProcessor {
                 }
             }
         }
+
+    /**
+     * Loads and decodes a reference image (JPEG, PNG, WebP, GIF, HEIC) completely in memory
+     * on Dispatchers.IO without creating temporary files, applies EXIF orientation, and
+     * downscales oversized dimensions cleanly while preserving quality.
+     */
+    suspend fun loadStudioReferenceBitmap(
+        context: Context,
+        uri: Uri,
+        maxEdgePx: Int = 1600
+    ): Result<Bitmap> = withContext(Dispatchers.IO) {
+        runCatching {
+            val rawBytes = readBoundedBytes(
+                context.contentResolver.openInputStream(uri),
+                MAX_INLINE_BYTES
+            )
+            decodeSampledOrientedBitmap(rawBytes, maxEdgePx = maxEdgePx)
+                ?: throw IllegalArgumentException(
+                    "Format d'image non pris en charge ou fichier endommagé (JPEG, PNG ou WebP requis)."
+                )
+        }
+    }
+
+    fun downscaleBitmapInMemory(bitmap: Bitmap, maxEdgePx: Int = 1600): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+        val maxDim = maxOf(width, height)
+        if (width <= 0 || height <= 0 || maxDim <= maxEdgePx) {
+            return bitmap
+        }
+        val ratio = maxEdgePx.toFloat() / maxDim.toFloat()
+        val targetWidth = (width * ratio).toInt().coerceAtLeast(1)
+        val targetHeight = (height * ratio).toInt().coerceAtLeast(1)
+        return try {
+            Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+        } catch (_: OutOfMemoryError) {
+            bitmap
+        }
+    }
+
+    internal fun decodeSampledOrientedBitmap(
+        raw: ByteArray,
+        maxEdgePx: Int = 1600
+    ): Bitmap? {
+        if (raw.isEmpty()) return null
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+        } catch (_: OutOfMemoryError) {
+            return null
+        } catch (_: Exception) {
+            return null
+        }
+        if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+            return null
+        }
+        val maxDim = maxOf(opts.outWidth, opts.outHeight)
+        var sampleSize = 1
+        while (maxDim / sampleSize > maxEdgePx) {
+            sampleSize *= 2
+        }
+        var decoded: Bitmap? = null
+        while (sampleSize <= 16) {
+            try {
+                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts)
+                break
+            } catch (_: OutOfMemoryError) {
+                sampleSize *= 2
+            }
+        }
+        val safeDecoded = decoded ?: return null
+        val upright = applyExifOrientation(raw, safeDecoded)
+        if (upright !== safeDecoded) {
+            safeDecoded.recycle()
+        }
+        val scaled = downscaleBitmapInMemory(upright, maxEdgePx = maxEdgePx)
+        if (scaled !== upright) {
+            upright.recycle()
+        }
+        return scaled
+    }
 
     fun decodeBitmap(attachment: MediaAttachment): Bitmap? {
         val bytes = attachment.inlineBytes ?: return null
@@ -134,41 +216,22 @@ object AttachmentProcessor {
         }
     }
 
-    private fun compressBitmapIfNeeded(raw: ByteArray): ByteArray {
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        try {
-            BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
-        } catch (_: OutOfMemoryError) {
-            return raw
-        }
-        val maxDim = maxOf(opts.outWidth, opts.outHeight)
-        var sampleSize = 1
-        while (maxDim > 0 && maxDim / sampleSize > 1600) {
-            sampleSize *= 2
-        }
-        var decoded: Bitmap? = null
-        while (sampleSize <= 16) {
-            try {
-                val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-                decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOpts)
-                break
-            } catch (_: OutOfMemoryError) {
-                sampleSize *= 2
-            }
-        }
-        val safeDecoded = decoded ?: return raw
-        val upright = applyExifOrientation(raw, safeDecoded)
+    private fun compressBitmapIfNeeded(raw: ByteArray): Pair<ByteArray, String> {
+        val safeDecoded = decodeSampledOrientedBitmap(raw, maxEdgePx = 1600)
+            ?: return raw to "image/jpeg"
         val out = ByteArrayOutputStream()
         return try {
-            upright.compress(Bitmap.CompressFormat.JPEG, 88, out)
-            out.toByteArray()
-        } catch (_: OutOfMemoryError) {
-            raw
-        } finally {
-            if (upright !== safeDecoded) {
-                safeDecoded.recycle()
+            if (safeDecoded.hasAlpha()) {
+                safeDecoded.compress(Bitmap.CompressFormat.PNG, 100, out)
+                out.toByteArray() to "image/png"
+            } else {
+                safeDecoded.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                out.toByteArray() to "image/jpeg"
             }
-            upright.recycle()
+        } catch (_: OutOfMemoryError) {
+            raw to "image/jpeg"
+        } finally {
+            safeDecoded.recycle()
         }
     }
 

@@ -176,6 +176,8 @@ sealed interface ImageGenUiState {
         val isQuotaError: Boolean = false,
         val isTemporary: Boolean = false,
         val retryAfterSeconds: Int = 0,
-        val cooldownUntilMs: Long = 0L
+        val cooldownUntilMs: Long = 0L,
+        val detailHint: String? = null,
+        val canRetryImmediately: Boolean = true
     ) : ImageGenUiState
 }

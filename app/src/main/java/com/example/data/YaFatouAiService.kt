@@ -20,12 +20,14 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.GenerateContentResponse
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.ImagePart
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.TextPart
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -37,6 +39,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -1870,11 +1873,9 @@ open class YaFatouAiService(
         referenceBitmap: Bitmap? = null
     ): Bitmap? {
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
-        // Synchronous zero-network guard only: firebase-ai 18.1.0 handles the single limited-use
         val attemptId = newAttemptId()
         val requestSource = "Image IA"
         val startNs = System.nanoTime()
-        // token acquisition attached to X-Firebase-AppCheck for image generation.
         validateLocalAppCheckConfig(appCheckSnap, modelName = imageModelName)?.let { rawMapped ->
             val mapped = rawMapped.withContextIfMissing(
                 model = imageModelName,
@@ -1916,21 +1917,74 @@ open class YaFatouAiService(
             )
             throw mapped
         }
+
+        val preparedRefBitmap = referenceBitmap?.let { bmp ->
+            AttachmentProcessor.downscaleBitmapInMemory(bmp, MAX_IMAGE_EDGE_PX)
+        }
+
         return try {
-            val bitmap = withTimeout(IMAGE_TIMEOUT_MS) {
-                val response = if (referenceBitmap != null) {
-                    imageGenModel.generateContent(
-                        content {
-                            image(referenceBitmap)
-                            text(prompt)
-                        }
-                    )
-                } else {
-                    imageGenModel.generateContent(prompt)
+            val extraction = withTimeout(IMAGE_TIMEOUT_MS) {
+                executeImageCallWithBoundedRetry {
+                    val response = if (preparedRefBitmap != null) {
+                        imageGenModel.generateContent(
+                            content {
+                                image(preparedRefBitmap)
+                                text(prompt)
+                            }
+                        )
+                    } else {
+                        imageGenModel.generateContent(prompt)
+                    }
+                    extractImageGenerationResult(response)
                 }
-                response.candidates.firstOrNull()
-                    ?.content?.parts?.filterIsInstance<ImagePart>()
-                    ?.firstOrNull()?.image
+            }
+            val bitmap = extraction.bitmap
+            if (bitmap == null && !extraction.companionText.isNullOrBlank()) {
+                val durationMs = (System.nanoTime() - startNs) / 1_000_000L
+                val safeTextHint = redactSecrets(
+                    extraction.companionText.replace(Regex("\\s+"), " ").trim()
+                ).take(140)
+                val textOnlyEx = GeminiApiException(
+                    code = GeminiErrorCode.EMPTY_IMAGE.code,
+                    httpStatus = 0,
+                    message = "Le modèle a répondu uniquement par du texte sans image : « $safeTextHint ». Précisez votre description visuelle.",
+                    endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+                    model = imageModelName,
+                    attestationProvider = appCheckSnap.providerName,
+                    attemptId = attemptId,
+                    requestSource = requestSource,
+                    attemptIndex = "1/1"
+                )
+                runCatching {
+                    Log.w(
+                        TAG,
+                        "Firebase AI image model returned text-only response " + formatSafeDiagnosticLogFields(
+                            e = textOnlyEx,
+                            attemptId = attemptId,
+                            requestSource = requestSource,
+                            attemptIndex = "1/1",
+                            durationMs = durationMs,
+                            modelName = imageModelName,
+                            endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+                            providerName = appCheckSnap.providerName,
+                            httpStatus = 0,
+                            errorCode = GeminiErrorCode.EMPTY_IMAGE.code,
+                            status = "text_only_no_image"
+                        )
+                    )
+                }
+                GeminiRuntimeState.recordError(
+                    code = textOnlyEx.code,
+                    message = textOnlyEx.message,
+                    httpStatus = 0,
+                    model = imageModelName,
+                    attestationProvider = appCheckSnap.providerName,
+                    endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+                    attemptId = attemptId,
+                    requestSource = requestSource,
+                    attemptIndex = "1/1"
+                )
+                throw textOnlyEx
             }
             val durationMs = (System.nanoTime() - startNs) / 1_000_000L
             recordImageGenerationOutcome(
@@ -2031,6 +2085,69 @@ open class YaFatouAiService(
                 attemptIndex = "1/1"
             )
             throw mapped
+        }
+    }
+}
+
+internal data class ExtractedImageResult(
+    val bitmap: Bitmap?,
+    val companionText: String? = null
+)
+
+internal fun extractImageGenerationResult(response: GenerateContentResponse): ExtractedImageResult {
+    val parts = response.candidates.firstOrNull()?.content?.parts.orEmpty()
+    return extractImageGenerationResultFromParts(parts)
+}
+
+internal fun extractImageGenerationResultFromParts(
+    parts: List<com.google.firebase.ai.type.Part>
+): ExtractedImageResult {
+    val bitmap = parts.filterIsInstance<ImagePart>().firstOrNull()?.image
+    val companionText = parts.filterIsInstance<TextPart>()
+        .map { it.text.trim() }
+        .filter { it.isNotEmpty() }
+        .joinToString("\n")
+        .takeIf { it.isNotEmpty() }
+    return ExtractedImageResult(bitmap = bitmap, companionText = companionText)
+}
+
+internal fun isTransientServer5xxImageFailure(e: Throwable): Boolean {
+    if (isAppCheckFailureChain(e) || hasQuotaExceededInChain(e)) return false
+    if (e is CancellationException) return false
+    if (e is GeminiApiException) {
+        return e.code == GeminiErrorCode.SERVER_ERROR.code && e.httpStatus in 500..599
+    }
+    val text = collectExceptionChainText(e)
+    val status = extractExplicitHttpStatus(text)
+    if (status == 429 || status in 400..499) return false
+    if (status in 500..599) return true
+    val lower = text.lowercase()
+    return e is ServerException &&
+        ("internal" in lower || "service unavailable" in lower || "bad gateway" in lower || "unavailable" in lower || "overloaded" in lower) &&
+        "quota" !in lower &&
+        "rate limit" !in lower &&
+        "too many requests" !in lower
+}
+
+internal suspend fun <T> executeImageCallWithBoundedRetry(
+    maxRetries: Int = 1,
+    delayFn: suspend (Long) -> Unit = { delay(it) },
+    block: suspend () -> T
+): T {
+    var attempt = 0
+    while (true) {
+        try {
+            return block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (attempt >= maxRetries || !isTransientServer5xxImageFailure(e)) {
+                throw e
+            }
+            attempt++
+            val serverHint = parseServerRetryAfterMs(collectExceptionChainText(e))
+            val waitMs = (serverHint ?: 1_200L).coerceIn(500L, 5_000L)
+            delayFn(waitMs)
         }
     }
 }

@@ -2,10 +2,31 @@
 
 Ce Worker Cloudflare sécurise exclusivement **Studio Images** de YA FATOU AI sur le modèle gratuit unifié **`@cf/black-forest-labs/flux-2-klein-4b`** (Texte → Image et Image → Image), sans clé API dans l’APK ni facturation.
 
+## Déploiement 100 % depuis un navigateur (sans PC, sans terminal, sans Wrangler local)
+
+1. Ouvrez [dash.cloudflare.com](https://dash.cloudflare.com) et connectez-vous (ou créez un compte gratuit, **sans carte bancaire**).
+2. Allez dans **Workers & Pages** → **Create** → **Import a repository** (onglet **Workers** / **Connect with Git**).
+3. Autorisez l’application **Cloudflare Workers and Pages** sur GitHub et sélectionnez le dépôt **`fpape9172-ship-it/YA-FATOU-AI`** (branche **`main`**).
+4. Renseignez exactement ces paramètres :
+   - **Project / Worker name** : `yafatou-ai-image-worker` *(doit correspondre à `name` dans `wrangler.toml`)*
+   - **Root directory** : `cloudflare-image-worker`
+   - **Build command** : *(laisser vide)*
+   - **Deploy command** : `npx wrangler deploy`
+   - **Production branch** : `main`
+   - *(Recommandé dans Settings → Build → Build watch paths)* Include path : `cloudflare-image-worker/**`
+5. Touchez **Save and Deploy**.
+6. Une fois le déploiement vert, copiez l’URL publique générée :
+   `https://yafatou-ai-image-worker.<votre-sous-domaine>.workers.dev`
+7. Vérifiez-la dans le navigateur : ouvrez `<URL>/health`. Vous devez voir `"ok": true` et `"model": "@cf/black-forest-labs/flux-2-klein-4b"`.
+8. Dans GitHub → dépôt `YA-FATOU-AI` → **Settings** → **Secrets and variables** → **Actions** → onglet **Variables** → **New repository variable** :
+   - **Name** : `CLOUDFLARE_IMAGE_WORKER_URL`
+   - **Value** : `https://yafatou-ai-image-worker.<votre-sous-domaine>.workers.dev` *(sans `/` final)*
+9. Relancez le workflow **Actions** (`android-apk.yml`) pour générer l’APK **Release signé** déjà connecté au Worker (aucune édition manuelle de `strings.xml` requise).
+
 ## Protections intégrées
 - Vérification cryptographique **RS256** des jetons **Firebase App Check** (`https://firebaseappcheck.googleapis.com/v1/jwks`) avec cache et rafraîchissement automatique sur rotation `kid`.
 - Validation stricte des claims : `alg=RS256`, `typ=JWT`, `iss`, `aud`, `sub` (App ID exact `1:37163148679:android:a07182ccbdf8f08fbbdf22`), `exp`, `nbf`, `iat`, `jti`.
-- **Durable Object SQLite** (plan Workers Free) assurant de façon atomique :
+- **Durable Object SQLite** (`IMAGE_GUARD`, plan Workers Free) assurant de façon atomique :
   - Anti-rejeu (`jti` à usage unique)
   - Verrou anti-requêtes simultanées par appareil (TTL 75 s)
   - Limite de **5 opérations / jour UTC / appareil** (`X-YaFatou-Device-Id`)
@@ -14,32 +35,10 @@ Ce Worker Cloudflare sécurise exclusivement **Studio Images** de YA FATOU AI su
 - Validation des fichiers par **magic bytes** (JPEG, PNG, WebP) et plafond **1,5 Mo** avant mise en mémoire.
 - Requêtes `multipart/form-data` conformes au schéma officiel Cloudflare pour `@cf/black-forest-labs/flux-2-klein-4b` (aucun paramètre `steps`).
 
-## Tests locaux (sans compte Cloudflare)
+## Tests automatisés (exécutés aussi en CI GitHub Actions)
 ```bash
-cd cloudflare-image-worker
-npm test
+node --test cloudflare-image-worker/test/worker.test.js
 ```
 
-## Étapes manuelles avant le déploiement (non exécutées automatiquement)
-1. Créer un compte **Cloudflare** gratuit (plan **Free**, **sans carte bancaire** ni abonnement Workers Paid).
-2. Vérifier que **Workers AI** et **Durable Objects (SQLite)** sont accessibles sur le plan gratuit.
-3. Sur votre poste local, installer Wrangler (`npm install -g wrangler`) puis exécuter :
-   ```bash
-   wrangler login
-   cd cloudflare-image-worker
-   wrangler deploy
-   ```
-4. Copier l’URL HTTPS générée (`https://yafatou-ai-image-worker.<sous-domaine>.workers.dev`).
-5. Renseigner cette URL (sans `/` final) dans `app/src/main/res/values/strings.xml` :
-   ```xml
-   <string name="cloudflare_image_worker_url" translatable="false">https://yafatou-ai-image-worker.VOTRE_SOUS_DOMAINE.workers.dev</string>
-   ```
-6. Recompiler l’APK **Release signé** (avec reCAPTCHA Enterprise actif) puis effectuer un test réel `HTTP 200` :
-   - `GET <url>/health` → `200 OK`
-   - Texte → Image depuis Studio Images
-   - Image → Image via Galerie et Caméra
-   - 6e tentative du jour → `429 DEVICE_DAILY_LIMIT`
-   - Vérification de la consommation dans le tableau de bord Cloudflare Workers AI.
-
 ## Note importante
-Tant que `cloudflare_image_worker_url` est vide, Studio Images affiche un message français clair indiquant que le service Cloudflare n’est pas encore configuré, sans basculer silencieusement vers Gemini Spark.
+Tant que `cloudflare_image_worker_url` (ou la variable GitHub `CLOUDFLARE_IMAGE_WORKER_URL`) est vide, Studio Images affiche **« Service non configuré »** sans basculer silencieusement vers Gemini Spark.

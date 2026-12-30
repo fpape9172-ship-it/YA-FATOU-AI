@@ -586,10 +586,6 @@ fun YaFatouAppShell(
                                     aiService = aiService,
                                     isAdPrivacyOptionsRequired = adConsentState.isPrivacyOptionsRequired,
                                     onOpenAdPrivacyOptions = onOpenAdPrivacyOptions,
-                                    onRetryAdDiagnostic = {
-                                        onRetryAdConsent(profile.schoolLevel)
-                                        AdMobDiagnosticState.requestBannerReload()
-                                    },
                                     onSavePreferences = { name, lang, level, theme, webDef, autoTts, reasoning ->
                                         onThemeChanged(theme)
                                         userDataViewModel.updateUserPreferences(
@@ -626,7 +622,8 @@ fun YaFatouAppShell(
                                     initialStyle = imageDraftStyle,
                                     onStyleChanged = { s ->
                                         aiViewModel.updateImageDraftStyle(s)
-                                    }
+                                    },
+                                    isServiceConfigured = aiViewModel.isImageServiceConfigured
                                 )
                             }
 

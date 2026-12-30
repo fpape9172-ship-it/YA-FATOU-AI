@@ -1,6 +1,7 @@
 name = "yafatou-ai-image-worker"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
+workers_dev = true
 
 # Binding Workers AI (aucune cle API secrete requise dans le Worker ni dans l'APK)
 [ai]

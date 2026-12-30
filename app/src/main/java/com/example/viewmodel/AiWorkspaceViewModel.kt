@@ -126,6 +126,9 @@ class AiWorkspaceViewModel(
     private val _imageDraftStyle = MutableStateFlow("Futuriste Émeraude")
     val imageDraftStyle: StateFlow<String> = _imageDraftStyle.asStateFlow()
 
+    val isImageServiceConfigured: Boolean
+        get() = imageGenerationClient?.isConfigured ?: true
+
     private var lastFailedChatTurn: PendingChatTurn? = null
     private var activeChatJob: Job? = null
     private var activeImageJob: Job? = null
@@ -799,6 +802,27 @@ class AiWorkspaceViewModel(
     ) {
         val clean = prompt.trim()
         if (clean.isBlank()) return
+        if (imageGenerationClient != null && !imageGenerationClient.isConfigured) {
+            val alreadyShown = (_imageGenState.value as? ImageGenUiState.Error)?.errorCode == "SERVICE_NOT_CONFIGURED"
+            if (!alreadyShown) {
+                Log.w(
+                    TAG,
+                    "Studio Images unavailable: cloudflare_image_worker_url is empty or invalid (SERVICE_NOT_CONFIGURED)."
+                )
+            }
+            _imageGenState.value = ImageGenUiState.Error(
+                message = "Le service Studio Images (Cloudflare Workers AI) n’est pas encore configuré sur cette version.",
+                errorCode = "SERVICE_NOT_CONFIGURED",
+                httpStatus = 0,
+                isQuotaError = false,
+                isTemporary = false,
+                retryAfterSeconds = 0,
+                cooldownUntilMs = 0L,
+                detailHint = "Déployez le Worker Cloudflare et renseignez son URL HTTPS publique dans cloudflare_image_worker_url.",
+                canRetryImmediately = false
+            )
+            return
+        }
         if (imageRequestInFlight.get() || activeImageJob?.isActive == true) {
             Log.w(TAG, "generateAiImage ignored: an image generation request is already active.")
             return
@@ -991,21 +1015,23 @@ class AiWorkspaceViewModel(
             attemptIndex = apiEx?.attemptIndex?.takeIf { it.isNotBlank() } ?: "1/1"
         )
         runCatching {
-            Log.e(
-                TAG,
-                ImageQuotaRetryPolicy.formatSafeImageTelemetry(
-                    attemptId = attemptId,
-                    status = "failed_final",
-                    category = decision.category.name,
-                    errorCode = decision.code,
-                    httpStatus = decision.httpStatus,
-                    retryDelayMs = decision.retryDelayMs,
-                    temporary = decision.isTemporary,
-                    cooldownBlocked = false,
-                    modelName = resolvedModel,
-                    endpoint = endpoint
-                )
+            val telemetry = ImageQuotaRetryPolicy.formatSafeImageTelemetry(
+                attemptId = attemptId,
+                status = "failed_final",
+                category = decision.category.name,
+                errorCode = decision.code,
+                httpStatus = decision.httpStatus,
+                retryDelayMs = decision.retryDelayMs,
+                temporary = decision.isTemporary,
+                cooldownBlocked = false,
+                modelName = resolvedModel,
+                endpoint = endpoint
             )
+            if (decision.code == "SERVICE_NOT_CONFIGURED") {
+                Log.w(TAG, telemetry)
+            } else {
+                Log.e(TAG, telemetry)
+            }
         }
         _imageGenState.value = ImageGenUiState.Error(
             message = decision.userMessage,

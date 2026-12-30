@@ -413,7 +413,7 @@ class AdMobIntegrationTest {
     }
 
     @Test
-    fun profileScreenDisplaysAdMobDiagnosticCardAndRetryButton() {
+    fun profileScreenDoesNotExposeAdMobDiagnosticCardOrRetryButton() {
         AdMobDiagnosticState.recordAdFailed(
             adUnitId = AdMobConfig.RELEASE_BANNER_AD_UNIT_ID,
             isTestUnit = false,
@@ -422,29 +422,24 @@ class AdMobIntegrationTest {
             errorMessage = "No fill.",
             responseInfoSummary = "ResponseInfo(id=none)"
         )
-        var retried = false
         composeTestRule.setContent {
             YaFatouAiTheme {
                 ProfileAndSettingsScreen(
                     profile = UserProfile(userId = "local_guest", displayName = "Explorateur"),
                     isOnline = true,
                     aiService = YaFatouAiService(),
-                    onRetryAdDiagnostic = { retried = true },
                     onSavePreferences = { _, _, _, _, _, _, _ -> }
                 )
             }
         }
 
-        composeTestRule.onNodeWithTag("ad_diagnostic_status_text")
+        composeTestRule.onNodeWithText("Diagnostic bannière AdMob").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ad_diagnostic_status_text").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ad_diagnostic_error_text").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("ad_diagnostic_retry_button").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Relancer le diagnostic / chargement pub").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("privacy_policy_button")
             .performScrollTo()
             .assertIsDisplayed()
-        composeTestRule.onNodeWithTag("ad_diagnostic_error_text")
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeTestRule.onNodeWithTag("ad_diagnostic_retry_button")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .performClick()
-        assertTrue(retried)
     }
 }

@@ -13,6 +13,8 @@
 app/build/
 .build-outputs/
 backend/node_modules/
+cloudflare-image-worker/node_modules/
+cloudflare-image-worker/.wrangler/
 /captures
 .externalNativeBuild
 .cxx

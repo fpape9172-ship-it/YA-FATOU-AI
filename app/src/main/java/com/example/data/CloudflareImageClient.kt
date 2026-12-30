@@ -29,8 +29,8 @@ const val CLOUDFLARE_FLUX_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
 const val CLOUDFLARE_GENERATE_PATH = "/v1/images/generate"
 const val CLOUDFLARE_DEFAULT_DIMENSION_PX = 1024
 const val MAX_CLOUDFLARE_REF_IMAGE_BYTES = 1_500_000
+const val MAX_CLOUDFLARE_PROMPT_CHARS = 2048
 private const val TARGET_COMPRESSED_REF_BYTES = 1_400_000
-private const val MAX_PROMPT_CHARS = 2048
 private const val STUDIO_PREFS_NAME = "yafatou_image_studio_prefs"
 private const val KEY_INSTALLATION_ID = "installation_uuid_v4"
 
@@ -39,6 +39,9 @@ private const val KEY_INSTALLATION_ID = "installation_uuid_v4"
  * to the Cloudflare Workers AI proxy while unit tests can inject fakes cleanly.
  */
 interface StudioImageClient {
+    val isConfigured: Boolean
+        get() = true
+
     suspend fun generateImage(prompt: String, referenceBitmap: Bitmap?): Bitmap?
 }
 
@@ -146,7 +149,43 @@ internal fun decodeBase64BytesOrNull(input: String): ByteArray? {
     return out.toByteArray()
 }
 
+/**
+ * Computes the remaining prompt budget after accounting for the visual style suffix
+ * so combined requests never silently exceed the Worker's 2048-character limit.
+ */
+fun maxStudioUserPromptLength(style: String): Int {
+    val cleanStyle = style.trim()
+    if (cleanStyle.isEmpty()) return MAX_CLOUDFLARE_PROMPT_CHARS
+    val suffixLen = ". Style: $cleanStyle".length
+    return (MAX_CLOUDFLARE_PROMPT_CHARS - suffixLen).coerceAtLeast(1)
+}
+
+/**
+ * Formats user prompt + visual style cleanly (trimmed, no duplicate period, bounded to 2048 chars).
+ */
+fun buildStudioImagePrompt(userPrompt: String, style: String): String {
+    val cleanPrompt = userPrompt.trim()
+    if (cleanPrompt.isEmpty()) return ""
+    val cleanStyle = style.trim()
+    if (cleanStyle.isEmpty()) return cleanPrompt.take(MAX_CLOUDFLARE_PROMPT_CHARS)
+    val suffix = if (cleanPrompt.endsWith(".") || cleanPrompt.endsWith("!") || cleanPrompt.endsWith("?")) {
+        " Style: $cleanStyle"
+    } else {
+        ". Style: $cleanStyle"
+    }
+    val maxPromptChars = (MAX_CLOUDFLARE_PROMPT_CHARS - suffix.length).coerceAtLeast(1)
+    return "${cleanPrompt.take(maxPromptChars).trimEnd()}$suffix"
+}
+
 internal fun encodeReferenceBitmapForWorker(bitmap: Bitmap): EncodedReferenceImage {
+    if (bitmap.isRecycled) {
+        throw CloudflareImageException(
+            code = "INVALID_IMAGE_FIELD",
+            httpStatus = 400,
+            message = "L’image de référence n’est plus disponible en mémoire. Veuillez la sélectionner à nouveau.",
+            scope = "request"
+        )
+    }
     val base = AttachmentProcessor.downscaleBitmapInMemory(bitmap, maxEdgePx = CLOUDFLARE_DEFAULT_DIMENSION_PX)
     if (base.hasAlpha()) {
         val pngBytes = compressBitmap(base, Bitmap.CompressFormat.PNG, 100)
@@ -226,6 +265,9 @@ class CloudflareImageClient internal constructor(
     }
 ) : StudioImageClient {
 
+    override val isConfigured: Boolean
+        get() = validateCloudflareWorkerBaseUrl(workerBaseUrlProvider()) != null
+
     override suspend fun generateImage(prompt: String, referenceBitmap: Bitmap?): Bitmap? {
         val attemptId = newAttemptId()
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
@@ -244,11 +286,11 @@ class CloudflareImageClient internal constructor(
 
         val endpoint = "$baseUrl$CLOUDFLARE_GENERATE_PATH"
         val cleanPrompt = prompt.trim()
-        if (cleanPrompt.isEmpty() || cleanPrompt.length > MAX_PROMPT_CHARS) {
+        if (cleanPrompt.isEmpty() || cleanPrompt.length > MAX_CLOUDFLARE_PROMPT_CHARS) {
             throw CloudflareImageException(
                 code = "INVALID_PROMPT",
                 httpStatus = 400,
-                message = "La description doit contenir entre 1 et $MAX_PROMPT_CHARS caractères.",
+                message = "La description doit contenir entre 1 et $MAX_CLOUDFLARE_PROMPT_CHARS caractères.",
                 scope = "request",
                 endpoint = endpoint,
                 attemptId = attemptId,

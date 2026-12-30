@@ -38,12 +38,14 @@ import com.example.data.FetchedAppCheckToken
 import com.example.data.IMAGE_QUOTA_EXCEEDED_USER_MESSAGE
 import com.example.data.ImageErrorCategory
 import com.example.data.ImageQuotaRetryPolicy
+import com.example.data.MAX_CLOUDFLARE_PROMPT_CHARS
 import com.example.data.MAX_CLOUDFLARE_REF_IMAGE_BYTES
 import com.example.data.StudioInstallationIdStore
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.buildStudioImagePrompt
 import com.example.data.encodeReferenceBitmapForWorker
 import com.example.data.executeImageCallWithBoundedRetry
 import com.example.data.extractImageGenerationResultFromParts
@@ -1164,5 +1166,89 @@ class ImageQuotaManagementTest {
         composeTestRule.onNodeWithText("Patientez 7 h 12 min", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithTag("image_cooldown_hint").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("7 h 12 min (00h00 UTC)", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun buildStudioImagePromptRespectsWorkerLimitAndDeduplicatesPunctuation() {
+        assertEquals(
+            "Dakar la nuit. Style: Futuriste Émeraude",
+            buildStudioImagePrompt("  Dakar la nuit  ", "Futuriste Émeraude")
+        )
+        assertEquals(
+            "Mosquée de Touba. Style: Photoréaliste 8K",
+            buildStudioImagePrompt("Mosquée de Touba.", "Photoréaliste 8K")
+        )
+        assertEquals("", buildStudioImagePrompt("   ", "Futuriste Émeraude"))
+
+        val longInput = "a".repeat(MAX_CLOUDFLARE_PROMPT_CHARS + 200)
+        val built = buildStudioImagePrompt(longInput, "Futuriste Émeraude")
+        assertTrue("Combined prompt+style must stay <= $MAX_CLOUDFLARE_PROMPT_CHARS chars", built.length <= MAX_CLOUDFLARE_PROMPT_CHARS)
+        assertTrue(built.endsWith(". Style: Futuriste Émeraude"))
+    }
+
+    @Test
+    fun encodeReferenceBitmapForWorkerRejectsRecycledBitmapCleanly() {
+        val recycled = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        recycled.recycle()
+        val error = try {
+            encodeReferenceBitmapForWorker(recycled)
+            null
+        } catch (e: CloudflareImageException) {
+            e
+        }
+        assertNotNull("Recycled bitmap must throw CloudflareImageException", error)
+        assertEquals("INVALID_IMAGE_FIELD", error!!.code)
+        assertEquals(400, error.httpStatus)
+    }
+
+    @Test
+    fun unconfiguredStudioDisablesButtonAndAvoidsRepeatedErrorLogs() = runTest {
+        ShadowLog.clear()
+        val unconfiguredClient = CloudflareImageClient(
+            workerBaseUrlProvider = { "" },
+            deviceIdProvider = { "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" }
+        )
+        assertFalse(unconfiguredClient.isConfigured)
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = AiWorkspaceViewModel(
+            aiService = object : YaFatouAiService() {},
+            webSearchService = WebSearchService(),
+            userDataRepository = NoOpUserDataRepository(),
+            voiceManager = VoiceAssistantManager(context),
+            networkMonitor = NetworkMonitor(context),
+            imageGenerationClient = unconfiguredClient
+        )
+        assertFalse(vm.isImageServiceConfigured)
+
+        repeat(3) {
+            vm.generateAiImage("Une tour émeraude")
+        }
+        advanceUntilIdle()
+
+        val err = vm.imageGenState.value as ImageGenUiState.Error
+        assertEquals("SERVICE_NOT_CONFIGURED", err.errorCode)
+        assertFalse(err.canRetryImmediately)
+        val errorLogs = ShadowLog.getLogs().filter {
+            it.type == android.util.Log.ERROR && it.tag == "AiWorkspaceVM"
+        }
+        assertEquals("Unconfigured state must not spam E/AiWorkspaceVM on repeated taps", 0, errorLogs.size)
+
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ImageGeneratorScreen(
+                    imageState = ImageGenUiState.Idle,
+                    onGenerate = { _, _ -> },
+                    onBack = {},
+                    isServiceConfigured = false
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("image_prompt_input").performTextInput("Test")
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("generate_image_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithText("Service non configuré").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("image_error_card").performScrollTo().assertIsDisplayed()
     }
 }

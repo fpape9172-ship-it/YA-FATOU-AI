@@ -86,7 +86,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
+import com.example.data.buildStudioImagePrompt
 import com.example.data.formatSafeCooldownDurationFr
+import com.example.data.maxStudioUserPromptLength
 import com.example.model.AiStreamState
 import com.example.model.ImageGenUiState
 import com.example.ui.components.NeonGlowCard
@@ -107,6 +109,7 @@ fun ImageGeneratorScreen(
     onPromptChanged: (String) -> Unit = {},
     initialStyle: String = "Futuriste Émeraude",
     onStyleChanged: (String) -> Unit = {},
+    isServiceConfigured: Boolean = true,
     clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     BackHandler(onBack = onBack)
@@ -126,6 +129,10 @@ fun ImageGeneratorScreen(
         val bmp = pendingSaveBitmap
         pendingSaveBitmap = null
         if (uri != null && bmp != null) {
+            if (bmp.isRecycled) {
+                Toast.makeText(context, "Image expirée en mémoire. Relancez la génération.", Toast.LENGTH_LONG).show()
+                return@rememberLauncherForActivityResult
+            }
             runCatching {
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     check(bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
@@ -239,15 +246,22 @@ fun ImageGeneratorScreen(
             Text("Studio Génération d'Images IA", style = MaterialTheme.typography.headlineSmall)
         }
 
+        val maxUserPromptLength = maxStudioUserPromptLength(selectedStyle)
         NeonGlowCard(highlighted = true) {
             OutlinedTextField(
                 value = prompt,
-                onValueChange = {
-                    prompt = it
-                    onPromptChanged(it)
+                onValueChange = { incoming ->
+                    val bounded = incoming.take(maxUserPromptLength)
+                    prompt = bounded
+                    onPromptChanged(bounded)
                 },
                 label = { Text("Décrivez l'image à créer ou modifier") },
                 placeholder = { Text("Ex : Une ville africaine futuriste éclairée par des tours vert émeraude la nuit") },
+                supportingText = if (prompt.length >= maxUserPromptLength - 200) {
+                    { Text("${prompt.length} / $maxUserPromptLength caractères") }
+                } else {
+                    null
+                },
                 minLines = 3,
                 maxLines = 5,
                 modifier = Modifier
@@ -310,10 +324,11 @@ fun ImageGeneratorScreen(
                 }
             }
 
-            if (referenceBitmap != null) {
+            val activeRefBitmap = referenceBitmap?.takeUnless { it.isRecycled }
+            if (activeRefBitmap != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Image(
-                    bitmap = referenceBitmap!!.asImageBitmap(),
+                    bitmap = activeRefBitmap.asImageBitmap(),
                     contentDescription = "Image de référence sélectionnée",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -324,12 +339,17 @@ fun ImageGeneratorScreen(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+            val isServiceNotConfigured = !isServiceConfigured ||
+                (imageState is ImageGenUiState.Error && imageState.errorCode == "SERVICE_NOT_CONFIGURED")
             Button(
                 onClick = {
-                    val fullPrompt = "$prompt. Style: $selectedStyle"
-                    onGenerate(fullPrompt, referenceBitmap)
+                    val fullPrompt = buildStudioImagePrompt(prompt, selectedStyle)
+                    if (fullPrompt.isNotBlank()) {
+                        onGenerate(fullPrompt, activeRefBitmap)
+                    }
                 },
-                enabled = prompt.isNotBlank() &&
+                enabled = !isServiceNotConfigured &&
+                    prompt.isNotBlank() &&
                     imageState !is ImageGenUiState.Loading &&
                     remainingCooldownSec <= 0 &&
                     !isDecodingReference,
@@ -342,6 +362,7 @@ fun ImageGeneratorScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     when {
+                        isServiceNotConfigured -> "Service non configuré"
                         isDecodingReference -> "Préparation de l'image..."
                         remainingCooldownSec > 0 -> "Patientez ${formatSafeCooldownDurationFr(remainingCooldownSec)}"
                         referenceBitmap != null -> "Retoucher avec YA FATOU AI"
@@ -352,7 +373,34 @@ fun ImageGeneratorScreen(
         }
 
         when (imageState) {
-            ImageGenUiState.Idle -> Unit
+            ImageGenUiState.Idle -> {
+                if (!isServiceConfigured) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("image_error_card")
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                text = "Le service Studio Images (Cloudflare Workers AI) n’est pas encore configuré sur cette version.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.testTag("image_error_message")
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = "Déployez le Worker Cloudflare et renseignez son URL HTTPS publique dans cloudflare_image_worker_url.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.testTag("image_error_detail_hint")
+                            )
+                        }
+                    }
+                }
+            }
             ImageGenUiState.Loading -> {
                 NeonGlowCard(highlighted = true) {
                     Column(
@@ -373,16 +421,19 @@ fun ImageGeneratorScreen(
             }
 
             is ImageGenUiState.Success -> {
+                val resultBmp = imageState.bitmap
                 NeonGlowCard(highlighted = true) {
-                    Image(
-                        bitmap = imageState.bitmap.asImageBitmap(),
-                        contentDescription = "Image générée par YA FATOU AI",
-                        contentScale = ContentScale.FillWidth,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(MaterialTheme.shapes.medium)
-                            .testTag("image_generated_preview")
-                    )
+                    if (!resultBmp.isRecycled) {
+                        Image(
+                            bitmap = resultBmp.asImageBitmap(),
+                            contentDescription = "Image générée par YA FATOU AI",
+                            contentScale = ContentScale.FillWidth,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.medium)
+                                .testTag("image_generated_preview")
+                        )
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -666,7 +717,7 @@ fun VoiceAssistantScreen(
 }
 
 private fun saveBitmapToGallery(context: Context, bitmap: Bitmap): Boolean {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+    if (bitmap.isRecycled || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
         // Android 7–9 uses zero-permission SAF CreateDocument picker rather than requesting WRITE_EXTERNAL_STORAGE.
         return false
     }
@@ -715,6 +766,10 @@ internal fun createSharedImageUri(context: Context, bitmap: Bitmap): Uri {
 }
 
 private fun shareGeneratedBitmap(context: Context, bitmap: Bitmap) {
+    if (bitmap.isRecycled) {
+        Toast.makeText(context, "Image expirée en mémoire. Relancez la génération.", Toast.LENGTH_LONG).show()
+        return
+    }
     runCatching {
         val uri = createSharedImageUri(context, bitmap)
         val shareIntent = Intent(Intent.ACTION_SEND).apply {

@@ -214,6 +214,96 @@ jobs:
       - name: Run backend proxy tests
         run: node --test backend/test/proxy.test.js
 
+      - name: Run Cloudflare image worker tests
+        run: node --test cloudflare-image-worker/test/worker.test.js
+
+      - name: Configure Cloudflare Studio Images URL from GitHub Variable or Secret (optional)
+        env:
+          CF_WORKER_URL_VAR: ${{ vars.CLOUDFLARE_IMAGE_WORKER_URL }}
+          CF_WORKER_URL_SECRET: ${{ secrets.CLOUDFLARE_IMAGE_WORKER_URL }}
+        run: |
+          python3 - <<'PY'
+          import html, os, re, sys, urllib.parse
+
+          strings_path = "app/src/main/res/values/strings.xml"
+          pattern = r'(<string\s+name="cloudflare_image_worker_url"\s+translatable="false">)(.*?)(</string>)'
+
+          var_val = os.environ.get("CF_WORKER_URL_VAR", "").strip()
+          secret_val = os.environ.get("CF_WORKER_URL_SECRET", "").strip()
+          if var_val:
+              raw = var_val
+              source = "variable"
+          elif secret_val:
+              raw = secret_val
+              source = "secret"
+          else:
+              raw = ""
+              source = "none"
+
+          with open(strings_path, "r", encoding="utf-8") as fh:
+              content = fh.read()
+          match = re.search(pattern, content, flags=re.DOTALL)
+          if not match:
+              print("::error::Entrée cloudflare_image_worker_url introuvable dans strings.xml.", file=sys.stderr)
+              sys.exit(1)
+
+          if not raw:
+              existing = match.group(2).strip()
+              if not existing:
+                  print("::warning::CLOUDFLARE_IMAGE_WORKER_URL absente (Variables et Secrets) et strings.xml vide : les APK Debug et Release afficheront SERVICE_NOT_CONFIGURED dans Studio Images.")
+              else:
+                  print("CLOUDFLARE_IMAGE_WORKER_URL non définie dans GitHub : conservation de la valeur existante dans strings.xml.")
+              sys.exit(0)
+
+          cleaned = raw.strip().rstrip("/")
+          for suffix in ("/v1/images/generate", "/health"):
+              if cleaned.lower().endswith(suffix):
+                  cleaned = cleaned[: -len(suffix)].rstrip("/")
+                  break
+
+          parsed = urllib.parse.urlparse(cleaned)
+          host = (parsed.hostname or "").lower()
+          forbidden_tokens = ("example.com", "your-worker", "placeholder", "todo", "<", ">", "changeme")
+          if (
+              parsed.scheme.lower() != "https"
+              or not host
+              or parsed.username
+              or parsed.password
+              or parsed.query
+              or parsed.fragment
+              or host in ("localhost", "0.0.0.0", "::1", "[::1]")
+              or host.endswith(".local")
+              or host.startswith(("127.", "10.", "192.168."))
+              or re.match(r"^172\.(1[6-9]|2\d|3[01])\.", host)
+              or any(tok in cleaned.lower() for tok in forbidden_tokens)
+          ):
+              if source == "secret":
+                  print("::error::Secret CLOUDFLARE_IMAGE_WORKER_URL invalide (valeur masquée). Attendu : URL HTTPS publique https://<worker>.workers.dev.", file=sys.stderr)
+              else:
+                  print(f"::error::Variable CLOUDFLARE_IMAGE_WORKER_URL invalide : {cleaned}", file=sys.stderr)
+              sys.exit(1)
+
+          escaped = html.escape(cleaned, quote=False)
+          updated, count = re.subn(pattern, rf'\g<1>{escaped}\g<3>', content, count=1, flags=re.DOTALL)
+          if count != 1:
+              print("::error::Échec de mise à jour de cloudflare_image_worker_url dans strings.xml.", file=sys.stderr)
+              sys.exit(1)
+
+          with open(strings_path, "w", encoding="utf-8") as fh:
+              fh.write(updated)
+
+          with open(strings_path, "r", encoding="utf-8") as fh:
+              verify_match = re.search(pattern, fh.read(), flags=re.DOTALL)
+          if not verify_match or verify_match.group(2).strip() != escaped:
+              print("::error::Vérification post-écriture de cloudflare_image_worker_url échouée.", file=sys.stderr)
+              sys.exit(1)
+
+          if source == "secret":
+              print("Configured cloudflare_image_worker_url in strings.xml from GitHub Secret (valeur masquée).")
+          else:
+              print(f"Configured cloudflare_image_worker_url in {strings_path} from GitHub Variable -> {cleaned}")
+          PY
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 

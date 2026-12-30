@@ -1,0 +1,76 @@
+name: Deploy Cloudflare Image Worker
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'cloudflare-image-worker/**'
+      - 'scripts/cloudflare_worker_ci.py'
+      - '.github/workflows/deploy-cloudflare-worker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloudflare-image-worker-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy-worker:
+    name: Test, Deploy & Verify Studio Images Worker
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify Cloudflare lockfile cleanly (zero runtime deps)
+        run: npm --prefix cloudflare-image-worker ci --no-audit --no-fund
+
+      - name: Run Cloudflare image worker tests (mandatory before deploy)
+        run: node --test cloudflare-image-worker/test/worker.test.js
+
+      - name: Fail safely if Cloudflare deployment secrets are missing
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: python3 scripts/cloudflare_worker_ci.py check-secrets
+
+      - name: Deploy cloudflare-image-worker with wrangler-action@v3
+        id: deploy_worker
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: cloudflare-image-worker
+          command: deploy
+
+      - name: Extract and validate real workers.dev URL returned by Wrangler
+        id: validate_url
+        env:
+          CF_DEPLOY_URL: ${{ steps.deploy_worker.outputs.deployment-url }}
+          CF_COMMAND_OUTPUT: ${{ steps.deploy_worker.outputs.command-output }}
+        run: python3 scripts/cloudflare_worker_ci.py extract-deploy-url --deploy-url-env CF_DEPLOY_URL --command-output-env CF_COMMAND_OUTPUT --worker-name yafatou-ai-image-worker
+
+      - name: Verify live /health endpoint
+        env:
+          CF_VALIDATED_URL: ${{ steps.validate_url.outputs.worker_url }}
+        run: python3 scripts/cloudflare_worker_ci.py check-health --env-var CF_VALIDATED_URL --retries 5 --retry-delay 3
+
+      - name: Write deployment summary (no secrets)
+        env:
+          CF_VALIDATED_URL: ${{ steps.validate_url.outputs.worker_url }}
+        run: |
+          {
+            echo "### Cloudflare Image Worker déployé et vérifié (/health)"
+            echo "- **URL réelle :** \`${CF_VALIDATED_URL}\`"
+            echo "- **Modèle :** \`@cf/black-forest-labs/flux-2-klein-4b\`"
+            echo "- **Endpoint santé :** \`${CF_VALIDATED_URL}/health\` (HTTP 200 vérifié)"
+            echo "- **Note :** Aucune génération d'image réelle n'est exécutée par ce workflow. Testez Texte→Image et Image→Image dans l'app avant de déclarer Studio Images opérationnel."
+          } >> "$GITHUB_STEP_SUMMARY"

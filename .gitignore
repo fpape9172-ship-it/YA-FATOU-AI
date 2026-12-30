@@ -15,6 +15,8 @@ app/build/
 backend/node_modules/
 cloudflare-image-worker/node_modules/
 cloudflare-image-worker/.wrangler/
+__pycache__/
+*.py[cod]
 /captures
 .externalNativeBuild
 .cxx

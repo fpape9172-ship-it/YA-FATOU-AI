@@ -2,7 +2,18 @@
 
 Ce Worker Cloudflare sécurise exclusivement **Studio Images** de YA FATOU AI sur le modèle gratuit unifié **`@cf/black-forest-labs/flux-2-klein-4b`** (Texte → Image et Image → Image), sans clé API dans l’APK ni facturation.
 
-## Déploiement 100 % depuis un navigateur (sans PC, sans terminal, sans Wrangler local)
+## Option 1 — Déploiement automatisé via GitHub Actions (`cloudflare/wrangler-action@v3`)
+
+1. Créez un compte gratuit sur [dash.cloudflare.com](https://dash.cloudflare.com) (**sans carte bancaire**) et activez une seule fois votre sous-domaine `*.workers.dev` (**Workers & Pages → Subdomain**).
+2. Créez un API Token (**My Profile → API Tokens → Create Token** → modèle **Edit Cloudflare Workers**, limité à votre compte).
+3. Dans GitHub → **`fpape9172-ship-it/YA-FATOU-AI`** → **Settings → Secrets and variables → Actions → Secrets**, ajoutez :
+   - **`CLOUDFLARE_API_TOKEN`** : votre jeton API Cloudflare
+   - **`CLOUDFLARE_ACCOUNT_ID`** : l’identifiant de votre compte Cloudflare
+4. Les workflows font ensuite tout automatiquement (tests Worker → déploiement → vérification `/health` → récupération de la vraie URL `workers.dev` → injection dans `strings.xml` avant les builds Debug et Release) :
+   - **`.github/workflows/deploy-cloudflare-worker.yml`** : déclenchement manuel (`workflow_dispatch`) et sur push modifiant `cloudflare-image-worker/**` (échec sécurisé si un secret manque).
+   - **`.github/workflows/android-apk.yml`** : déploiement + vérification `/health` + injection automatique dans les APK Debug et Release (ignoré proprement sur `pull_request`).
+
+## Option 2 — Alternative Workers Builds (sans token API)
 
 1. Ouvrez [dash.cloudflare.com](https://dash.cloudflare.com) et connectez-vous (ou créez un compte gratuit, **sans carte bancaire**).
 2. Allez dans **Workers & Pages** → **Create** → **Import a repository** (onglet **Workers** / **Connect with Git**).

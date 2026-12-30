@@ -11,17 +11,18 @@ Ce Worker Cloudflare sécurise exclusivement **Studio Images** de YA FATOU AI su
    - **Project / Worker name** : `yafatou-ai-image-worker` *(doit correspondre à `name` dans `wrangler.toml`)*
    - **Root directory** : `cloudflare-image-worker`
    - **Build command** : *(laisser vide)*
-   - **Deploy command** : `npx wrangler deploy`
+   - **Deploy command** : `npx wrangler deploy` *(0 dépendance runtime ; `package-lock.json` inclus pour que `npm ci` réussisse automatiquement)*
    - **Production branch** : `main`
    - *(Recommandé dans Settings → Build → Build watch paths)* Include path : `cloudflare-image-worker/**`
+   - *(Optionnel si votre build demande d’ignorer npm)* Build variable : `SKIP_DEPENDENCY_INSTALL` = `true`
 5. Touchez **Save and Deploy**.
 6. Une fois le déploiement vert, copiez l’URL publique générée :
    `https://yafatou-ai-image-worker.<votre-sous-domaine>.workers.dev`
 7. Vérifiez-la dans le navigateur : ouvrez `<URL>/health`. Vous devez voir `"ok": true` et `"model": "@cf/black-forest-labs/flux-2-klein-4b"`.
-8. Dans GitHub → dépôt `YA-FATOU-AI` → **Settings** → **Secrets and variables** → **Actions** → onglet **Variables** → **New repository variable** :
+8. Dans GitHub → dépôt `YA-FATOU-AI` → **Settings** → **Secrets and variables** → **Actions** → onglet **Variables** *(recommandé, ou **Secrets**)* → **New repository variable** :
    - **Name** : `CLOUDFLARE_IMAGE_WORKER_URL`
    - **Value** : `https://yafatou-ai-image-worker.<votre-sous-domaine>.workers.dev` *(sans `/` final)*
-9. Relancez le workflow **Actions** (`android-apk.yml`) pour générer l’APK **Release signé** déjà connecté au Worker (aucune édition manuelle de `strings.xml` requise).
+9. Relancez le workflow **Actions** (`android-apk.yml`) pour générer les APK **Debug et Release** connectés automatiquement au Worker (aucune édition manuelle de `strings.xml` requise).
 
 ## Protections intégrées
 - Vérification cryptographique **RS256** des jetons **Firebase App Check** (`https://firebaseappcheck.googleapis.com/v1/jwks`) avec cache et rafraîchissement automatique sur rotation `kid`.

@@ -26,6 +26,23 @@ const val IMAGE_QUOTA_EXCEEDED_USER_MESSAGE =
 
 private const val MIN_SERVER_RETRY_AFTER_MS = 1_000L
 private const val MAX_SERVER_RETRY_AFTER_MS = 300_000L
+private const val MAX_DAILY_RETRY_AFTER_MS = 86_400_000L
+
+/**
+ * Formats cooldown durations cleanly in French for both short rate-limit waits (e.g., "26 s")
+ * and daily UTC quota resets (e.g., "7 h 12 min").
+ */
+fun formatSafeCooldownDurationFr(seconds: Int): String {
+    val safe = seconds.coerceAtLeast(0)
+    if (safe < 120) return "$safe s"
+    val hours = safe / 3600
+    val minutes = (safe % 3600) / 60
+    return when {
+        hours > 0 && minutes > 0 -> "$hours h $minutes min"
+        hours > 0 -> "$hours h"
+        else -> "$minutes min"
+    }
+}
 
 private val RETRY_AFTER_SECONDS_REGEX = Regex(
     """\bretry[-_\s]?after\b\s*[:=]\s*["']?(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?\b""",
@@ -113,10 +130,11 @@ object ImageQuotaRetryPolicy {
     private const val JITTER_SPAN = 0.30
 
     /**
-     * Classifies Studio Images errors cleanly without ever misattributing a Gemini quota
-     * error to App Check, respects server Retry-After hints when present, never locks out
-     * the button after network/timeout/empty-image issues, and applies bounded exponential
-     * backoff + jitter only to server-side rate-limit / 5xx overload failures.
+     * Classifies Studio Images errors cleanly without ever misattributing a quota
+     * error to App Check, respects server Retry-After hints (including daily UTC resets
+     * from the Cloudflare Worker), never locks out the button after network/timeout/empty-image
+     * issues, and applies bounded exponential backoff + jitter only to transient rate-limit
+     * or 5xx overload failures.
      */
     fun classify(
         e: Throwable,
@@ -126,6 +144,14 @@ object ImageQuotaRetryPolicy {
         jitterFactorProvider: () -> Double = { Random.nextDouble() },
         nowMs: Long = System.currentTimeMillis()
     ): ImageErrorPolicyDecision {
+        if (e is CloudflareImageException) {
+            return classifyCloudflareException(
+                e = e,
+                consecutiveTemporaryFailures = consecutiveTemporaryFailures,
+                jitterFactorProvider = jitterFactorProvider
+            )
+        }
+
         val mapped = mapFirebaseAiException(
             e = e,
             appCheckState = appCheckState,
@@ -367,6 +393,244 @@ object ImageQuotaRetryPolicy {
         "model=$modelName",
         "endpoint=$endpoint"
     ).joinToString(" ")
+
+    private fun classifyCloudflareException(
+        e: CloudflareImageException,
+        consecutiveTemporaryFailures: Int,
+        jitterFactorProvider: () -> Double
+    ): ImageErrorPolicyDecision {
+        val code = e.code.uppercase()
+        val http = e.httpStatus
+        val serverRetryMs = if (e.retryAfterSeconds > 0) {
+            (e.retryAfterSeconds.toLong() * 1000L).coerceIn(MIN_SERVER_RETRY_AFTER_MS, MAX_DAILY_RETRY_AFTER_MS)
+        } else {
+            null
+        }
+        val safeMsg = redactSecrets(e.message).trim()
+
+        return when (code) {
+            "SERVICE_NOT_CONFIGURED" -> ImageErrorPolicyDecision(
+                category = ImageErrorCategory.CLIENT_OR_MODEL_ERROR,
+                code = code,
+                httpStatus = http,
+                isTemporary = false,
+                userMessage = safeMsg.ifBlank {
+                    "Le service Studio Images (Cloudflare Workers AI) n’est pas encore configuré sur cette version."
+                },
+                retryDelayMs = 0L,
+                nextTemporaryFailureCount = 0,
+                detailHint = "Déployez le Worker Cloudflare et renseignez son URL HTTPS publique dans cloudflare_image_worker_url.",
+                canRetryImmediately = false
+            )
+
+            "DEVICE_DAILY_LIMIT" -> {
+                val delayMs = serverRetryMs ?: 0L
+                val waitHint = if (delayMs > 0L) {
+                    "Quota quotidien atteint (5 images/jour sur cet appareil). Réinitialisation à 00h00 UTC (${formatSafeCooldownDurationFr(((delayMs + 999L) / 1000L).toInt())})."
+                } else {
+                    "Quota quotidien atteint (5 images/jour sur cet appareil). Réinitialisation à 00h00 UTC."
+                }
+                ImageErrorPolicyDecision(
+                    category = ImageErrorCategory.QUOTA_EXCEEDED,
+                    code = code,
+                    httpStatus = if (http > 0) http else 429,
+                    isTemporary = true,
+                    userMessage = safeMsg.ifBlank {
+                        "Vous avez atteint la limite gratuite de 5 images par jour sur cet appareil. Revenez après 00h00 UTC."
+                    },
+                    retryDelayMs = delayMs,
+                    nextTemporaryFailureCount = consecutiveTemporaryFailures + 1,
+                    detailHint = waitHint,
+                    canRetryImmediately = delayMs == 0L,
+                    serverRetryAfterMs = serverRetryMs
+                )
+            }
+
+            "IP_DAILY_LIMIT" -> {
+                val delayMs = serverRetryMs ?: 0L
+                ImageErrorPolicyDecision(
+                    category = ImageErrorCategory.QUOTA_EXCEEDED,
+                    code = code,
+                    httpStatus = if (http > 0) http else 429,
+                    isTemporary = true,
+                    userMessage = safeMsg.ifBlank {
+                        "Limite quotidienne atteinte sur ce réseau. Réessayez après 00h00 UTC."
+                    },
+                    retryDelayMs = delayMs,
+                    nextTemporaryFailureCount = consecutiveTemporaryFailures + 1,
+                    detailHint = "Plafond de sécurité par réseau (réinitialisation à 00h00 UTC).",
+                    canRetryImmediately = delayMs == 0L,
+                    serverRetryAfterMs = serverRetryMs
+                )
+            }
+
+            "GLOBAL_DAILY_LIMIT" -> {
+                val delayMs = serverRetryMs ?: 60_000L
+                ImageErrorPolicyDecision(
+                    category = ImageErrorCategory.QUOTA_EXCEEDED,
+                    code = code,
+                    httpStatus = if (http > 0) http else 429,
+                    isTemporary = true,
+                    userMessage = safeMsg.ifBlank {
+                        "Le service gratuit de génération d’images a atteint son plafond quotidien global. Réessayez après 00h00 UTC."
+                    },
+                    retryDelayMs = delayMs,
+                    nextTemporaryFailureCount = consecutiveTemporaryFailures + 1,
+                    detailHint = "Plafond global gratuit Cloudflare Workers AI (9 000 Neurons/jour) atteint — aucun dépassement facturé.",
+                    canRetryImmediately = false,
+                    serverRetryAfterMs = serverRetryMs
+                )
+            }
+
+            "CONCURRENT_REQUEST" -> {
+                val delayMs = (serverRetryMs ?: 5_000L).coerceAtMost(60_000L)
+                ImageErrorPolicyDecision(
+                    category = ImageErrorCategory.QUOTA_EXCEEDED,
+                    code = code,
+                    httpStatus = if (http > 0) http else 429,
+                    isTemporary = true,
+                    userMessage = safeMsg.ifBlank {
+                        "Une génération d’image est déjà en cours pour cet appareil. Patientez quelques secondes."
+                    },
+                    retryDelayMs = delayMs,
+                    nextTemporaryFailureCount = consecutiveTemporaryFailures + 1,
+                    detailHint = "Une seule requête à la fois est autorisée par appareil.",
+                    canRetryImmediately = false,
+                    serverRetryAfterMs = serverRetryMs
+                )
+            }
+
+            "TOKEN_REPLAYED",
+            "APP_CHECK_ERROR",
+            "APP_CHECK_MISSING",
+            "APP_CHECK_INVALID",
+            "APP_CHECK_EXPIRED",
+            "APP_CHECK_MISSING_JTI",
+            "APP_CHECK_CLAIMS_INVALID",
+            "APP_CHECK_KEY_UNKNOWN",
+            "APP_CHECK_MISCONFIGURED" -> ImageErrorPolicyDecision(
+                category = ImageErrorCategory.APP_CHECK,
+                code = code,
+                httpStatus = http,
+                isTemporary = false,
+                userMessage = safeMsg.ifBlank {
+                    val statusSuffix = if (http > 0) " (HTTP $http)" else ""
+                    "Vérification de sécurité Firebase App Check refusée$statusSuffix."
+                },
+                retryDelayMs = 0L,
+                nextTemporaryFailureCount = 0,
+                detailHint = if (code == "TOKEN_REPLAYED") {
+                    "Ce jeton App Check a déjà été consommé. Relancez une nouvelle génération manuellement."
+                } else {
+                    "Nouvelle tentative inutile tant que la vérification Firebase App Check n’est pas valide."
+                },
+                canRetryImmediately = code == "TOKEN_REPLAYED"
+            )
+
+            "PAYLOAD_TOO_LARGE" -> ImageErrorPolicyDecision(
+                category = ImageErrorCategory.CLIENT_OR_MODEL_ERROR,
+                code = code,
+                httpStatus = if (http > 0) http else 413,
+                isTemporary = false,
+                userMessage = safeMsg.ifBlank {
+                    "L’image de référence dépasse la taille maximale autorisée (1,5 Mo)."
+                },
+                retryDelayMs = 0L,
+                nextTemporaryFailureCount = 0,
+                detailHint = "Choisissez une photo plus légère depuis la galerie ou reprenez une photo.",
+                canRetryImmediately = true
+            )
+
+            "UNSUPPORTED_MEDIA",
+            "UNSUPPORTED_CONTENT_TYPE",
+            "INVALID_PROMPT",
+            "INVALID_IMAGE_FIELD",
+            "EMPTY_REFERENCE_IMAGE",
+            "INVALID_DEVICE_ID" -> ImageErrorPolicyDecision(
+                category = ImageErrorCategory.CLIENT_OR_MODEL_ERROR,
+                code = code,
+                httpStatus = http,
+                isTemporary = false,
+                userMessage = safeMsg.ifBlank {
+                    "La demande ou l’image de référence n’a pas pu être traitée (JPEG, PNG ou WebP requis)."
+                },
+                retryDelayMs = 0L,
+                nextTemporaryFailureCount = 0,
+                detailHint = "Ajustez votre description ou choisissez une autre image.",
+                canRetryImmediately = true
+            )
+
+            "NETWORK_ERROR", "UPSTREAM_TIMEOUT", "EMPTY_IMAGE" -> ImageErrorPolicyDecision(
+                category = ImageErrorCategory.TRANSIENT_SERVER_OR_NETWORK,
+                code = code,
+                httpStatus = http,
+                isTemporary = true,
+                userMessage = safeMsg.ifBlank {
+                    when (code) {
+                        "UPSTREAM_TIMEOUT" -> "La génération d’image a expiré. Vous pouvez réessayer dès maintenant."
+                        "EMPTY_IMAGE" -> "Aucune image n’a été retournée par le modèle. Ajustez votre description et réessayez."
+                        else -> "Connexion réseau interrompue pendant la génération d’image."
+                    }
+                },
+                retryDelayMs = 0L,
+                nextTemporaryFailureCount = 0,
+                detailHint = "Vous pouvez relancer immédiatement.",
+                canRetryImmediately = true
+            )
+
+            "SSL_ERROR" -> ImageErrorPolicyDecision(
+                category = ImageErrorCategory.CLIENT_OR_MODEL_ERROR,
+                code = code,
+                httpStatus = http,
+                isTemporary = false,
+                userMessage = safeMsg.ifBlank {
+                    "Connexion sécurisée (SSL) impossible vers le service Studio Images. Vérifiez la date et l’heure du téléphone."
+                },
+                retryDelayMs = 0L,
+                nextTemporaryFailureCount = 0,
+                canRetryImmediately = false
+            )
+
+            else -> {
+                val isServer = http in 500..599 || code == "UPSTREAM_AI_ERROR" || code == "QUOTA_GUARD_UNAVAILABLE"
+                val nextCount = if (isServer) consecutiveTemporaryFailures + 1 else 0
+                val delayMs = if (isServer) {
+                    (serverRetryMs ?: computeExponentialBackoffWithJitterMs(
+                        category = ImageErrorCategory.TRANSIENT_SERVER_OR_NETWORK,
+                        failureCount = nextCount,
+                        jitterFactorProvider = jitterFactorProvider
+                    )).coerceAtMost(60_000L)
+                } else {
+                    0L
+                }
+                val category = when {
+                    http == 401 -> ImageErrorCategory.AUTH_401
+                    http == 403 -> ImageErrorCategory.FORBIDDEN_403
+                    http == 429 -> ImageErrorCategory.QUOTA_EXCEEDED
+                    isServer -> ImageErrorCategory.TRANSIENT_SERVER_OR_NETWORK
+                    else -> ImageErrorCategory.CLIENT_OR_MODEL_ERROR
+                }
+                ImageErrorPolicyDecision(
+                    category = category,
+                    code = code,
+                    httpStatus = http,
+                    isTemporary = category.isTemporary,
+                    userMessage = safeMsg.ifBlank {
+                        "Erreur temporaire du service de génération d’images. Réessayez dans quelques instants."
+                    },
+                    retryDelayMs = delayMs,
+                    nextTemporaryFailureCount = nextCount,
+                    detailHint = if (delayMs > 0L) {
+                        "Nouvelle tentative possible après un court délai."
+                    } else {
+                        null
+                    },
+                    canRetryImmediately = delayMs == 0L && category != ImageErrorCategory.AUTH_401 && category != ImageErrorCategory.FORBIDDEN_403,
+                    serverRetryAfterMs = serverRetryMs
+                )
+            }
+        }
+    }
 }
 
 internal fun hasQuotaExceededInChain(e: Throwable, maxDepth: Int = 5): Boolean {

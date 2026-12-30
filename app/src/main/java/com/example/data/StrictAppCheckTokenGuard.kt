@@ -129,7 +129,21 @@ internal object StrictAppCheckTokenGuard {
         nowMsProvider: () -> Long = { System.currentTimeMillis() },
         timeoutMs: Long = LIMITED_USE_TIMEOUT_MS,
         tokenFetcher: (suspend () -> FetchedAppCheckToken)? = null
-    ): Result<Unit> {
+    ): Result<Unit> = fetchLimitedUseToken(
+        firebaseApp = firebaseApp,
+        snapshotProvider = snapshotProvider,
+        nowMsProvider = nowMsProvider,
+        timeoutMs = timeoutMs,
+        tokenFetcher = tokenFetcher
+    ).map { }
+
+    suspend fun fetchLimitedUseToken(
+        firebaseApp: FirebaseApp? = null,
+        snapshotProvider: () -> AppCheckDiagnosticSnapshot = { AppCheckDiagnosticState.getSnapshot() },
+        nowMsProvider: () -> Long = { System.currentTimeMillis() },
+        timeoutMs: Long = LIMITED_USE_TIMEOUT_MS,
+        tokenFetcher: (suspend () -> FetchedAppCheckToken)? = null
+    ): Result<FetchedAppCheckToken> {
         val snap = snapshotProvider()
         if (!snap.initialized) {
             val reason = snap.initError?.takeIf { it.isNotBlank() } ?: "App Check non initialisé"
@@ -234,7 +248,7 @@ internal object StrictAppCheckTokenGuard {
                     "project=$resolvedProjectId, tokenType=limited_use)."
             )
         }
-        return Result.success(Unit)
+        return Result.success(fetched)
     }
 }
 

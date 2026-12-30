@@ -22,6 +22,7 @@ import com.example.core.AdMobManager
 import com.example.core.NetworkMonitor
 import com.example.core.ThemePreferencesStore
 import com.example.core.configureAppCheck
+import com.example.data.CloudflareImageClient
 import com.example.data.LocalUserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
@@ -119,6 +120,10 @@ fun YaFatouRootApp(
                 )
             )
 
+            val imageClient = remember(appContext) {
+                CloudflareImageClient.fromContext(appContext)
+            }
+
             val aiViewModel: AiWorkspaceViewModel = viewModel(
                 key = "ai_$LOCAL_GUEST_SESSION_KEY",
                 factory = AiWorkspaceViewModel.provideFactory(
@@ -126,7 +131,8 @@ fun YaFatouRootApp(
                     webSearchService = WebSearchService(),
                     userDataRepository = repository,
                     voiceManager = VoiceAssistantManager(appContext),
-                    networkMonitor = networkMonitor
+                    networkMonitor = networkMonitor,
+                    imageGenerationClient = imageClient
                 )
             )
 

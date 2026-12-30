@@ -1,0 +1,15 @@
+{
+  "name": "yafatou-ai-image-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker (Free Plan) securing YA FATOU AI Studio Images with @cf/black-forest-labs/flux-2-klein-4b, Firebase App Check RS256 verification, and SQLite Durable Objects.",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

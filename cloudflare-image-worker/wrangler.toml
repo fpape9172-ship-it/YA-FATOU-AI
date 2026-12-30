@@ -1,0 +1,29 @@
+name = "yafatou-ai-image-worker"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+# Binding Workers AI (aucune cle API secrete requise dans le Worker ni dans l'APK)
+[ai]
+binding = "AI"
+
+# Durable Object SQLite (inclus dans le plan Workers Free, fortement consistant)
+[[durable_objects.bindings]]
+name = "IMAGE_GUARD"
+class_name = "ImageGuardDurableObject"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ImageGuardDurableObject"]
+
+# Variables publiques non secretes correspondant au projet Firebase YA FATOU AI
+[vars]
+FIREBASE_PROJECT_NUMBER = "37163148679"
+FIREBASE_APP_ID = "1:37163148679:android:a07182ccbdf8f08fbbdf22"
+APP_CHECK_JWKS_URL = "https://firebaseappcheck.googleapis.com/v1/jwks"
+FLUX_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+DEFAULT_WIDTH = "1024"
+DEFAULT_HEIGHT = "1024"
+DAILY_DEVICE_LIMIT = "5"
+DAILY_IP_LIMIT = "15"
+DAILY_GLOBAL_NEURON_LIMIT = "9000"
+IN_FLIGHT_LOCK_TTL_MS = "75000"

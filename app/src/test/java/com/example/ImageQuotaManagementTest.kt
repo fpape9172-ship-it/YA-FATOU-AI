@@ -31,18 +31,34 @@ import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
 import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
+import com.example.data.CLOUDFLARE_FLUX_MODEL
+import com.example.data.CloudflareImageClient
+import com.example.data.CloudflareImageException
+import com.example.data.FetchedAppCheckToken
 import com.example.data.IMAGE_QUOTA_EXCEEDED_USER_MESSAGE
 import com.example.data.ImageErrorCategory
 import com.example.data.ImageQuotaRetryPolicy
+import com.example.data.MAX_CLOUDFLARE_REF_IMAGE_BYTES
+import com.example.data.StudioInstallationIdStore
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.WebSearchService
 import com.example.data.YaFatouAiService
+import com.example.data.encodeReferenceBitmapForWorker
 import com.example.data.executeImageCallWithBoundedRetry
 import com.example.data.extractImageGenerationResultFromParts
+import com.example.data.formatSafeCooldownDurationFr
 import com.example.data.isAppCheckFailureChain
 import com.example.data.mapFirebaseAiException
 import com.example.data.parseServerRetryAfterMs
+import com.example.data.validateCloudflareWorkerBaseUrl
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import com.example.model.AiSpace
 import com.example.model.AiStreamState
 import com.example.model.ChatMessage
@@ -918,5 +934,235 @@ class ImageQuotaManagementTest {
         assertFalse(declared.contains("android.permission.READ_MEDIA_AUDIO"))
         assertTrue(declared.contains(Manifest.permission.CAMERA))
         assertTrue(declared.contains(Manifest.permission.INTERNET))
+    }
+
+    @Test
+    fun cloudflareWorkerUrlValidationRejectsBlankHttpPlaceholderAndPrivateHosts() {
+        assertNull(validateCloudflareWorkerBaseUrl(""))
+        assertNull(validateCloudflareWorkerBaseUrl("   "))
+        assertNull(validateCloudflareWorkerBaseUrl("http://yafatou-images.workers.dev"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://your-worker.workers.dev"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://example.com/worker"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://localhost:8787"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://127.0.0.1"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://192.168.1.10"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://user:pass@yafatou-images.workers.dev"))
+        assertNull(validateCloudflareWorkerBaseUrl("https://yafatou-images.workers.dev?token=abc"))
+        assertEquals(
+            "https://yafatou-images.demo.workers.dev",
+            validateCloudflareWorkerBaseUrl("  https://yafatou-images.demo.workers.dev/  ")
+        )
+    }
+
+    @Test
+    fun cloudflareClientRejectsUnconfiguredUrlWithoutCallingTokenOrGemini() = runTest {
+        var tokenFetched = false
+        var httpCalled = false
+        var geminiImageCalled = false
+        val fakeClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                httpCalled = true
+                chain.proceed(chain.request())
+            }
+            .build()
+        val cfClient = CloudflareImageClient(
+            workerBaseUrlProvider = { "" },
+            deviceIdProvider = { "11111111-2222-4333-8444-555555555555" },
+            tokenProvider = {
+                tokenFetched = true
+                Result.success(FetchedAppCheckToken("hdr.pay.sig", System.currentTimeMillis() + 60_000L))
+            },
+            httpClient = fakeClient
+        )
+        val fakeService = object : YaFatouAiService() {
+            override suspend fun generateImage(prompt: String, referenceBitmap: Bitmap?): Bitmap? {
+                geminiImageCalled = true
+                return null
+            }
+        }
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val vm = AiWorkspaceViewModel(
+            aiService = fakeService,
+            webSearchService = WebSearchService(),
+            userDataRepository = NoOpUserDataRepository(),
+            voiceManager = VoiceAssistantManager(context),
+            networkMonitor = NetworkMonitor(context),
+            imageGenerationClient = cfClient
+        )
+
+        vm.generateAiImage("Une mosquée illuminée")
+        advanceUntilIdle()
+
+        assertFalse(tokenFetched)
+        assertFalse(httpCalled)
+        assertFalse("Must never silently fall back to Gemini Spark image model", geminiImageCalled)
+        val err = vm.imageGenState.value as ImageGenUiState.Error
+        assertEquals("SERVICE_NOT_CONFIGURED", err.errorCode)
+        assertFalse(err.canRetryImmediately)
+        assertEquals(0L, err.cooldownUntilMs)
+    }
+
+    @Test
+    fun cloudflareClientSendsMultipartWithAppCheckAndDeviceIdWithoutStepsOrApiKeys() = runTest {
+        val capturedHeaders = mutableMapOf<String, String>()
+        var capturedBodyText = ""
+        var capturedContentType = ""
+        val outBmp = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        val fakeToken = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiJ0ZXN0In0.sig"
+        val deviceId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        val responseJson = """
+            {"image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","mimeType":"image/png","model":"$CLOUDFLARE_FLUX_MODEL","mode":"image_to_image","width":1024,"height":1024}
+        """.trimIndent()
+
+        val httpClient = OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                req.headers.names().forEach { name -> capturedHeaders[name.lowercase()] = req.header(name).orEmpty() }
+                capturedContentType = req.body?.contentType()?.toString().orEmpty()
+                val buf = Buffer()
+                req.body?.writeTo(buf)
+                capturedBodyText = buf.readUtf8()
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(responseJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val cfClient = CloudflareImageClient(
+            workerBaseUrlProvider = { "https://yafatou-images.demo.workers.dev" },
+            deviceIdProvider = { deviceId },
+            tokenProvider = { Result.success(FetchedAppCheckToken(fakeToken, System.currentTimeMillis() + 60_000L)) },
+            httpClient = httpClient,
+            bitmapDecoder = { outBmp }
+        )
+
+        val refBmp = Bitmap.createBitmap(1600, 900, Bitmap.Config.ARGB_8888)
+        val encodedRef = encodeReferenceBitmapForWorker(refBmp)
+        assertTrue(encodedRef.bytes.size in 1..MAX_CLOUDFLARE_REF_IMAGE_BYTES)
+
+        val result = cfClient.generateImage("Ajouter un ciel émeraude", refBmp)
+        assertEquals(outBmp, result)
+        assertEquals(fakeToken, capturedHeaders["x-firebase-appcheck"])
+        assertEquals(deviceId, capturedHeaders["x-yafatou-device-id"])
+        assertFalse("APK must never send Gemini or Cloudflare API keys", capturedHeaders.containsKey("authorization"))
+        assertFalse("APK must never send x-api-key", capturedHeaders.containsKey("x-api-key"))
+        assertFalse("APK must never send x-goog-api-key", capturedHeaders.containsKey("x-goog-api-key"))
+        assertTrue(capturedContentType.startsWith("multipart/form-data"))
+        assertTrue(capturedBodyText.contains("name=\"prompt\""))
+        assertTrue(capturedBodyText.contains("name=\"width\""))
+        assertTrue(capturedBodyText.contains("name=\"height\""))
+        assertTrue(capturedBodyText.contains("name=\"input_image_0\""))
+        assertFalse("flux-2-klein-4b fixes steps internally; must never send steps", capturedBodyText.contains("name=\"steps\""))
+
+        // Verify persisted installation ID is stable UUIDv4
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = StudioInstallationIdStore(context)
+        val id1 = store.getOrCreateId()
+        val id2 = store.getOrCreateId()
+        assertEquals(id1, id2)
+        assertTrue(id1.length in 16..128)
+    }
+
+    @Test
+    fun cloudflareErrorCodesAreDistinctlyClassifiedAndFormatDailyUtcWait() {
+        assertEquals("26 s", formatSafeCooldownDurationFr(26))
+        assertEquals("5 min", formatSafeCooldownDurationFr(300))
+        assertEquals("7 h 12 min", formatSafeCooldownDurationFr(7 * 3600 + 12 * 60))
+
+        val deviceLimit = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(
+                code = "DEVICE_DAILY_LIMIT",
+                httpStatus = 429,
+                message = "Vous avez atteint la limite gratuite de 5 images par jour sur cet appareil. Revenez après 00h00 UTC.",
+                retryAfterSeconds = 25_920
+            )
+        )
+        assertEquals(ImageErrorCategory.QUOTA_EXCEEDED, deviceLimit.category)
+        assertEquals("DEVICE_DAILY_LIMIT", deviceLimit.code)
+        assertEquals(25_920_000L, deviceLimit.retryDelayMs)
+        assertTrue(deviceLimit.detailHint.orEmpty().contains("5 images/jour"))
+        assertTrue(deviceLimit.detailHint.orEmpty().contains("00h00 UTC"))
+        assertTrue(deviceLimit.detailHint.orEmpty().contains("7 h 12 min"))
+
+        val globalLimit = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "GLOBAL_DAILY_LIMIT", httpStatus = 429, message = "Plafond global atteint.", retryAfterSeconds = 3600)
+        )
+        assertEquals(ImageErrorCategory.QUOTA_EXCEEDED, globalLimit.category)
+        assertEquals("GLOBAL_DAILY_LIMIT", globalLimit.code)
+        assertTrue(globalLimit.detailHint.orEmpty().contains("9 000 Neurons"))
+
+        val ipLimit = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "IP_DAILY_LIMIT", httpStatus = 429, message = "Limite réseau atteinte.", retryAfterSeconds = 1800)
+        )
+        assertEquals("IP_DAILY_LIMIT", ipLimit.code)
+        assertEquals(ImageErrorCategory.QUOTA_EXCEEDED, ipLimit.category)
+
+        val concurrent = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "CONCURRENT_REQUEST", httpStatus = 429, message = "Déjà en cours.", retryAfterSeconds = 5)
+        )
+        assertEquals("CONCURRENT_REQUEST", concurrent.code)
+        assertEquals(5_000L, concurrent.retryDelayMs)
+
+        val replayed = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "TOKEN_REPLAYED", httpStatus = 401, message = "Jeton déjà utilisé.")
+        )
+        assertEquals(ImageErrorCategory.APP_CHECK, replayed.category)
+        assertEquals(0L, replayed.retryDelayMs)
+        assertTrue(replayed.canRetryImmediately)
+
+        val tooLarge = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "PAYLOAD_TOO_LARGE", httpStatus = 413, message = "Trop volumineux.")
+        )
+        assertEquals(ImageErrorCategory.CLIENT_OR_MODEL_ERROR, tooLarge.category)
+        assertEquals(413, tooLarge.httpStatus)
+        assertEquals(0L, tooLarge.retryDelayMs)
+
+        val unsupported = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "UNSUPPORTED_MEDIA", httpStatus = 415, message = "Format non supporté.")
+        )
+        assertEquals(ImageErrorCategory.CLIENT_OR_MODEL_ERROR, unsupported.category)
+        assertEquals(415, unsupported.httpStatus)
+        assertEquals(0L, unsupported.retryDelayMs)
+
+        val upstreamErr = ImageQuotaRetryPolicy.classify(
+            CloudflareImageException(code = "UPSTREAM_AI_ERROR", httpStatus = 502, message = "Erreur temporaire.", retryAfterSeconds = 5)
+        )
+        assertEquals(ImageErrorCategory.TRANSIENT_SERVER_OR_NETWORK, upstreamErr.category)
+        assertEquals(5_000L, upstreamErr.retryDelayMs)
+    }
+
+    @Test
+    fun cloudflareStudioScreenDisplaysDailyUtcResetInHoursAndMinutes() {
+        val fakeNow = 20_000_000L
+        val sevenHoursMs = (7 * 3600 + 12 * 60) * 1000L
+        composeTestRule.setContent {
+            YaFatouAiTheme {
+                ImageGeneratorScreen(
+                    imageState = ImageGenUiState.Error(
+                        message = "Vous avez atteint la limite gratuite de 5 images par jour sur cet appareil. Revenez après 00h00 UTC.",
+                        errorCode = "DEVICE_DAILY_LIMIT",
+                        httpStatus = 429,
+                        isQuotaError = true,
+                        isTemporary = true,
+                        retryAfterSeconds = 25_920,
+                        cooldownUntilMs = fakeNow + sevenHoursMs,
+                        canRetryImmediately = false
+                    ),
+                    onGenerate = { _, _ -> },
+                    onBack = {},
+                    clockMs = { fakeNow }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("generate_image_button").assertIsNotEnabled()
+        composeTestRule.onNodeWithText("Patientez 7 h 12 min", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithTag("image_cooldown_hint").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("7 h 12 min (00h00 UTC)", substring = true).assertIsDisplayed()
     }
 }

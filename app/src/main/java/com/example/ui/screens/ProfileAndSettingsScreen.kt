@@ -439,16 +439,16 @@ private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
     val sections = listOf(
         "1. Mode invité & principe général" to
             "YA FATOU AI fonctionne sans compte obligatoire, sans clé API Gemini personnelle et sans vente de données personnelles. L'accès gratuit peut être financé par une bannière publicitaire Google AdMob sur l'écran principal.",
-        "2. Intelligence artificielle (Gemini / Firebase)" to
-            "Lorsque vous posez une question, votre message, l'historique récent de la discussion active et la pièce jointe sélectionnée sont envoyés en HTTPS chiffré vers Google / Firebase (Firebase AI Logic) uniquement pour générer votre réponse.",
+        "2. Intelligence artificielle (Firebase AI Logic & Cloudflare Workers AI)" to
+            "Pour le Chat, les Études, le Code, la Traduction, la Recherche Web, l'Analyse de documents, la Voix et la Formation Pro, vos messages et pièces jointes sont transmis en HTTPS chiffré vers Google / Firebase (Firebase AI Logic, plan Spark). Pour le Studio Génération d'Images IA uniquement, votre description et l'image de référence éventuelle sont envoyées en HTTPS chiffré vers notre proxy sécurisé Cloudflare Workers AI (modèle flux-2-klein-4b) sans clé API personnelle et sans création de compte.",
         "3. Caméra, galerie & documents" to
-            "La caméra sert uniquement quand vous prenez une photo (stockée temporairement dans le cache privé camera_photos/). La galerie et les documents passent par les sélecteurs système Android sans accès global au stockage (limite 20 Mo).",
+            "La caméra sert uniquement quand vous prenez une photo (stockée temporairement dans le cache privé camera_photos/). La galerie et les documents passent par les sélecteurs système Android sans accès global au stockage (limite 20 Mo pour les documents, 1,5 Mo après optimisation pour Studio Images).",
         "4. Microphone & voix" to
             "Le microphone est activé uniquement pendant votre dictée vocale. La lecture à voix haute utilise la synthèse vocale de votre appareil.",
         "5. Recherche Web optionnelle" to
             "Si vous l'activez, votre requête est envoyée en HTTPS à DuckDuckGo et/ou Wikipédia pour fournir des sources citées.",
         "6. Sécurité & données techniques" to
-            "Toutes les connexions réseau sont strictement limitées à HTTPS (trafic HTTP en clair bloqué dès Android 7). Firebase App Check avec reCAPTCHA Enterprise (Fraud Defense) échange des signaux techniques d'intégrité pour bloquer les abus. Les jetons sont masqués dans les journaux.",
+            "Toutes les connexions réseau sont strictement limitées à HTTPS (trafic HTTP en clair bloqué dès Android 7). Firebase App Check avec reCAPTCHA Enterprise (Fraud Defense) échange des jetons techniques d'intégrité à usage unique pour bloquer les abus sur Firebase et sur le proxy Cloudflare Workers AI. Un identifiant d'installation aléatoire non nominatif et une empreinte IP quotidienne (SHA-256) appliquent la limite gratuite de 5 images par jour (réinitialisation à 00h00 UTC). Les jetons sont masqués dans les journaux.",
         "7. Stockage local & sauvegarde Android" to
             "Vos conversations et préférences sont enregistrées sur cet appareil (Room / DataStore). Les caches photo et les préférences techniques App Check / Firebase sont exclus des sauvegardes Android.",
         "8. Suppression & droits" to
@@ -475,7 +475,7 @@ private fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    text = "YA FATOU AI · Mise à jour : 29 décembre 2026",
+                    text = "YA FATOU AI · Mise à jour : 30 décembre 2026",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

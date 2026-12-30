@@ -121,7 +121,9 @@ class SecurityComplianceTest {
 
         composeTestRule.onNodeWithTag("privacy_policy_dialog").assertIsDisplayed()
         composeTestRule.onNodeWithText("Politique de confidentialité").assertIsDisplayed()
-        composeTestRule.onNodeWithText("2. Intelligence artificielle (Gemini / Firebase)", substring = true)
+        composeTestRule.onNodeWithText("2. Intelligence artificielle (Firebase AI Logic & Cloudflare Workers AI)", substring = true)
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("flux-2-klein-4b", substring = true)
             .assertIsDisplayed()
         composeTestRule.onNodeWithText("6. Sécurité & données techniques", substring = true)
             .performScrollTo()

@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">YA FATOU AI</string>
     <string name="admob_app_id" translatable="false">ca-app-pub-8288709684987923~2348562088</string>
+    <string name="cloudflare_image_worker_url" translatable="false"></string>
 </resources>

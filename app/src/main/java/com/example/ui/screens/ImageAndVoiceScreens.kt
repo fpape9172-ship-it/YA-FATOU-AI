@@ -86,6 +86,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.example.core.rememberCameraPhotoLauncher
 import com.example.data.AttachmentProcessor
+import com.example.data.formatSafeCooldownDurationFr
 import com.example.model.AiStreamState
 import com.example.model.ImageGenUiState
 import com.example.ui.components.NeonGlowCard
@@ -342,7 +343,7 @@ fun ImageGeneratorScreen(
                 Text(
                     when {
                         isDecodingReference -> "Préparation de l'image..."
-                        remainingCooldownSec > 0 -> "Patientez ${remainingCooldownSec}s avant de réessayer"
+                        remainingCooldownSec > 0 -> "Patientez ${formatSafeCooldownDurationFr(remainingCooldownSec)}"
                         referenceBitmap != null -> "Retoucher avec YA FATOU AI"
                         else -> "Générer l'image"
                     }
@@ -446,8 +447,10 @@ fun ImageGeneratorScreen(
                         }
                         if (remainingCooldownSec > 0) {
                             Spacer(modifier = Modifier.height(6.dp))
+                            val formattedWait = formatSafeCooldownDurationFr(remainingCooldownSec)
+                            val resetNote = if (remainingCooldownSec >= 120) " (00h00 UTC)" else ""
                             Text(
-                                text = "Nouvelle tentative manuelle possible dans ${remainingCooldownSec} s.",
+                                text = "Nouvelle tentative manuelle possible dans $formattedWait$resetNote.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer,
                                 modifier = Modifier.testTag("image_cooldown_hint")

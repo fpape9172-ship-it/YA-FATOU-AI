@@ -13,11 +13,14 @@ import com.example.core.GeminiDirectDefaults
 import com.example.core.GeminiErrorCode
 import com.example.core.GeminiRuntimeState
 import com.example.core.NetworkMonitor
+import com.example.data.CLOUDFLARE_FLUX_MODEL
 import com.example.data.ImageErrorCategory
 import com.example.data.ImageQuotaRetryPolicy
 import com.example.data.SchematicIntentDetector
 import com.example.data.SchematicIntentResult
 import com.example.data.SchematicMessageCodec
+import com.example.data.StudioImageClient
+import com.example.data.CloudflareImageException
 import com.example.data.UserDataRepository
 import com.example.data.VoiceAssistantManager
 import com.example.data.VocationalPromptBuilder
@@ -80,7 +83,8 @@ class AiWorkspaceViewModel(
     val voiceManager: VoiceAssistantManager,
     private val networkMonitor: NetworkMonitor,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val jitterProvider: () -> Double = { kotlin.random.Random.nextDouble() }
+    private val jitterProvider: () -> Double = { kotlin.random.Random.nextDouble() },
+    private val imageGenerationClient: StudioImageClient? = null
 ) : ViewModel() {
 
     private val _chatStreamState = MutableStateFlow<AiStreamState>(AiStreamState.Idle)
@@ -857,9 +861,19 @@ class AiWorkspaceViewModel(
         GeminiRuntimeState.recordImageTelemetry(incrementAttempt = true)
         _imageGenState.value = ImageGenUiState.Loading
         activeImageJob = viewModelScope.launch {
+            val activeImageModel = if (imageGenerationClient != null) {
+                CLOUDFLARE_FLUX_MODEL
+            } else {
+                GeminiDirectDefaults.IMAGE_MODEL
+            }
             try {
-                // Single controlled attempt per user action; never auto-retry billable image generation.
-                val bitmap = aiService.generateImage(clean, referenceBitmap)
+                // Single controlled attempt per user action; never auto-retry image generation.
+                // Production routes exclusively to Cloudflare Workers AI with no fallback to Gemini.
+                val bitmap = if (imageGenerationClient != null) {
+                    imageGenerationClient.generateImage(clean, referenceBitmap)
+                } else {
+                    aiService.generateImage(clean, referenceBitmap)
+                }
                 if (bitmap != null) {
                     consecutiveTemporaryImageFailures = 0
                     imageCooldownUntilMs = 0L
@@ -870,23 +884,34 @@ class AiWorkspaceViewModel(
                     )
                     GeminiRuntimeState.recordSuccess(
                         source = "Image IA",
-                        model = GeminiDirectDefaults.IMAGE_MODEL,
+                        model = activeImageModel,
                         attemptId = attemptId,
                         attemptIndex = "1/1"
                     )
                     onSuccess()
                     _imageGenState.value = ImageGenUiState.Success(bitmap, clean)
                 } else {
-                    val emptyEx = GeminiApiException(
-                        code = GeminiErrorCode.EMPTY_IMAGE.code,
-                        httpStatus = 0,
-                        message = "Aucune image retournée par le serveur.",
-                        endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
-                        model = GeminiDirectDefaults.IMAGE_MODEL,
-                        attemptId = attemptId,
-                        requestSource = "Image IA",
-                        attemptIndex = "1/1"
-                    )
+                    val emptyEx: Throwable = if (imageGenerationClient != null) {
+                        CloudflareImageException(
+                            code = "EMPTY_IMAGE",
+                            httpStatus = 0,
+                            message = "Aucune image retournée par le service Studio Images.",
+                            scope = "upstream",
+                            model = activeImageModel,
+                            attemptId = attemptId
+                        )
+                    } else {
+                        GeminiApiException(
+                            code = GeminiErrorCode.EMPTY_IMAGE.code,
+                            httpStatus = 0,
+                            message = "Aucune image retournée par le serveur.",
+                            endpoint = GeminiDirectDefaults.AI_ENDPOINT_URL,
+                            model = activeImageModel,
+                            attemptId = attemptId,
+                            requestSource = "Image IA",
+                            attemptIndex = "1/1"
+                        )
+                    }
                     handleImageGenerationFailure(emptyEx, attemptId)
                 }
             } catch (e: TimeoutCancellationException) {
@@ -903,15 +928,22 @@ class AiWorkspaceViewModel(
     }
 
     private fun handleImageGenerationFailure(e: Throwable, fallbackAttemptId: String) {
+        val cfEx = e as? CloudflareImageException
         val apiEx = e as? GeminiApiException
-        val attemptId = apiEx?.attemptId?.takeIf { it.isNotBlank() } ?: fallbackAttemptId
+        val fallbackModel = if (imageGenerationClient != null) CLOUDFLARE_FLUX_MODEL else GeminiDirectDefaults.IMAGE_MODEL
+        val resolvedModel = cfEx?.model?.takeIf { it.isNotBlank() }
+            ?: apiEx?.model?.takeIf { it.isNotBlank() }
+            ?: fallbackModel
+        val attemptId = cfEx?.attemptId?.takeIf { it.isNotBlank() }
+            ?: apiEx?.attemptId?.takeIf { it.isNotBlank() }
+            ?: fallbackAttemptId
         val appCheckSnap = AppCheckDiagnosticState.getSnapshot()
         val nowMs = clockMs()
         val decision = ImageQuotaRetryPolicy.classify(
             e = e,
             consecutiveTemporaryFailures = consecutiveTemporaryImageFailures,
             appCheckState = appCheckSnap,
-            modelName = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
+            modelName = resolvedModel,
             jitterFactorProvider = jitterProvider,
             nowMs = nowMs
         )
@@ -928,13 +960,17 @@ class AiWorkspaceViewModel(
             0
         }
         val cooldownTargetMs = if (decision.retryDelayMs > 0L) imageCooldownUntilMs else 0L
-        val endpoint = apiEx?.endpoint?.takeIf { it.isNotBlank() }
+        val endpoint = cfEx?.endpoint?.takeIf { it.isNotBlank() }
+            ?: apiEx?.endpoint?.takeIf { it.isNotBlank() }
             ?: if (decision.category == ImageErrorCategory.APP_CHECK) {
                 GeminiDirectDefaults.APP_CHECK_ENDPOINT_URL
+            } else if (imageGenerationClient != null) {
+                "cloudflare-workers-ai"
             } else {
                 GeminiDirectDefaults.AI_ENDPOINT_URL
             }
-        val provider = apiEx?.attestationProvider?.takeIf { it.isNotBlank() }
+        val provider = cfEx?.attestationProvider?.takeIf { it.isNotBlank() }
+            ?: apiEx?.attestationProvider?.takeIf { it.isNotBlank() }
             ?: appCheckSnap.providerName.takeIf { it.isNotBlank() }
 
         GeminiRuntimeState.recordImageTelemetry(
@@ -947,7 +983,7 @@ class AiWorkspaceViewModel(
             code = decision.code,
             message = decision.userMessage,
             httpStatus = decision.httpStatus,
-            model = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
+            model = resolvedModel,
             attestationProvider = provider,
             endpoint = endpoint,
             attemptId = attemptId,
@@ -966,7 +1002,7 @@ class AiWorkspaceViewModel(
                     retryDelayMs = decision.retryDelayMs,
                     temporary = decision.isTemporary,
                     cooldownBlocked = false,
-                    modelName = apiEx?.model?.takeIf { it.isNotBlank() } ?: GeminiDirectDefaults.IMAGE_MODEL,
+                    modelName = resolvedModel,
                     endpoint = endpoint
                 )
             )
@@ -1105,7 +1141,8 @@ class AiWorkspaceViewModel(
             webSearchService: WebSearchService,
             userDataRepository: UserDataRepository,
             voiceManager: VoiceAssistantManager,
-            networkMonitor: NetworkMonitor
+            networkMonitor: NetworkMonitor,
+            imageGenerationClient: StudioImageClient? = null
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 AiWorkspaceViewModel(
@@ -1113,7 +1150,8 @@ class AiWorkspaceViewModel(
                     webSearchService = webSearchService,
                     userDataRepository = userDataRepository,
                     voiceManager = voiceManager,
-                    networkMonitor = networkMonitor
+                    networkMonitor = networkMonitor,
+                    imageGenerationClient = imageGenerationClient
                 )
             }
         }
